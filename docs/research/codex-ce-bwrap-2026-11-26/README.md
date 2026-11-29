@@ -87,3 +87,5 @@ So projections per review:
 - **Quota wait:** the controller then waited for the 5-hour reset at 00:46 UTC on 2026-11-29.
 - **Totals:** 5 of 48 valid, $7.60 as the queue counts it, no replacements.
 - **Transcripts:** `transcripts.json` maps the 5 archives, all verified. **(run)**
+
+- **2026-11-29:** `att-006` (00:49 to 00:54 UTC) and `att-007` (00:54 to 01:09 UTC) are valid at $0.50 and $1.86, with complete metering and no audit violation. Neither wrote `native-sessions/`. Sol ce is at 7 of 48 valid, $9.96 as the queue counts it, with weekly at 37%.
