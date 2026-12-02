@@ -757,3 +757,44 @@ fn an_alignment_with_too_many_ways_is_refused() {
          bytes"
     );
 }
+
+#[test]
+fn antigravity_log_emails_and_skill_paths_redact() {
+    let rules = Rules::fields();
+    let apply_line = format!("2026-12-02 applyAuthResult: {}={ADDRESS} ok\n", "email");
+    assert_eq!(
+        text(apply_line.as_bytes(), &rules),
+        format!(
+            "2026-12-02 applyAuthResult: {}=[redacted-email] ok\n",
+            "email"
+        )
+    );
+    let oauth_line = format!("OAuth: authenticated {} {ADDRESS}\n", "successfully as");
+    assert_eq!(
+        text(oauth_line.as_bytes(), &rules),
+        format!(
+            "OAuth: authenticated {} [redacted-email]\n",
+            "successfully as"
+        )
+    );
+    let skill_path = format!(
+        "/opt/.t3/agents/{}/private-skill/SKILL.md",
+        ".gemini_antigravity-cli_skills"
+    );
+    assert_eq!(
+        text(skill_path.as_bytes(), &rules),
+        format!(
+            "/opt/.t3/agents/{}/[redacted-skill]/SKILL.md",
+            ".gemini_antigravity-cli_skills"
+        )
+    );
+    assert_eq!(
+        replaced_values(
+            apply_line.as_bytes(),
+            text(apply_line.as_bytes(), &rules).as_bytes(),
+            &[]
+        )
+        .unwrap(),
+        counted(&[(EMAIL, 1)])
+    );
+}

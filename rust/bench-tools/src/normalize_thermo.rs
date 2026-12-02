@@ -297,7 +297,12 @@ pub fn command(arguments: &Arguments) -> Outcome {
 }
 
 pub fn arm(name: &[u8]) -> Option<Arm> {
-    Arm::parse(name).filter(|arm| matches!(arm, Arm::CodexSkill | Arm::ClaudeSkill))
+    Arm::parse(name).filter(|arm| {
+        matches!(
+            arm,
+            Arm::CodexSkill | Arm::ClaudeSkill | Arm::AntigravitySkill
+        )
+    })
 }
 
 #[cfg(test)]

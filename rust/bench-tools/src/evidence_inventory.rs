@@ -15,10 +15,11 @@ use std::io::Read;
 use std::os::unix::fs::MetadataExt;
 use std::process::{Command, Stdio};
 
-const CREDENTIALS: [&[u8]; 3] = [
+const CREDENTIALS: [&[u8]; 4] = [
     b"home/.codex/auth.json",
     b"home/.claude/.credentials.json",
     b"home/.pi/agent/auth.json",
+    b"home/.gemini/antigravity-cli/antigravity-oauth-token",
 ];
 const GENERATED: [&[u8]; 6] = [
     b"node_modules",

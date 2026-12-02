@@ -85,7 +85,7 @@ fn field(anchor: &'static [u8], pattern: &str, placeholder: &'static [u8]) -> Fi
 
 const QUOTE: &str = r#"\\*""#;
 
-static FIELDS: LazyLock<[Field; 4]> = LazyLock::new(|| {
+static FIELDS: LazyLock<[Field; 6]> = LazyLock::new(|| {
     let named =
         |names: &str, value: &str| format!(r#"((?:{names}){QUOTE}\s*:\s*{QUOTE})({value}){QUOTE}"#);
     [
@@ -97,6 +97,16 @@ static FIELDS: LazyLock<[Field; 4]> = LazyLock::new(|| {
         field(
             b"The user",
             r#"(The user(?:'|\\*\\u0027|’)s email address is )([A-Za-z0-9._%+-]{1,128}@[A-Za-z0-9.-]{0,253}[A-Za-z0-9])"#,
+            EMAIL,
+        ),
+        field(
+            b"applyAuthResult: email=",
+            r#"(applyAuthResult: email=)([A-Za-z0-9._%+-]{1,128}@[A-Za-z0-9.-]{0,253}[A-Za-z0-9])"#,
+            EMAIL,
+        ),
+        field(
+            b"OAuth: authenticated successfully as ",
+            r#"(OAuth: authenticated successfully as )([A-Za-z0-9._%+-]{1,128}@[A-Za-z0-9.-]{0,253}[A-Za-z0-9])"#,
             EMAIL,
         ),
         field(
@@ -176,7 +186,7 @@ static MOUNT_PATH: LazyLock<Regex> = LazyLock::new(|| {
 
 static SKILL_PATH: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r#"(?-u)\A(/\.t3/agents/(?:\.agents_skills|\.codex/skills)/)(\[redacted-skill\]|[A-Za-z0-9_][A-Za-z0-9._-]*)"#,
+        r#"(?-u)\A(/\.t3/agents/(?:\.agents_skills|\.codex/skills|\.gemini_antigravity-cli_skills)/)(\[redacted-skill\]|[A-Za-z0-9_][A-Za-z0-9._-]*)"#,
     )
     .expect("the skill path pattern compiles")
 });
@@ -509,6 +519,7 @@ impl Rules {
         for anchor in [
             &b"/.t3/agents/.agents_skills/"[..],
             b"/.t3/agents/.codex/skills/",
+            b"/.t3/agents/.gemini_antigravity-cli_skills/",
         ] {
             chain(&mut current, data, |bytes| {
                 rewrite(bytes, anchor, skill_path)
@@ -677,9 +688,14 @@ fn user_value(before: &[u8], from: usize, to: usize) -> bool {
 
 /// A skill folder name in one of the skill directories, all of it, as [`MOUNT_PATH`] and [`SKILL_PATH`] take it.
 fn skill_value(before: &[u8], from: usize, to: usize) -> bool {
-    ["/.agents/skills/", "/.agents_skills/", "/.codex/skills/"]
-        .iter()
-        .any(|directory| before[..from].ends_with(directory.as_bytes()))
+    [
+        "/.agents/skills/",
+        "/.agents_skills/",
+        "/.codex/skills/",
+        "/.gemini_antigravity-cli_skills/",
+    ]
+    .iter()
+    .any(|directory| before[..from].ends_with(directory.as_bytes()))
         && (before[from].is_ascii_alphanumeric() || before[from] == b'_')
         && before[from..to].iter().all(id_byte)
         && !before.get(to).is_some_and(id_byte)

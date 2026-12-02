@@ -28,7 +28,11 @@ use std::os::unix::fs::PermissionsExt;
 pub const PART_LIMIT: u64 = 1024 * 1024 * 1024;
 const SELECTION_KEYS: [&str; 4] = ["files", "repository", "subjects", "tag"];
 const FILE_KEYS: [&str; 3] = ["kind", "path", "source"];
-const CREDENTIALS: [&[u8]; 2] = [b"auth.json", b".credentials.json"];
+const CREDENTIALS: [&[u8]; 3] = [
+    b"auth.json",
+    b".credentials.json",
+    b"antigravity-oauth-token",
+];
 
 /// An input a selection names, with the identity it had when it was selected.
 #[derive(Clone, Debug)]

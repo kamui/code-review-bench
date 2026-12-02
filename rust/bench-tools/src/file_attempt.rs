@@ -49,7 +49,7 @@ use crate::schema::Validator;
 use crate::sha256;
 use crate::step_models;
 use crate::usage;
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::fmt::Write as _;
 use std::fs::{self, FileTimes, OpenOptions};
 use std::io::Write as _;
@@ -1189,6 +1189,7 @@ fn codex_responses(paths: &[String]) -> Result<Vec<Value>> {
 enum Harness {
     Claude,
     Codex,
+    Antigravity,
 }
 
 impl Harness {
@@ -1196,8 +1197,99 @@ impl Harness {
         match self {
             Self::Claude => "claude-code",
             Self::Codex => "codex",
+            Self::Antigravity => "antigravity",
         }
     }
+}
+
+struct AntigravityObserved {
+    models: Vec<String>,
+    efforts: Vec<String>,
+    requests: Vec<Value>,
+}
+
+fn antigravity_conversation_id(path: &str) -> Option<String> {
+    let p = Path::new(path);
+    p.parent()?
+        .parent()?
+        .parent()?
+        .file_name()?
+        .to_str()
+        .map(String::from)
+}
+
+fn antigravity_transcripts(attempt_dir: &str) -> Result<Vec<String>> {
+    let brain = join(attempt_dir, "home/.gemini/antigravity-cli/brain");
+    let found = usage::antigravity::discover_transcripts(Path::new(&brain)).map_err(FileError)?;
+    Ok(found
+        .into_iter()
+        .map(|p| String::from_utf8_lossy(p.as_bytes()).into_owned())
+        .collect())
+}
+
+fn antigravity_observed(paths: &[String]) -> Result<AntigravityObserved> {
+    let mut models = BTreeSet::new();
+    let mut efforts = BTreeSet::new();
+    let mut requests = Vec::new();
+    for path in paths {
+        let conv = antigravity_conversation_id(path).unwrap_or_else(|| basename(path).to_string());
+        let mut by_step: std::collections::BTreeMap<u64, Value> = std::collections::BTreeMap::new();
+        for record in records(path)? {
+            if !is(at(&record, "type"), "PLANNER_RESPONSE") || !is(at(&record, "status"), "DONE") {
+                continue;
+            }
+            let step = at(&record, "step_index")
+                .py_str()
+                .parse::<u64>()
+                .unwrap_or(by_step.len() as u64);
+            let raw_model = at(&record, "model").as_str().unwrap_or("");
+            let (base_model, effort) = if raw_model.is_empty() {
+                (String::new(), None)
+            } else {
+                usage::antigravity::split_model_effort(raw_model)
+            };
+            if !base_model.is_empty() {
+                models.insert(base_model.clone());
+            }
+            if let Some(ref e) = effort {
+                efforts.insert(e.clone());
+            }
+            let row = object(vec![
+                ("transcript", text(&conv)),
+                ("step_index", int(step)),
+                (
+                    "model",
+                    if base_model.is_empty() {
+                        Value::Null
+                    } else {
+                        text(&base_model)
+                    },
+                ),
+                (
+                    "raw_model",
+                    if raw_model.is_empty() {
+                        Value::Null
+                    } else {
+                        text(raw_model)
+                    },
+                ),
+                ("effort", effort.map_or(Value::Null, |e| text(&e))),
+                ("input_tokens", at(&record, "input_tokens").clone()),
+                (
+                    "cache_read_tokens",
+                    get_or(&record, "cache_read_tokens", int(0)),
+                ),
+                ("output_tokens", at(&record, "output_tokens").clone()),
+            ]);
+            by_step.insert(step, row);
+        }
+        requests.extend(by_step.into_values());
+    }
+    Ok(AntigravityObserved {
+        models: models.into_iter().collect(),
+        efforts: efforts.into_iter().collect(),
+        requests,
+    })
 }
 
 /// A floor on the cost of the captured requests, for when the meter cannot read the whole stream. It never
@@ -1223,6 +1315,9 @@ fn captured_minimum(harness: Harness, captured: &[Value], pricing: &Pricing) -> 
                     + cached * rate.cache_read
                     + written * rate.cache_write_5m;
             }
+        } else if harness == Harness::Antigravity {
+            total += count(at(row, "input_tokens")) * rate.input
+                + count(at(row, "cache_read_tokens")) * rate.cache_read;
         } else {
             let written = count(at(row, "cache_creation_input_tokens"));
             let (mut short, mut long) = (
@@ -1324,6 +1419,39 @@ fn capture_gaps(
                 }
             }
         }
+    } else if harness == Harness::Antigravity {
+        for context in &contexts {
+            expect(at(context, "conversation_id"), "skill-attempt.json");
+        }
+        expect(at(&listed, "root_session_id"), "skill-attempt.json");
+        let stream = join(attempt_dir, "stdout.jsonl");
+        let content = if exists(&stream) {
+            read_lossy(&stream)?
+        } else {
+            String::new()
+        };
+        let lines = pytext::splitlines(&content);
+        let ended = lines.last().is_some_and(|line| {
+            pyjson::loads(line, Duplicates::KeepLast).is_ok_and(|record| {
+                is(at(&record, "event"), "result")
+                    && is(at(at(&record, "result"), "status"), "SUCCESS")
+            })
+        });
+        if !ended {
+            gaps.push("stdout.jsonl does not end with a SUCCESS result record".to_string());
+        }
+        if !lines.is_empty() {
+            for record in records(&stream)? {
+                if is(at(&record, "event"), "step_update") {
+                    for sub in array(at(
+                        at(at(&record, "step_update"), "subagent_info"),
+                        "subagents",
+                    )) {
+                        expect(at(sub, "conversation_id"), "stdout.jsonl");
+                    }
+                }
+            }
+        }
     } else {
         let lineage = array(at(&listed, "session_lineage"))
             .iter()
@@ -1368,6 +1496,18 @@ fn capture_gaps(
                 silent.contains(path) && turns.iter().all(|turn| is(at(turn, "type"), "user"));
             if !ended && !command_only && !repaired.contains(path) {
                 gaps.push(format!("{name} ends without end_turn"));
+            }
+        } else if harness == Harness::Antigravity {
+            let cid = antigravity_conversation_id(path).unwrap_or_else(|| name.to_string());
+            held.insert(cid.clone());
+            let has_response = records
+                .iter()
+                .any(|r| is(at(r, "type"), "PLANNER_RESPONSE") && is(at(r, "status"), "DONE"));
+            let last_done = records.last().is_some_and(|r| is(at(r, "status"), "DONE"));
+            if !has_response || !last_done {
+                gaps.push(format!(
+                    "{cid} does not end with a completed PLANNER_RESPONSE"
+                ));
             }
         } else {
             let meta = session_meta(&records).map_or(&NULL, |meta| at(meta, "payload"));
@@ -1834,7 +1974,7 @@ fn replay(
             normalize.sessions_dir = path("home/.codex/sessions");
             normalize_review::command(&normalize, &normalize_review::utc_now)
         }
-        Arm::ClaudeSkill | Arm::CodexSkill => {
+        Arm::ClaudeSkill | Arm::CodexSkill | Arm::AntigravitySkill => {
             let normalizer = skill_normalizer(&arguments.run)?;
             let report = codex_skill_report(attempt_dir, &native_file(&normalizer), false)?;
             match (thermo(&normalizer), report.root, report.report) {
@@ -1970,6 +2110,49 @@ fn meter(
                 prices,
                 report: None,
                 output: usage::codex::Output::Json,
+            })
+        } else {
+            usage::Outcome {
+                code: 2,
+                stdout: Vec::new(),
+                stderr: b"prices must be finite and non-negative".to_vec(),
+            }
+        };
+        (argv, outcome)
+    } else if harness == Harness::Antigravity {
+        let brain = join(attempt_dir, "home/.gemini/antigravity-cli/brain");
+        let stdout_path = join(attempt_dir, "stdout.jsonl");
+        let argv = vec![
+            executable,
+            "usage".into(),
+            "antigravity".into(),
+            "--brain-dir".into(),
+            brain.clone(),
+            "--stdout".into(),
+            stdout_path.clone(),
+            "--prices".into(),
+            prices,
+            "--cached-mult".into(),
+            general(rate.cache_read),
+            "--json".into(),
+        ];
+        let prices = usage::antigravity::Prices {
+            input: rate.input,
+            output: rate.output,
+            cached_mult: multiplier(rate.cache_read, rate.input),
+        };
+        let valid = [prices.input, prices.output, prices.cached_mult]
+            .iter()
+            .all(|value| value.is_finite() && *value >= 0.0);
+        let outcome = if valid {
+            usage::antigravity::run(&usage::antigravity::Options {
+                source: usage::antigravity::Source::Brain {
+                    brain_dir: brain.into_bytes(),
+                },
+                stdout: Some(stdout_path.into_bytes()),
+                prices,
+                report: None,
+                output: usage::antigravity::Output::Json,
             })
         } else {
             usage::Outcome {
@@ -2139,7 +2322,7 @@ fn read_metered(
         return Err(unreadable());
     }
     let priced = round6(cost);
-    if harness == Harness::Codex {
+    if matches!(harness, Harness::Codex | Harness::Antigravity) {
         return Ok(Metered {
             low: priced.clone(),
             high: priced.clone(),
@@ -2187,12 +2370,15 @@ fn native_relative(kind: Arm) -> &'static str {
         Arm::ReviewCode => "artifacts/composition.json",
         Arm::ClaudeBuiltin => "payload.json",
         Arm::Codex => "stdout.txt",
-        Arm::ClaudeSkill | Arm::CodexSkill => "native-artifacts.json",
+        Arm::ClaudeSkill | Arm::CodexSkill | Arm::AntigravitySkill => "native-artifacts.json",
     }
 }
 
 fn skill_runner(kind: Arm) -> bool {
-    matches!(kind, Arm::ClaudeSkill | Arm::CodexSkill)
+    matches!(
+        kind,
+        Arm::ClaudeSkill | Arm::CodexSkill | Arm::AntigravitySkill
+    )
 }
 
 /// Refuses unless this executable is the bench-tools the run's `runtimes.frozen.json` pins; `action` names what
@@ -2501,6 +2687,30 @@ fn file_attempt(arguments: &Arguments) -> Result<(Value, String)> {
         models = observed.models;
         efforts = observed.efforts;
         requests = observed.requests;
+    } else if kind == Arm::AntigravitySkill {
+        harness = Harness::Antigravity;
+        transcript_paths = antigravity_transcripts(&attempt_dir)?;
+        if transcript_paths.is_empty() {
+            if !stopped {
+                return refuse(format!(
+                    "no Antigravity transcripts under {attempt_dir}/home/.gemini/antigravity-cli/brain"
+                ));
+            }
+            notes.push("no Antigravity transcripts were produced".to_string());
+        }
+        meter_paths = transcript_paths.clone();
+        let observed = antigravity_observed(&transcript_paths)?;
+        models = observed.models;
+        efforts = observed.efforts;
+        requests = observed.requests;
+        if !matches!(skill_attempt, Value::Null) {
+            prompt_hash = at(&skill_attempt, "prompt_sha256").clone();
+            let runner_root = at(&skill_attempt, "root_session_id");
+            if runner_root.truthy() {
+                root = Some(runner_root.clone());
+            }
+        }
+        subagent_count = transcript_paths.len().saturating_sub(1);
     } else {
         harness = Harness::Claude;
         let subs;
@@ -2560,6 +2770,8 @@ fn file_attempt(arguments: &Arguments) -> Result<(Value, String)> {
     // a minimum and the total stays unknown.
     let captured = if harness == Harness::Codex {
         codex_responses(&transcript_paths)?
+    } else if harness == Harness::Antigravity {
+        requests.clone()
     } else {
         claude_observed(&meter_paths, true)?.requests
     };
@@ -2635,7 +2847,10 @@ fn file_attempt(arguments: &Arguments) -> Result<(Value, String)> {
         Some(_) if harness == Harness::Codex && !root_value.truthy() => {
             unmetered = Some("no root Codex session was observed".to_string());
         }
-        Some(_) if harness == Harness::Claude && meter_paths.is_empty() => {
+        Some(_)
+            if matches!(harness, Harness::Claude | Harness::Antigravity)
+                && meter_paths.is_empty() =>
+        {
             unmetered = Some("no metered transcript was observed".to_string());
         }
         Some(pricing) => {
@@ -3041,6 +3256,12 @@ fn file_attempt(arguments: &Arguments) -> Result<(Value, String)> {
     if is_file(&a("home/.codex/config.toml")) {
         file(&a("home/.codex/config.toml"), &o("codex-config.toml"))?;
     }
+    if is_file(&a("antigravity-settings.json")) {
+        file(
+            &a("antigravity-settings.json"),
+            &o("antigravity-settings.json"),
+        )?;
+    }
     let mut native_name = basename(native_rel).to_string();
     let mut filed_native = None;
     let mut artifact_storage = Value::Null;
@@ -3161,10 +3382,12 @@ fn file_attempt(arguments: &Arguments) -> Result<(Value, String)> {
                 at(at(&read_json(native)?, "run"), "coverage"),
                 "complete",
             )),
-            (Some(_), Arm::ClaudeSkill | Arm::CodexSkill) if thermo(&normalizer) => {
+            (Some(_), Arm::ClaudeSkill | Arm::CodexSkill | Arm::AntigravitySkill)
+                if thermo(&normalizer) =>
+            {
                 Value::Bool(!at(&read_json(&a("skill-attempt.json"))?, "violations").truthy())
             }
-            (Some(native), Arm::ClaudeSkill | Arm::CodexSkill) => {
+            (Some(native), Arm::ClaudeSkill | Arm::CodexSkill | Arm::AntigravitySkill) => {
                 Value::Bool(is(at(&read_json(native)?, "status"), "complete"))
             }
             _ => Value::Null,
@@ -3615,6 +3838,34 @@ mod tests {
         let first = found.lines().next().expect("a line").to_string();
         assert_eq!(found, format!("{first}\n").repeat(4096));
         assert_eq!(staged_files(&base), [] as [String; 0]);
+        fs::remove_dir_all(&base).expect("cleanup");
+    }
+
+    #[test]
+    fn antigravity_observed_reads_root_and_subagent_models_and_effort() {
+        let base = publish_directory("antigravity-observed");
+        let root_log =
+            base.join("home/.gemini/antigravity-cli/brain/conv-root/.system_generated/logs");
+        let child_log =
+            base.join("home/.gemini/antigravity-cli/brain/conv-child/.system_generated/logs");
+        fs::create_dir_all(&root_log).unwrap();
+        fs::create_dir_all(&child_log).unwrap();
+        fs::write(
+            root_log.join("transcript_full.jsonl"),
+            "{\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"step_index\":1,\"model\":\"gemini-4-neon-high\",\"input_tokens\":100,\"cache_read_tokens\":50,\"output_tokens\":20}\n",
+        )
+        .unwrap();
+        fs::write(
+            child_log.join("transcript_full.jsonl"),
+            "{\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"step_index\":1,\"model\":\"gemini-4-neon-high\",\"input_tokens\":200,\"cache_read_tokens\":0,\"output_tokens\":40}\n",
+        )
+        .unwrap();
+        let transcripts = antigravity_transcripts(base.to_str().unwrap()).unwrap();
+        assert_eq!(transcripts.len(), 2);
+        let observed = antigravity_observed(&transcripts).unwrap();
+        assert_eq!(observed.models, vec!["gemini-4-neon".to_string()]);
+        assert_eq!(observed.efforts, vec!["high".to_string()]);
+        assert_eq!(observed.requests.len(), 2);
         fs::remove_dir_all(&base).expect("cleanup");
     }
 }

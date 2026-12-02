@@ -481,6 +481,65 @@ impl Web {
         Ok(web)
     }
 
+    /// Antigravity's `search_web`, `read_url_content` and `open_browser_url` calls from root and subagent
+    /// `transcript_full.jsonl` files, with any URLs returned in search summaries.
+    pub fn antigravity(files: &[PyPath]) -> Result<Web, String> {
+        let mut web = Web::default();
+        for path in files {
+            let rows = records(path)?;
+            for (index, record) in rows.iter().enumerate() {
+                if member_str(record, "type") != Some("PLANNER_RESPONSE") {
+                    continue;
+                }
+                let Some(calls) = member(record, "tool_calls").and_then(Value::as_array) else {
+                    continue;
+                };
+                for (call_idx, call) in calls.iter().enumerate() {
+                    let name = member_str(call, "name").unwrap_or("");
+                    let args = member(call, "args").and_then(Value::as_object);
+                    let field = |keys: &[&str]| -> Option<String> {
+                        let args = args?;
+                        keys.iter()
+                            .find_map(|key| args.get(key).and_then(Value::as_str))
+                            .map(String::from)
+                    };
+                    match name {
+                        "read_url_content" => {
+                            web.fetches.push((
+                                "read_url_content",
+                                field(&["Url", "url"]).unwrap_or_default(),
+                            ));
+                        }
+                        "open_browser_url" => {
+                            web.fetches.push((
+                                "open_browser_url",
+                                field(&["Url", "url"]).unwrap_or_default(),
+                            ));
+                        }
+                        "search_web" => {
+                            let query = field(&["query", "Query"]).unwrap_or_default();
+                            // Tool outputs follow the PLANNER_RESPONSE in call order as GENERIC steps.
+                            let output_urls = rows
+                                .get(index + 1 + call_idx)
+                                .filter(|row| member_str(row, "type") == Some("GENERIC"))
+                                .and_then(|row| member_str(row, "content"))
+                                .map(|text| {
+                                    linked_urls(text).map(String::from).collect::<Vec<_>>()
+                                });
+                            web.searches.push(Search {
+                                tool: "search_web",
+                                query,
+                                results: output_urls,
+                            });
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        Ok(web)
+    }
+
     pub fn check(&self, task: &Task, flags: &mut Flags) {
         for (tool, url) in &self.fetches {
             flags.url(task, tool, url);
