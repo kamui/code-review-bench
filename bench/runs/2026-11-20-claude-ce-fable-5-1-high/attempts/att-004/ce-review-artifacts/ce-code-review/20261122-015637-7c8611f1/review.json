@@ -1,0 +1,133 @@
+{
+  "status": "complete",
+  "verdict": "Not ready",
+  "scope": {
+    "base": "ccb4bcb4c2b841d89b0e88303a97bf4604a5795f",
+    "branch": "review-head",
+    "head_sha": "36549bca3a63d581f7b68d08054a7813c1e6a499",
+    "pr_url": "https://github.com/bokeh/bokeh/pull/9232",
+    "files_changed": 2
+  },
+  "intent": "Fix the DatePicker (pikaday-based) showing the selected date one day behind for users in UTC-positive timezones (#9129) by shifting the incoming Date by the browser's local timezone offset before extracting its ISO calendar date in _unlocal_date, and add the first Selenium integration tests for DatePicker (label render, JS on_change value, server round trip). Must not regress date display in other timezones or the Python-supplied value/min_date/max_date path that _unlocal_date also serves.",
+  "intent_confidence": "explicit",
+  "reviewers": ["correctness", "adversarial"],
+  "findings": [
+    {
+      "#": 1,
+      "title": "Python-supplied dates display one day early in UTC-negative browsers",
+      "severity": "P1",
+      "file": "bokehjs/src/lib/models/widgets/date_picker.ts",
+      "line": 83,
+      "confidence": 100,
+      "autofix_class": "manual",
+      "owner": "downstream-resolver",
+      "requires_verification": true,
+      "pre_existing": false,
+      "suggested_fix": "_unlocal_date receives two different kinds of input and the new offset shift is only right for one of them. Python serializes value/min_date/max_date as a NUMBER (ms at UTC midnight, bokeh/util/serialization.py:184), while _on_select stores a toDateString() STRING that JavaScript parses as LOCAL midnight. Branch on the raw model value instead of applying one shift to both, and do not mutate the argument: `_unlocal_date(value: string | number): Date { const d = new Date(value); if (typeof value === 'string') return new Date(d.getFullYear(), d.getMonth(), d.getDate()); return new Date(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate()) }` and change the three render() call sites to pass this.model.value / min_date / max_date directly. Assumption: Python never sends a non-ISO date string (Date.transform normalizes strings to datetime.date, which serializes as a number). Verify under TZ=America/Los_Angeles and TZ=Europe/Paris for both input kinds.",
+      "first_evidence": "bokehjs/src/lib/models/widgets/date_picker.ts:83 -- date.setTime(date.getTime() - timeOffsetInMS)",
+      "why_it_matters": "For every user west of UTC (all of the Americas), a DatePicker created from Python with value=date(2019, 9, 20) now opens showing Sep 19, min_date=Sep 1 becomes Aug 31, and max_date=date.today() becomes yesterday, so today is greyed out and unselectable. The old code was correct for these users; the change trades the UTC-positive bug in #9129 for the mirror-image bug in UTC-negative zones. The shift is right only for the local-midnight string _on_select writes back, not for the UTC-midnight number Python sends, because the two inputs have different semantics and a single offset shift cannot serve both.",
+      "evidence": [
+        "bokehjs/src/lib/models/widgets/date_picker.ts:83 -- date.setTime(date.getTime() - timeOffsetInMS)",
+        "bokehjs/src/lib/models/widgets/date_picker.ts:82 -- const timeOffsetInMS = date.getTimezoneOffset() * 60000",
+        "bokehjs/src/lib/models/widgets/date_picker.ts:68 -- defaultDate: this._unlocal_date(new Date(this.model.value)),  (lines 70-71 do the same for min_date / max_date)",
+        "bokehjs/src/lib/models/widgets/date_picker.ts:95 -- this.model.value = date.toDateString()  (string input, parsed as local midnight on re-render)",
+        "bokeh/util/serialization.py:184 -- return (dt.datetime(*obj.timetuple()[:6]) - DT_EPOCH).total_seconds() * 1000  (numeric input: UTC midnight of the Python date)",
+        "node v24 reproduction (scratch-unlocal-tz-check.js in the run dir): Python value 2019-09-20 -> new code shows 2019-09-19 under TZ=America/Los_Angeles, America/New_York, America/Sao_Paulo, Pacific/Honolulu; old code showed 2019-09-20 in all of them. Selection string 'Mon Sep 16 2019' -> new code correct in every zone tested, old code one day early under Europe/Paris, Europe/London, Asia/Tokyo, Pacific/Kiritimati.",
+        "bokehjs/src/lib/models/widgets/date_picker.ts:81 -- comment claims the result is 'agnostic to their local systems's timezone'; the node table above shows it is not."
+      ],
+      "reviewers": ["correctness", "adversarial"],
+      "independent_reviewers": ["adversarial"]
+    },
+    {
+      "#": 2,
+      "title": "New DatePicker tests cannot detect the timezone bug or the regression",
+      "severity": "P2",
+      "file": "tests/integration/widgets/test_datepicker.py",
+      "line": 65,
+      "confidence": 75,
+      "autofix_class": "manual",
+      "owner": "downstream-resolver",
+      "requires_verification": true,
+      "pre_existing": false,
+      "suggested_fix": "Before clicking, assert the initially rendered value that comes from the Python model: `assert page.driver.find_element_by_css_selector('.bk-input').get_attribute('value') == 'Fri Sep 20 2019'`, and assert the min_date cell is not disabled. Then make the browser timezone part of the matrix, e.g. parametrize over ('UTC', 'Europe/Paris', 'America/Los_Angeles') and launch the driver with that TZ (headless Chrome on Linux honors the TZ environment variable; alternatively use DevTools Emulation.setTimezoneOverride via driver.execute_cdp_cmd). Assumption: the shared driver fixture in bokeh/_testing/plugins can take a per-test TZ, which is a small fixture change. A cheaper complement is a bokehjs unit test of _unlocal_date under several TZ values, since bokehjs tests run under node.",
+      "first_evidence": "tests/integration/widgets/test_datepicker.py:65 -- assert results['value'] == 'Mon Sep 16 2019'",
+      "why_it_matters": "The three tests are presented as covering the #9129 fix, but on the UTC CI runner they pass with the original bug present and with the regression in finding 1 present. The value assertion on line 65 reads what _on_select emitted for the clicked cell, which was already correct before the PR. The re-rendered input assertion on line 68 does pass through _unlocal_date, but only discriminates in a non-UTC browser. No test reads the initially rendered date from a Python-supplied value, min_date, or max_date, which is exactly the path the fix regresses.",
+      "evidence": [
+        "tests/integration/widgets/test_datepicker.py:65 -- assert results['value'] == 'Mon Sep 16 2019'",
+        "tests/integration/widgets/test_datepicker.py:68 -- assert el.get_attribute('value') == 'Mon Sep 16 2019'  (post-click re-render; identical result for old and new code when the browser runs in UTC)",
+        "tests/integration/widgets/test_datepicker.py:43,53,78 -- value=datetime(2019, 9, 20), min_date=datetime(2019, 9, 1), max_date=datetime.utcnow() are set but their rendered form is never asserted",
+        "node v24 reproduction under TZ=UTC: old and new _unlocal_date return identical dates for both input kinds, so a UTC browser cannot tell them apart."
+      ],
+      "reviewers": ["adversarial"],
+      "independent_reviewers": ["adversarial"]
+    }
+  ],
+  "actionable_findings": [
+    {
+      "#": 1,
+      "title": "Python-supplied dates display one day early in UTC-negative browsers",
+      "severity": "P1",
+      "file": "bokehjs/src/lib/models/widgets/date_picker.ts",
+      "line": 83,
+      "confidence": 100,
+      "autofix_class": "manual",
+      "owner": "downstream-resolver",
+      "requires_verification": true,
+      "pre_existing": false,
+      "suggested_fix": "_unlocal_date receives two different kinds of input and the new offset shift is only right for one of them. Python serializes value/min_date/max_date as a NUMBER (ms at UTC midnight, bokeh/util/serialization.py:184), while _on_select stores a toDateString() STRING that JavaScript parses as LOCAL midnight. Branch on the raw model value instead of applying one shift to both, and do not mutate the argument: `_unlocal_date(value: string | number): Date { const d = new Date(value); if (typeof value === 'string') return new Date(d.getFullYear(), d.getMonth(), d.getDate()); return new Date(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate()) }` and change the three render() call sites to pass this.model.value / min_date / max_date directly. Assumption: Python never sends a non-ISO date string (Date.transform normalizes strings to datetime.date, which serializes as a number). Verify under TZ=America/Los_Angeles and TZ=Europe/Paris for both input kinds.",
+      "first_evidence": "bokehjs/src/lib/models/widgets/date_picker.ts:83 -- date.setTime(date.getTime() - timeOffsetInMS)",
+      "reviewers": ["correctness", "adversarial"],
+      "independent_reviewers": ["adversarial"]
+    },
+    {
+      "#": 2,
+      "title": "New DatePicker tests cannot detect the timezone bug or the regression",
+      "severity": "P2",
+      "file": "tests/integration/widgets/test_datepicker.py",
+      "line": 65,
+      "confidence": 75,
+      "autofix_class": "manual",
+      "owner": "downstream-resolver",
+      "requires_verification": true,
+      "pre_existing": false,
+      "suggested_fix": "Before clicking, assert the initially rendered value that comes from the Python model: `assert page.driver.find_element_by_css_selector('.bk-input').get_attribute('value') == 'Fri Sep 20 2019'`, and assert the min_date cell is not disabled. Then make the browser timezone part of the matrix, e.g. parametrize over ('UTC', 'Europe/Paris', 'America/Los_Angeles') and launch the driver with that TZ (headless Chrome on Linux honors the TZ environment variable; alternatively use DevTools Emulation.setTimezoneOverride via driver.execute_cdp_cmd). Assumption: the shared driver fixture in bokeh/_testing/plugins can take a per-test TZ, which is a small fixture change. A cheaper complement is a bokehjs unit test of _unlocal_date under several TZ values, since bokehjs tests run under node.",
+      "first_evidence": "tests/integration/widgets/test_datepicker.py:65 -- assert results['value'] == 'Mon Sep 16 2019'",
+      "reviewers": ["adversarial"],
+      "independent_reviewers": ["adversarial"]
+    }
+  ],
+  "triage_groups": [],
+  "pre_existing_findings": [],
+  "requirements_completeness": null,
+  "learnings": [],
+  "agent_native_gaps": [],
+  "deployment_notes": [],
+  "residual_risks": [
+    "Python datetime values with a non-midnight time component (the new tests use max_date=datetime.utcnow()) are also shifted by the local offset; a UTC time late in the day viewed from a UTC-positive browser can roll max_date to the next calendar day. Narrow, and resolved by the same input-kind split proposed in finding 1.",
+    "pikaday is a vendored fork that is not installed in this clone; the assumption that it renders a Date by its local-time components rests on the existing `new Date(y, m-1, d)` construction and the issue discussion, not on executing pikaday.",
+    "No browser or project build was available. The timezone arithmetic was reproduced in node v24 with TZ set (UTC, Europe/Paris, Europe/London, Asia/Tokyo, Pacific/Kiritimati, America/Los_Angeles, America/New_York, America/Sao_Paulo, Pacific/Honolulu), which shares ECMAScript Date semantics with Chrome but not necessarily its ICU data version."
+  ],
+  "testing_gaps": [
+    "No bokehjs unit test pins _unlocal_date for both input kinds (numeric UTC-midnight timestamp and toDateString() string) under UTC-positive and UTC-negative TZ values; bokehjs tests run under node where TZ can be set, making this the cheapest regression guard for #9129 and for finding 1."
+  ],
+  "coverage": {
+    "depth": "focused",
+    "path": "Focused path: correctness review performed in the orchestrator context plus one independent adversarial read. No other reviewer agents were dispatched and no validator batch ran.",
+    "adversarial": {
+      "route": "local-adversarial-fallback",
+      "cross_model_pass": "not run",
+      "reason": "The cross-model peer is unavailable in this single-model invocation (user-directed; no external model CLI may be used), so the adversarial lens ran as one in-process adversarial-reviewer subagent on the session model (claude family). Agreement between the two reads is corroboration from the same serving family and did not promote confidence.",
+      "independence_verified": false,
+      "artifact": "adversarial.json"
+    },
+    "scope_mode": "base: on current checkout (local); UNTRACKED: none",
+    "criteria_files": "None govern the change: no CODING_STANDARDS.md, CLAUDE.md, or AGENTS.md exists anywhere in the reviewed tree (search completed successfully).",
+    "compound_packs": "None declared in the checkout; none applied.",
+    "plan": "No plan found: no plan: argument, no docs/plans directory, no plan path in the PR body, and the branch name yields no usable keywords. requirements_completeness is therefore null.",
+    "not_assessed": ["learnings", "agent_native_gaps", "deployment_notes", "pre_existing_findings", "triage_groups"],
+    "execution": "Project build, npm install, the Selenium integration suite, and a browser were unavailable; the new integration tests were not executed. Scratch JavaScript was run with node v24 under the work directory with TZ set to verify the date arithmetic; the clone was not modified.",
+    "scope_facts": {"exec_nontest_lines": 8, "changed_lines": 106, "size_band": "small", "unclassified_lines": {}, "hard_block_full": false, "silent_pass_classes": []}
+  },
+  "artifact_path": "/home/jack/.t3/bench-runs-lanes/ce-fable-51/2026-11-20-claude-ce-fable-5-1-high/att-004/clone-work/ce-review-artifacts/ce-code-review/20261122-015637-7c8611f1",
+  "run_id": "20261122-015637-7c8611f1"
+}
