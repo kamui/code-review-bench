@@ -375,7 +375,8 @@ static MENTION: LazyLock<Regex> = LazyLock::new(|| {
 static BUILTIN_HEADER: LazyLock<Regex> = LazyLock::new(|| {
     compile(r"(?m)^`(high effort|medium effort|low effort|minimal prompt)[^`]*`$")
 });
-static DIFF_CMD: LazyLock<Regex> = LazyLock::new(|| compile(r"git\s+diff\s+[^;&|\n]*"));
+static DIFF_CMD: LazyLock<Regex> =
+    LazyLock::new(|| compile(r#"git\s+(?:-C\s+(?:'[^']*'|"[^"]*"|\S+)\s+)*diff\s+[^;&|\n]*"#));
 static DATA_SINK: LazyLock<Regex> = LazyLock::new(|| {
     compile(r#"(?:^|&&|\|\||;)\s*(?:cat|tee)\b[^|;&<]*<<-?\s*(['"]?)\w+\1[^|;&]*$"#)
 });
@@ -2726,6 +2727,13 @@ mod tests {
         let items = searches.as_array().unwrap();
         assert_eq!(items.len(), 1);
         assert_eq!(member_str(&items[0], "query"), Some("upstream issue"));
+        assert_eq!(
+            all(&DIFF_CMD, "ls && git -C /tmp/c diff main...review-head")
+                .iter()
+                .filter_map(|m| group(m, 0))
+                .collect::<Vec<_>>(),
+            vec!["git -C /tmp/c diff main...review-head"]
+        );
         let _ = std::fs::remove_dir_all(&base);
     }
 }
