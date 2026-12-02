@@ -1,0 +1,430 @@
+{
+  "status": "complete",
+  "verdict": "Ready with fixes",
+  "verdict_reasoning": "The Content-Type normalization itself is correct and tested, but the new parseFormData body path regresses HonoRequest's body-method ordering contract: #1 (P1, confirmed, three reviewers reproduced HEAD against base) makes `await c.req.formData()` followed by `c.req.parseBody()` throw a TypeError (a 500) for multipart and return a garbage key for urlencoded, and #2 (P2, confirmed, concurrency) makes the concurrent `Promise.all([parseBody(), formData()])` form reject. Both come from the same block (src/utils/body.ts:126-130) and share one fix: reuse an existing bodyCache.formData before consuming the body and assign the formData promise to the cache synchronously before the first await. #3 (P2) is the missing discriminating test for the cache contract. No P0; the open P1 caps the verdict at Ready with fixes. The single most important thing to do is the parseFormData restructure in triage group 'parseFormData bodyCache ordering regressions' (#1 first).",
+  "fix_order": [
+    "#1 src/utils/body.ts:126 (P1, manual -> downstream-resolver): reuse bodyCache.formData when present before calling arrayBuffer(); add the formData()->parseBody() tests",
+    "#2 src/utils/body.ts:130 (P2, manual -> downstream-resolver): in the same change, assign the arrayBuffer().then(bufferToFormData) chain to bodyCache.formData synchronously; add the Promise.all test",
+    "#3 src/utils/body.ts:130 (P2, gated_auto -> downstream-resolver): replace the vacuous .not.toThrow() assertions in src/request.test.ts:378-381 with awaited assertions on formData()/text() after parseBody()"
+  ],
+  "scope": {
+    "base": "9728702911073aec5a63a3ba2840b7240e5d3205",
+    "branch": "review-head",
+    "head_sha": "5226d4165d48643586152614cbd07422a0ab7a22",
+    "pr_url": "https://github.com/honojs/hono/pull/5067",
+    "files_changed": 6
+  },
+  "intent": "Fix honojs/hono#5060 - make Content-Type media-type matching case-insensitive in parseBody() (src/utils/body.ts) and validator() for the 'json' and 'form' targets (src/validator/validator.ts), so requests with values like `Application/JSON` or `Multipart/Form-Data; boundary=...` are parsed and validated instead of being silently skipped and yielding `{}`. To do this, parseFormData now reads the body as an ArrayBuffer and builds FormData through bufferToFormData (src/utils/buffer.ts), which lowercases only the media type and keeps parameters such as the boundary intact; the resulting FormData promise is cached on HonoRequest.bodyCache so a later c.req.formData() reuses the already-consumed body. Must not regress existing content-type handling (charset/boundary parameters), HonoRequest body caching / request-clone semantics, or error behavior for malformed bodies.",
+  "intent_confidence": "explicit",
+  "reviewers": [
+    "correctness",
+    "testing",
+    "security",
+    "adversarial"
+  ],
+  "findings": [
+    {
+      "#": 1,
+      "title": "formData() before parseBody() now fails: parseFormData ignores an existing bodyCache.formData and re-serializes the body",
+      "severity": "P1",
+      "category": "correctness-regression",
+      "file": "src/utils/body.ts",
+      "line": 126,
+      "confidence": 100,
+      "autofix_class": "manual",
+      "owner": "downstream-resolver",
+      "requires_verification": true,
+      "pre_existing": false,
+      "suggested_fix": "In parseFormData, reuse an already-cached FormData before consuming the body, mirroring src/validator/validator.ts:115-121:\n\n```ts\nasync function parseFormData<T extends BodyData>(request, options) {\n  let formDataPromise: Promise<FormData>\n  if (request instanceof HonoRequest && request.bodyCache.formData) {\n    formDataPromise = Promise.resolve(request.bodyCache.formData)\n  } else {\n    const headers = request instanceof HonoRequest ? request.raw.headers : request.headers\n    const arrayBuffer = await (request as Request).arrayBuffer()\n    formDataPromise = bufferToFormData(arrayBuffer, headers.get('Content-Type') || '')\n    if (request instanceof HonoRequest) {\n      request.bodyCache.formData = formDataPromise as unknown as FormData\n    }\n  }\n  const formData = await formDataPromise\n  ...\n}\n```\n\nAdd to src/request.test.ts under `describe('req.parseBody()')`:\n\n```ts\nit('should parse form data after formData() was already called', async () => {\n  const data = new FormData()\n  data.append('foo', 'bar')\n  const req = new HonoRequest(new Request('http://localhost', { method: 'POST', body: data }))\n  expect((await req.formData()).get('foo')).toBe('bar')\n  expect((await req.parseBody())['foo']).toBe('bar')\n})\n```\n\nAlso cover the urlencoded variant: `await req.formData(); expect((await req.parseBody())['foo']).toBe('bar')` with a URLSearchParams body (it currently returns a garbage key built from the re-serialized multipart text instead of throwing).",
+      "first_evidence": "src/utils/body.ts:126-127: `const arrayBuffer = await (request as Request).arrayBuffer()` / `const formDataPromise = bufferToFormData(arrayBuffer, headers.get('Content-Type') || '')`",
+      "why_it_matters": "Any middleware or handler that calls `await c.req.formData()` and later `c.req.parseBody()` on the same request (the documented 'body methods are cached, call them in any order' pattern) worked at the base commit and now breaks: multipart requests throw `TypeError: Failed to parse body as FormData.` (surfacing as a 500), and urlencoded requests silently return a single garbage key built from a multipart boundary line instead of the real fields. parseFormData now unconditionally calls `request.arrayBuffer()`; when `bodyCache` only holds `formData`, `#cachedBody('arrayBuffer')` (src/request.ts:228-235) derives bytes via `new Response(FormData).arrayBuffer()`, which re-encodes the body with a fresh undici boundary, while `bufferToFormData` is handed the original Content-Type (old boundary / urlencoded), so the parse fails or misparses. The rejected promise is then written into `bodyCache.formData` (line 130), so every later `c.req.formData()` on that request fails too. Three reviewers reproduced HEAD-vs-base independently. Reusing an existing `bodyCache.formData` first, exactly as validator.ts:115-116 already does, restores the old behavior while keeping the new arrayBuffer path for the uncached case.",
+      "evidence": [
+        "src/utils/body.ts:126-127: `const arrayBuffer = await (request as Request).arrayBuffer()` / `const formDataPromise = bufferToFormData(arrayBuffer, headers.get('Content-Type') || '')`",
+        "src/request.ts:228-235: `const anyCachedKey = Object.keys(bodyCache)[0]` ... `return (bodyCache[anyCachedKey] as Promise<BodyInit>).then((body) => { ... return new Response(body)[key]() })` -- with bodyCache = {formData}, arrayBuffer() is derived by re-serializing the FormData with a new boundary.",
+        "Trigger: `const req = new HonoRequest(new Request(url, {method:'POST', body: formData})); await req.formData(); await req.parseBody()`.",
+        "Execution path: req.formData() -> bodyCache.formData = raw.formData(). parseBody() -> parseFormData -> req.arrayBuffer() -> #cachedBody('arrayBuffer'): no arrayBuffer entry, anyCachedKey='formData' -> new Response(<FormData>).arrayBuffer() produces bytes with boundary `----formdata-undici-<random>` -> bufferToFormData(bytes, 'multipart/form-data; boundary=<ORIGINAL>') -> boundary mismatch -> TypeError.",
+        "Reproduced with scratch script at HEAD (node, undici): multipart -> `THREW TypeError Failed to parse body as FormData.`; urlencoded (Content-Type application/x-www-form-urlencoded;charset=UTF-8) -> returns `{\"------formdata-undici-097711275981\\r\\nContent-Disposition: form-data; name\":\"\\\"foo\\\"\\r\\n\\r\\nbar\\r\\n------formdata-undici-097711275981--\\r\\n\"}` instead of `{foo:'bar'}`.",
+        "Same two scenarios against the base-commit src/utils/body.ts (git show 9728702:src/utils/body.ts) return `{\"foo\":\"bar\"}` in both cases, because base called `request.formData()` which hit the `if (cachedBody) return cachedBody` branch at src/request.ts:224.",
+        "src/validator/validator.ts:115-116 already implements the cache-reuse guard (`if (c.req.bodyCache.formData) { formData = await c.req.bodyCache.formData }`), so validator('form')->parseBody still works (verified), but the plain formData()->parseBody path does not.",
+        "src/utils/body.ts:126 `const arrayBuffer = await (request as Request).arrayBuffer()` (new in diff; previously `await (request as Request).formData()`)",
+        "src/utils/body.ts:130 `request.bodyCache.formData = formDataPromise as unknown as FormData` overwrites any pre-existing cached FormData with the (rejected) new promise",
+        "src/request.ts:228-235 `const anyCachedKey = Object.keys(bodyCache)[0] ... return new Response(body)[key]()` re-serializes a cached FormData with a new boundary when `arrayBuffer` is requested",
+        "Scratch run against HEAD (tmp/probe.mjs): `FAIL formData then parseBody Failed to parse body as FormData.`; same sequence against base-commit body.ts: `BASE OK formData then parseBody bar {\"foo\":\"bar\"}`",
+        "src/request.test.ts:368-382 `should parse form data` is the only HonoRequest+form parseBody test and calls parseBody() first; no test calls formData() before parseBody()",
+        "src/utils/body.ts:126: `  const arrayBuffer = await (request as Request).arrayBuffer()`",
+        "src/request.ts:228-235: `const anyCachedKey = Object.keys(bodyCache)[0]` ... `return new Response(body)[key]()` -- when only 'formData' is cached, the FormData is re-serialized with a new boundary, not the original bytes",
+        "src/utils/body.ts:127: `const formDataPromise = bufferToFormData(arrayBuffer, headers.get('Content-Type') || '')` -- parses the re-serialized bytes against the original header's boundary",
+        "Base (9728702) body.ts: `const formData = await (request as Request).formData()` -- went through #cachedBody('formData') and reused the cached promise",
+        "Executed scratch script against HEAD: 'A multipart formData()->parseBody() THREW Failed to parse body as FormData.' and 'B urlencoded formData()->parseBody() parsed: {\"------formdata-undici-...\\r\\nContent-Disposition: form-data; name\": \"\\\"message\\\"\\r\\n\\r\\nhello\\r\\n...\"}'",
+        "Same script against base sources: 'A ... {\"formDataKeys\":[\"message\"],\"parsed\":{\"message\":\"hello\"}}' and 'B ... {\"parsed\":{\"message\":\"hello\"}}'",
+        "src/validator/validator.ts:115-116 already implements the reuse pattern: `if (c.req.bodyCache.formData) { formData = await c.req.bodyCache.formData }`"
+      ],
+      "reviewers": [
+        "adversarial",
+        "correctness",
+        "testing"
+      ],
+      "independent_reviewers": [
+        "adversarial",
+        "correctness",
+        "testing"
+      ],
+      "validation_status": "confirmed",
+      "validation_reason": "Reproduced on Node v24.21.0 (undici) at HEAD 5226d41: `await req.formData(); await parseBody(req)` on a HonoRequest throws TypeError 'Failed to parse body as FormData.' for multipart and returns a single garbage key for urlencoded, and a subsequent req.formData() also throws, while the identical calls against base 9728702 src/utils/body.ts return {foo:'bar'}; cause is src/utils/body.ts:126 calling arrayBuffer() which src/request.ts:228-235 derives by re-serializing the cached FormData with a new boundary, then body.ts:130 overwrites bodyCache.formData with the rejected promise; precondition is formData() called before parseBody() on the same HonoRequest with a form body (reachable from any user middleware; incidence in this repo's own callers not measured).",
+      "protected_subject": "public-contract"
+    },
+    {
+      "#": 2,
+      "title": "Composition: concurrent parseBody() and formData() now rejects",
+      "severity": "P2",
+      "category": "concurrency-regression",
+      "file": "src/utils/body.ts",
+      "line": 130,
+      "confidence": 100,
+      "autofix_class": "manual",
+      "owner": "downstream-resolver",
+      "requires_verification": true,
+      "pre_existing": false,
+      "suggested_fix": "Build and cache the promise chain synchronously instead of awaiting first: `const ct = headers.get('Content-Type') || ''; const formDataPromise = (request as Request).arrayBuffer().then((buf) => bufferToFormData(buf, ct)); if (request instanceof HonoRequest) { request.bodyCache.formData = formDataPromise as unknown as FormData }; const formData = await formDataPromise`. Combine with the existing-cache short-circuit from the previous finding. Add a test: `const [p, f] = await Promise.all([req.parseBody(), req.formData()])`.",
+      "first_evidence": "src/utils/body.ts:126-130: `const arrayBuffer = await (request as Request).arrayBuffer()` ... `request.bodyCache.formData = formDataPromise as unknown as FormData` -- the cache entry is written only after the await.",
+      "why_it_matters": "`Promise.all([c.req.parseBody(), c.req.formData()])` (or any interleaving where formData() is invoked after parseBody() starts but before its first await resolves) succeeded at base and now rejects with `Content-Type was not one of \"multipart/form-data\" or \"application/x-www-form-urlencoded\"`. The cache write at line 130 happens only after `await arrayBuffer()` resolves, so during that window `bodyCache` holds just `arrayBuffer`, and a concurrent `formData()` derives via `new Response(arrayBuffer).formData()` which has no Content-Type header. Assigning the formData promise to `bodyCache.formData` synchronously (before any await) closes the window and also makes the fix for the preceding finding natural.",
+      "evidence": [
+        "src/utils/body.ts:126-130: `const arrayBuffer = await (request as Request).arrayBuffer()` ... `request.bodyCache.formData = formDataPromise as unknown as FormData` -- the cache entry is written only after the await.",
+        "src/request.ts:228-234: concurrent formData() with bodyCache = {arrayBuffer: Promise} falls into `anyCachedKey` branch and runs `new Response(body)['formData']()` on a Response with no Content-Type.",
+        "Reproduced: HEAD `Promise.all([parseBody(req), req.formData()])` -> `THREW Content-Type was not one of \"multipart/form-data\" or \"application/x-www-form-urlencoded\".`; base body.ts same call -> `OK {\"p\":{\"foo\":\"bar\"},\"foo\":\"bar\"}` (base set bodyCache.formData synchronously via raw.formData())."
+      ],
+      "reviewers": [
+        "adversarial"
+      ],
+      "independent_reviewers": [
+        "adversarial"
+      ],
+      "validation_status": "confirmed",
+      "validation_reason": "Reproduced on Node v24.21.0 at HEAD 5226d41: `Promise.all([parseBody(req), req.formData()])` on a multipart or urlencoded HonoRequest throws TypeError 'Content-Type was not one of \"multipart/form-data\" or \"application/x-www-form-urlencoded\"', while the same call against base 9728702 body.ts returns {foo:'bar'}; src/utils/body.ts:126-130 writes bodyCache.formData only after `await arrayBuffer()`, so a formData() call in that window hits src/request.ts:228-234 and runs new Response(arrayBuffer).formData() with no Content-Type; precondition is formData() invoked between parseBody() start and its first await resolving (incidence in real callers not measured).",
+      "protected_subject": "concurrency"
+    },
+    {
+      "#": 3,
+      "title": "New bodyCache.formData reuse has only vacuous test coverage",
+      "severity": "P2",
+      "category": "test-coverage",
+      "file": "src/utils/body.ts",
+      "line": 130,
+      "confidence": 75,
+      "autofix_class": "gated_auto",
+      "owner": "downstream-resolver",
+      "requires_verification": true,
+      "pre_existing": false,
+      "suggested_fix": "In src/request.test.ts `describe('req.parseBody()')`, replace or supplement the `.not.toThrow()` assertions in `should parse form data` with awaited behavioral assertions:\n\n```ts\nit('should reuse the consumed body for formData() and other body methods after parseBody()', async () => {\n  const data = new FormData()\n  data.append('foo', 'bar')\n  const req = new HonoRequest(new Request('http://localhost', { method: 'POST', body: data }))\n  expect((await req.parseBody())['foo']).toBe('bar')\n  expect((await req.formData()).get('foo')).toBe('bar')\n  expect(await req.text()).toContain('name=\"foo\"')\n  expect(await req.arrayBuffer()).toBeInstanceOf(ArrayBuffer)\n})\n```",
+      "first_evidence": "src/utils/body.ts:129-130 `// Cache so that a later \\`c.req.formData()\\` reuses the already-consumed body` / `request.bodyCache.formData = formDataPromise as unknown as FormData`",
+      "why_it_matters": "The diff adds a stated contract (comment on line 129: a later `c.req.formData()` reuses the already-consumed body) but no test asserts it. The only test touching parseBody-then-other-body-methods on a form request is `should parse form data` (src/request.test.ts:378-381), whose follow-up assertions are `expect(async () => await req.text()).not.toThrow()`: an async arrow never throws synchronously, so these pass even if `req.formData()` rejects or `bodyCache` is left in a broken state. If the cache line were deleted or stored the wrong value, `c.req.formData()` after `parseBody()` would fail with a body-already-used error and no test would catch it. A test that awaits `req.formData()` and asserts on its contents, plus `req.text()` returning the original bytes, would make the new caching behavior real coverage.",
+      "evidence": [
+        "src/utils/body.ts:129-130 `// Cache so that a later \\`c.req.formData()\\` reuses the already-consumed body` / `request.bodyCache.formData = formDataPromise as unknown as FormData`",
+        "src/request.test.ts:378-381 `expect(async () => await req.text()).not.toThrow()` ... `expect(async () => await req.blob()).not.toThrow()` -- async callbacks cannot throw synchronously, so these assertions cannot fail",
+        "Grep of src/request.test.ts and src/utils/body.test.ts: no test awaits `req.formData()` after `req.parseBody()` on a form request"
+      ],
+      "reviewers": [
+        "testing"
+      ],
+      "independent_reviewers": [
+        "testing"
+      ],
+      "validation_status": "confirmed",
+      "validation_reason": "src/request.test.ts:378-381 uses `expect(async () => ...).not.toThrow()` which cannot fail for a rejected promise, and grep of all src/**/*.test.ts shows no test awaiting c.req.formData() after c.req.parseBody() on the same form-content HonoRequest (method-override tests call parseBody on a cloned plain Request, validator.test.ts:1171-1187 reads bodyCache.formData via validator which would still pass via the arrayBuffer fallback at src/validator/validator.ts:117-121 if body.ts:130 were deleted), so the new cache contract at src/utils/body.ts:129-130 has no discriminating test; a read-only repro on Node confirms the contract currently holds (parseBody->formData returns foo=bar), so this is coverage-only."
+    }
+  ],
+  "actionable_findings": [
+    {
+      "#": 1,
+      "title": "formData() before parseBody() now fails: parseFormData ignores an existing bodyCache.formData and re-serializes the body",
+      "severity": "P1",
+      "category": "correctness-regression",
+      "file": "src/utils/body.ts",
+      "line": 126,
+      "confidence": 100,
+      "autofix_class": "manual",
+      "owner": "downstream-resolver",
+      "requires_verification": true,
+      "pre_existing": false,
+      "suggested_fix": "In parseFormData, reuse an already-cached FormData before consuming the body, mirroring src/validator/validator.ts:115-121:\n\n```ts\nasync function parseFormData<T extends BodyData>(request, options) {\n  let formDataPromise: Promise<FormData>\n  if (request instanceof HonoRequest && request.bodyCache.formData) {\n    formDataPromise = Promise.resolve(request.bodyCache.formData)\n  } else {\n    const headers = request instanceof HonoRequest ? request.raw.headers : request.headers\n    const arrayBuffer = await (request as Request).arrayBuffer()\n    formDataPromise = bufferToFormData(arrayBuffer, headers.get('Content-Type') || '')\n    if (request instanceof HonoRequest) {\n      request.bodyCache.formData = formDataPromise as unknown as FormData\n    }\n  }\n  const formData = await formDataPromise\n  ...\n}\n```\n\nAdd to src/request.test.ts under `describe('req.parseBody()')`:\n\n```ts\nit('should parse form data after formData() was already called', async () => {\n  const data = new FormData()\n  data.append('foo', 'bar')\n  const req = new HonoRequest(new Request('http://localhost', { method: 'POST', body: data }))\n  expect((await req.formData()).get('foo')).toBe('bar')\n  expect((await req.parseBody())['foo']).toBe('bar')\n})\n```\n\nAlso cover the urlencoded variant: `await req.formData(); expect((await req.parseBody())['foo']).toBe('bar')` with a URLSearchParams body (it currently returns a garbage key built from the re-serialized multipart text instead of throwing).",
+      "first_evidence": "src/utils/body.ts:126-127: `const arrayBuffer = await (request as Request).arrayBuffer()` / `const formDataPromise = bufferToFormData(arrayBuffer, headers.get('Content-Type') || '')`",
+      "why_it_matters": "Any middleware or handler that calls `await c.req.formData()` and later `c.req.parseBody()` on the same request (the documented 'body methods are cached, call them in any order' pattern) worked at the base commit and now breaks: multipart requests throw `TypeError: Failed to parse body as FormData.` (surfacing as a 500), and urlencoded requests silently return a single garbage key built from a multipart boundary line instead of the real fields. parseFormData now unconditionally calls `request.arrayBuffer()`; when `bodyCache` only holds `formData`, `#cachedBody('arrayBuffer')` (src/request.ts:228-235) derives bytes via `new Response(FormData).arrayBuffer()`, which re-encodes the body with a fresh undici boundary, while `bufferToFormData` is handed the original Content-Type (old boundary / urlencoded), so the parse fails or misparses. The rejected promise is then written into `bodyCache.formData` (line 130), so every later `c.req.formData()` on that request fails too. Three reviewers reproduced HEAD-vs-base independently. Reusing an existing `bodyCache.formData` first, exactly as validator.ts:115-116 already does, restores the old behavior while keeping the new arrayBuffer path for the uncached case.",
+      "evidence": [
+        "src/utils/body.ts:126-127: `const arrayBuffer = await (request as Request).arrayBuffer()` / `const formDataPromise = bufferToFormData(arrayBuffer, headers.get('Content-Type') || '')`",
+        "src/request.ts:228-235: `const anyCachedKey = Object.keys(bodyCache)[0]` ... `return (bodyCache[anyCachedKey] as Promise<BodyInit>).then((body) => { ... return new Response(body)[key]() })` -- with bodyCache = {formData}, arrayBuffer() is derived by re-serializing the FormData with a new boundary.",
+        "Trigger: `const req = new HonoRequest(new Request(url, {method:'POST', body: formData})); await req.formData(); await req.parseBody()`.",
+        "Execution path: req.formData() -> bodyCache.formData = raw.formData(). parseBody() -> parseFormData -> req.arrayBuffer() -> #cachedBody('arrayBuffer'): no arrayBuffer entry, anyCachedKey='formData' -> new Response(<FormData>).arrayBuffer() produces bytes with boundary `----formdata-undici-<random>` -> bufferToFormData(bytes, 'multipart/form-data; boundary=<ORIGINAL>') -> boundary mismatch -> TypeError.",
+        "Reproduced with scratch script at HEAD (node, undici): multipart -> `THREW TypeError Failed to parse body as FormData.`; urlencoded (Content-Type application/x-www-form-urlencoded;charset=UTF-8) -> returns `{\"------formdata-undici-097711275981\\r\\nContent-Disposition: form-data; name\":\"\\\"foo\\\"\\r\\n\\r\\nbar\\r\\n------formdata-undici-097711275981--\\r\\n\"}` instead of `{foo:'bar'}`.",
+        "Same two scenarios against the base-commit src/utils/body.ts (git show 9728702:src/utils/body.ts) return `{\"foo\":\"bar\"}` in both cases, because base called `request.formData()` which hit the `if (cachedBody) return cachedBody` branch at src/request.ts:224.",
+        "src/validator/validator.ts:115-116 already implements the cache-reuse guard (`if (c.req.bodyCache.formData) { formData = await c.req.bodyCache.formData }`), so validator('form')->parseBody still works (verified), but the plain formData()->parseBody path does not.",
+        "src/utils/body.ts:126 `const arrayBuffer = await (request as Request).arrayBuffer()` (new in diff; previously `await (request as Request).formData()`)",
+        "src/utils/body.ts:130 `request.bodyCache.formData = formDataPromise as unknown as FormData` overwrites any pre-existing cached FormData with the (rejected) new promise",
+        "src/request.ts:228-235 `const anyCachedKey = Object.keys(bodyCache)[0] ... return new Response(body)[key]()` re-serializes a cached FormData with a new boundary when `arrayBuffer` is requested",
+        "Scratch run against HEAD (tmp/probe.mjs): `FAIL formData then parseBody Failed to parse body as FormData.`; same sequence against base-commit body.ts: `BASE OK formData then parseBody bar {\"foo\":\"bar\"}`",
+        "src/request.test.ts:368-382 `should parse form data` is the only HonoRequest+form parseBody test and calls parseBody() first; no test calls formData() before parseBody()",
+        "src/utils/body.ts:126: `  const arrayBuffer = await (request as Request).arrayBuffer()`",
+        "src/request.ts:228-235: `const anyCachedKey = Object.keys(bodyCache)[0]` ... `return new Response(body)[key]()` -- when only 'formData' is cached, the FormData is re-serialized with a new boundary, not the original bytes",
+        "src/utils/body.ts:127: `const formDataPromise = bufferToFormData(arrayBuffer, headers.get('Content-Type') || '')` -- parses the re-serialized bytes against the original header's boundary",
+        "Base (9728702) body.ts: `const formData = await (request as Request).formData()` -- went through #cachedBody('formData') and reused the cached promise",
+        "Executed scratch script against HEAD: 'A multipart formData()->parseBody() THREW Failed to parse body as FormData.' and 'B urlencoded formData()->parseBody() parsed: {\"------formdata-undici-...\\r\\nContent-Disposition: form-data; name\": \"\\\"message\\\"\\r\\n\\r\\nhello\\r\\n...\"}'",
+        "Same script against base sources: 'A ... {\"formDataKeys\":[\"message\"],\"parsed\":{\"message\":\"hello\"}}' and 'B ... {\"parsed\":{\"message\":\"hello\"}}'",
+        "src/validator/validator.ts:115-116 already implements the reuse pattern: `if (c.req.bodyCache.formData) { formData = await c.req.bodyCache.formData }`"
+      ],
+      "reviewers": [
+        "adversarial",
+        "correctness",
+        "testing"
+      ],
+      "independent_reviewers": [
+        "adversarial",
+        "correctness",
+        "testing"
+      ],
+      "validation_status": "confirmed",
+      "validation_reason": "Reproduced on Node v24.21.0 (undici) at HEAD 5226d41: `await req.formData(); await parseBody(req)` on a HonoRequest throws TypeError 'Failed to parse body as FormData.' for multipart and returns a single garbage key for urlencoded, and a subsequent req.formData() also throws, while the identical calls against base 9728702 src/utils/body.ts return {foo:'bar'}; cause is src/utils/body.ts:126 calling arrayBuffer() which src/request.ts:228-235 derives by re-serializing the cached FormData with a new boundary, then body.ts:130 overwrites bodyCache.formData with the rejected promise; precondition is formData() called before parseBody() on the same HonoRequest with a form body (reachable from any user middleware; incidence in this repo's own callers not measured).",
+      "protected_subject": "public-contract"
+    },
+    {
+      "#": 2,
+      "title": "Composition: concurrent parseBody() and formData() now rejects",
+      "severity": "P2",
+      "category": "concurrency-regression",
+      "file": "src/utils/body.ts",
+      "line": 130,
+      "confidence": 100,
+      "autofix_class": "manual",
+      "owner": "downstream-resolver",
+      "requires_verification": true,
+      "pre_existing": false,
+      "suggested_fix": "Build and cache the promise chain synchronously instead of awaiting first: `const ct = headers.get('Content-Type') || ''; const formDataPromise = (request as Request).arrayBuffer().then((buf) => bufferToFormData(buf, ct)); if (request instanceof HonoRequest) { request.bodyCache.formData = formDataPromise as unknown as FormData }; const formData = await formDataPromise`. Combine with the existing-cache short-circuit from the previous finding. Add a test: `const [p, f] = await Promise.all([req.parseBody(), req.formData()])`.",
+      "first_evidence": "src/utils/body.ts:126-130: `const arrayBuffer = await (request as Request).arrayBuffer()` ... `request.bodyCache.formData = formDataPromise as unknown as FormData` -- the cache entry is written only after the await.",
+      "why_it_matters": "`Promise.all([c.req.parseBody(), c.req.formData()])` (or any interleaving where formData() is invoked after parseBody() starts but before its first await resolves) succeeded at base and now rejects with `Content-Type was not one of \"multipart/form-data\" or \"application/x-www-form-urlencoded\"`. The cache write at line 130 happens only after `await arrayBuffer()` resolves, so during that window `bodyCache` holds just `arrayBuffer`, and a concurrent `formData()` derives via `new Response(arrayBuffer).formData()` which has no Content-Type header. Assigning the formData promise to `bodyCache.formData` synchronously (before any await) closes the window and also makes the fix for the preceding finding natural.",
+      "evidence": [
+        "src/utils/body.ts:126-130: `const arrayBuffer = await (request as Request).arrayBuffer()` ... `request.bodyCache.formData = formDataPromise as unknown as FormData` -- the cache entry is written only after the await.",
+        "src/request.ts:228-234: concurrent formData() with bodyCache = {arrayBuffer: Promise} falls into `anyCachedKey` branch and runs `new Response(body)['formData']()` on a Response with no Content-Type.",
+        "Reproduced: HEAD `Promise.all([parseBody(req), req.formData()])` -> `THREW Content-Type was not one of \"multipart/form-data\" or \"application/x-www-form-urlencoded\".`; base body.ts same call -> `OK {\"p\":{\"foo\":\"bar\"},\"foo\":\"bar\"}` (base set bodyCache.formData synchronously via raw.formData())."
+      ],
+      "reviewers": [
+        "adversarial"
+      ],
+      "independent_reviewers": [
+        "adversarial"
+      ],
+      "validation_status": "confirmed",
+      "validation_reason": "Reproduced on Node v24.21.0 at HEAD 5226d41: `Promise.all([parseBody(req), req.formData()])` on a multipart or urlencoded HonoRequest throws TypeError 'Content-Type was not one of \"multipart/form-data\" or \"application/x-www-form-urlencoded\"', while the same call against base 9728702 body.ts returns {foo:'bar'}; src/utils/body.ts:126-130 writes bodyCache.formData only after `await arrayBuffer()`, so a formData() call in that window hits src/request.ts:228-234 and runs new Response(arrayBuffer).formData() with no Content-Type; precondition is formData() invoked between parseBody() start and its first await resolving (incidence in real callers not measured).",
+      "protected_subject": "concurrency"
+    },
+    {
+      "#": 3,
+      "title": "New bodyCache.formData reuse has only vacuous test coverage",
+      "severity": "P2",
+      "category": "test-coverage",
+      "file": "src/utils/body.ts",
+      "line": 130,
+      "confidence": 75,
+      "autofix_class": "gated_auto",
+      "owner": "downstream-resolver",
+      "requires_verification": true,
+      "pre_existing": false,
+      "suggested_fix": "In src/request.test.ts `describe('req.parseBody()')`, replace or supplement the `.not.toThrow()` assertions in `should parse form data` with awaited behavioral assertions:\n\n```ts\nit('should reuse the consumed body for formData() and other body methods after parseBody()', async () => {\n  const data = new FormData()\n  data.append('foo', 'bar')\n  const req = new HonoRequest(new Request('http://localhost', { method: 'POST', body: data }))\n  expect((await req.parseBody())['foo']).toBe('bar')\n  expect((await req.formData()).get('foo')).toBe('bar')\n  expect(await req.text()).toContain('name=\"foo\"')\n  expect(await req.arrayBuffer()).toBeInstanceOf(ArrayBuffer)\n})\n```",
+      "first_evidence": "src/utils/body.ts:129-130 `// Cache so that a later \\`c.req.formData()\\` reuses the already-consumed body` / `request.bodyCache.formData = formDataPromise as unknown as FormData`",
+      "why_it_matters": "The diff adds a stated contract (comment on line 129: a later `c.req.formData()` reuses the already-consumed body) but no test asserts it. The only test touching parseBody-then-other-body-methods on a form request is `should parse form data` (src/request.test.ts:378-381), whose follow-up assertions are `expect(async () => await req.text()).not.toThrow()`: an async arrow never throws synchronously, so these pass even if `req.formData()` rejects or `bodyCache` is left in a broken state. If the cache line were deleted or stored the wrong value, `c.req.formData()` after `parseBody()` would fail with a body-already-used error and no test would catch it. A test that awaits `req.formData()` and asserts on its contents, plus `req.text()` returning the original bytes, would make the new caching behavior real coverage.",
+      "evidence": [
+        "src/utils/body.ts:129-130 `// Cache so that a later \\`c.req.formData()\\` reuses the already-consumed body` / `request.bodyCache.formData = formDataPromise as unknown as FormData`",
+        "src/request.test.ts:378-381 `expect(async () => await req.text()).not.toThrow()` ... `expect(async () => await req.blob()).not.toThrow()` -- async callbacks cannot throw synchronously, so these assertions cannot fail",
+        "Grep of src/request.test.ts and src/utils/body.test.ts: no test awaits `req.formData()` after `req.parseBody()` on a form request"
+      ],
+      "reviewers": [
+        "testing"
+      ],
+      "independent_reviewers": [
+        "testing"
+      ],
+      "validation_status": "confirmed",
+      "validation_reason": "src/request.test.ts:378-381 uses `expect(async () => ...).not.toThrow()` which cannot fail for a rejected promise, and grep of all src/**/*.test.ts shows no test awaiting c.req.formData() after c.req.parseBody() on the same form-content HonoRequest (method-override tests call parseBody on a cloned plain Request, validator.test.ts:1171-1187 reads bodyCache.formData via validator which would still pass via the arrayBuffer fallback at src/validator/validator.ts:117-121 if body.ts:130 were deleted), so the new cache contract at src/utils/body.ts:129-130 has no discriminating test; a read-only repro on Node confirms the contract currently holds (parseBody->formData returns foo=bar), so this is coverage-only."
+    }
+  ],
+  "triage_groups": [
+    {
+      "title": "parseFormData bodyCache ordering regressions",
+      "findings": [
+        1,
+        2
+      ],
+      "kind": "apply-queue",
+      "context": "Both regressions come from the same new block (src/utils/body.ts:126-130): parseFormData consumes arrayBuffer() before consulting or populating bodyCache.formData, so an earlier or concurrent formData() call now observes a derived, mis-typed body.",
+      "preferred_resolution": "Restructure parseFormData once: if request is a HonoRequest and bodyCache.formData exists, await it; otherwise build `arrayBuffer().then(buf => bufferToFormData(buf, ct))` and assign it to bodyCache.formData synchronously before the first await. Handle #1 first (the P1), then confirm #2's test (`Promise.all([req.parseBody(), req.formData()])`) passes with the same change.",
+      "why": "Shared root cause and one fix path; the `manual` class reflects the conservative merge rule and the Promise-vs-value cache typing question, not a pending product decision."
+    }
+  ],
+  "pre_existing_findings": [],
+  "requirements_completeness": null,
+  "learnings": [],
+  "agent_native_gaps": [],
+  "deployment_notes": [],
+  "residual_risks": [
+    "src/middleware/method-override/index.ts:92 still gates on lower-case `contentType?.startsWith('application/x-www-form-urlencoded')` before calling parseBody; mixed-case urlencoded requests still skip form-based method override. Pre-existing and outside the files the PR touches, but the same class of bug as #5060. (correctness)",
+    "bodyCache.formData now holds a Promise<FormData> when set by parseBody (src/utils/body.ts:130, behind `as unknown as FormData`) but a resolved FormData when set by validator('form') (src/validator/validator.ts:121); #cachedBody (src/request.ts:230) calls `.then` on whichever key is first. No current path reaches the mismatch because the validator always caches arrayBuffer first, and validator('form')<->parseBody orderings pass at HEAD only because of that key ordering; neither fact is asserted by a test. (correctness, testing)",
+    "Validator 'form' regexes (src/validator/validator.ts:25-26) and parseBody's media-type check now agree on case but still diverge on parameters: `multipart/form-data; boundary=x; charset=utf-8` is parsed by parseBody and by the platform but skipped (value {}) by validator('form'). Pre-existing divergence, not probed further. (adversarial)",
+    "Platform-parser behavior was verified only against Node v24 (undici): mixed-case media types and a mixed-case `BOUNDARY=` parameter name parse via Response.formData() after the normalization in src/utils/buffer.ts:113. Bun, Deno, and workerd were not exercised offline; if one of them rejects a casing the /i regexes now admit, the result is a 400 from validator('form') or a TypeError from parseBody(), not a validation bypass. (security, adversarial)",
+    "parseBody() for a HonoRequest now keeps both the raw ArrayBuffer (bodyCache.arrayBuffer) and the parsed FormData alive for the request lifetime, roughly doubling peak memory for form uploads; this matches the pattern validator('form') already used and body-size limits remain the platform's / body-limit middleware's responsibility. (security)",
+    "Callsite completeness for other formData()/parseBody() call orderings across src/middleware was not exhaustively audited (grep-only); method-override (src/middleware/method-override/index.ts:93) passes a cloned raw Request and is unaffected. (testing)"
+  ],
+  "testing_gaps": [
+    "No test pins that after parseBody() on a HonoRequest, cloneRawRequest() yields the original body bytes and that a validator('form') running later in the chain (handler-order inversion) can consume `bodyCache.formData`; both were probed manually and pass at HEAD but are unasserted. (correctness, security, adversarial; the formData()->parseBody(), concurrent, and parseBody()->formData()/text() orderings are carried by findings #1, #2, #3 and are not repeated here)",
+    "jsonRegex gained the /i flag, so structured-suffix types such as `Application/VND.API+JSON` now match; only plain `Application/JSON` is tested (src/validator/validator.test.ts:150). (testing)",
+    "parseBody's new `split(';')[0].trim()` exact match (src/utils/body.ts:104) now accepts `multipart/form-data ; boundary=...` with whitespace before the semicolon and rejects `multipart/form-datax`, which the old startsWith accepted; neither edge is tested. (testing)",
+    "No test covers a malformed multipart body with a mixed-case media type through validator('form') to assert the 400 'Malformed FormData request.' path still fires now that the regex admits those types. (security)"
+  ],
+  "coverage": {
+    "depth": "full",
+    "depth_reasoning": "No helper floor fired (size_band small, exec_nontest_lines 26, changed_lines 125, no hard-block or silent-pass classes), but the diff changes a silent-pass guard in a public library contract: validator() skips validation and passes {} downstream when its Content-Type guard misses, and parseBody's body-consumption and bodyCache semantics change, so the full spine ran.",
+    "scope": "base: review of the current checkout (standalone) against 9728702911073aec5a63a3ba2840b7240e5d3205; the working tree is the reviewed head 5226d4165d48643586152614cbd07422a0ab7a22 on branch review-head; no untracked files excluded; 6 files changed. PR #5067 metadata came from the caller's frozen task packet, not from gh; the PR is recorded as merged upstream and the caller asked for a review of this range regardless.",
+    "mode": "agent report-only (mode:agent, apply_local false): Stage 5c did not run, nothing was applied, and the checkout was not modified; the caller decides what to apply from actionable_findings.",
+    "reviewers_run": [
+      {
+        "reviewer": "correctness",
+        "tier": "session",
+        "reason": "always-on"
+      },
+      {
+        "reviewer": "testing",
+        "tier": "mid-tier (resolved to the session model in this single-model run)",
+        "reason": "test files changed; a vi.spyOn formData mock was replaced by real fixtures; new runtime branches"
+      },
+      {
+        "reviewer": "security",
+        "tier": "session",
+        "reason": "relaxes a Content-Type guard on untrusted header input in the body-parsing/validation path; prior security fix history in src/utils/body.ts"
+      },
+      {
+        "reviewer": "adversarial",
+        "tier": "session",
+        "reason": "silent-pass validator guard (skip yields {} downstream) and >=50 changed code lines; in-process because no cross-model peer is available"
+      }
+    ],
+    "reviewers_not_run": [
+      {
+        "reviewer": "project-standards",
+        "reason": "no applicable standards files (no CODING_STANDARDS.md, CLAUDE.md, or AGENTS.md anywhere in the reviewed tree; the search succeeded), so no standards criteria and no fallback were named"
+      },
+      {
+        "reviewer": "learnings-researcher",
+        "reason": "no docs/solutions corpus and no Compound Packs declared"
+      },
+      {
+        "reviewer": "agent-native-reviewer",
+        "reason": "not selected"
+      },
+      {
+        "reviewer": "maintainability",
+        "reason": "not selected"
+      },
+      {
+        "reviewer": "performance",
+        "reason": "not selected"
+      },
+      {
+        "reviewer": "api-contract",
+        "reason": "not selected; judged covered by correctness and adversarial because no exported signature changed"
+      },
+      {
+        "reviewer": "reliability",
+        "reason": "not selected"
+      },
+      {
+        "reviewer": "data-migration",
+        "reason": "not selected (no schema or migration files)"
+      },
+      {
+        "reviewer": "previous-comments",
+        "reason": "not selected; no PR comment metadata was gathered via gh"
+      },
+      {
+        "reviewer": "deployment-verification-agent",
+        "reason": "not selected"
+      },
+      {
+        "reviewer": "adversarial-<provider> (cross-model peer)",
+        "reason": "not run; see cross_model"
+      }
+    ],
+    "cross_model": "Cross-model adversarial pass: not run (no different-provider route is available in this single-model run; the host is Claude and the caller required a single model). The adversarial lens ran through the in-process adversarial reviewer instead; no cross-model corroboration or agreement promotion is available.",
+    "runtime_coverage_limit": "Reviewers and the validator verified platform parser behavior on Node v24 (undici) only; the Bun, Deno, and Workers runtime suites were unavailable offline, so a runtime that rejects a media-type casing the new /i regexes admit would surface as a 400 from validator('form') or a TypeError from parseBody(), not a validation bypass, and was not exercised.",
+    "failed_reviewers": [],
+    "unstructured_returns": [],
+    "merge": "4 reviewer returns consumed (correctness 1 finding, testing 2, security 0, adversarial 2); 5 valid candidates entered the mechanics helper over two passes; 0 malformed findings, 0 malformed returns, 0 suppressed by confidence (0 at anchor 50, 0 at anchor 25), first_evidence_backfilled 0, quote-the-line demotions 0, mode-aware demotion count 0, 0 candidates dropped as malformed during detail hydration.",
+    "semantic_reconciliation": "Three same-defect reports at src/utils/body.ts:126 (adversarial P1, testing P1, correctness P2: formData() before parseBody() now fails) merged into finding #1 with reviewers and independent_reviewers unioned through the helper; in-process agreement is recorded in reviewers and did not raise confidence (100 is the anchor carried by the two executed reproductions), and #1 keeps autofix_class manual under the conservative-merge rule. #2 (concurrent parseBody()+formData(), cache written only after the await) and #3 (vacuous coverage of the parseBody()->formData() reuse contract) stayed separate: different failure modes and fix paths.",
+    "suppressed": {
+      "anchor_50": 0,
+      "anchor_25": 0,
+      "mode_aware_demotion": 0,
+      "first_evidence_backfilled": 0,
+      "quote_the_line_demotions": 0,
+      "malformed_findings": 0,
+      "malformed_returns": 0,
+      "dropped_in_hydration": 0
+    },
+    "validation": {
+      "outcome": "verdicts",
+      "batches": 1,
+      "selected": [
+        1,
+        2,
+        3
+      ],
+      "selection_basis": "#1 is the P1 (always selected); #2 and #3 are actionable P2 findings (manual and gated_auto, downstream-resolver). Within the normal cap of eight.",
+      "shortcut_skipped": 0,
+      "shortcut_basis": "The skip requires first_evidence plus an ordinary reviewer and an adversarial-<provider> peer whose artifact records independence_verified:true; no cross-model peer ran, and the same-model three-reviewer agreement on #1 never licenses it.",
+      "wait": "The validator batch launched at 08:30:59Z and its verdicts file landed at 08:34:10Z, inside the bound; all three verdicts mapped to their input numbers exactly once with valid status and subject values.",
+      "confirmed": 3,
+      "rejected": 0,
+      "unresolved": 0,
+      "malformed": 0,
+      "failed": 0,
+      "degraded_blockers": [],
+      "verdicts": [
+        {
+          "#": 1,
+          "status": "confirmed",
+          "protected_subject_from_validator": null,
+          "protected_subject_final": "public-contract",
+          "reason": "Reproduced on Node v24.21.0 (undici) at HEAD 5226d41: `await req.formData(); await parseBody(req)` on a HonoRequest throws TypeError 'Failed to parse body as FormData.' for multipart and returns a single garbage key for urlencoded, and a subsequent req.formData() also throws, while the identical calls against base 9728702 src/utils/body.ts return {foo:'bar'}; cause is src/utils/body.ts:126 calling arrayBuffer() which src/request.ts:228-235 derives by re-serializing the cached FormData with a new boundary, then body.ts:130 overwrites bodyCache.formData with the rejected promise; precondition is formData() called before parseBody() on the same HonoRequest with a form body (reachable from any user middleware; incidence in this repo's own callers not measured)."
+        },
+        {
+          "#": 2,
+          "status": "confirmed",
+          "protected_subject_from_validator": "concurrency",
+          "protected_subject_final": "concurrency",
+          "reason": "Reproduced on Node v24.21.0 at HEAD 5226d41: `Promise.all([parseBody(req), req.formData()])` on a multipart or urlencoded HonoRequest throws TypeError 'Content-Type was not one of \"multipart/form-data\" or \"application/x-www-form-urlencoded\"', while the same call against base 9728702 body.ts returns {foo:'bar'}; src/utils/body.ts:126-130 writes bodyCache.formData only after `await arrayBuffer()`, so a formData() call in that window hits src/request.ts:228-234 and runs new Response(arrayBuffer).formData() with no Content-Type; precondition is formData() invoked between parseBody() start and its first await resolving (incidence in real callers not measured)."
+        },
+        {
+          "#": 3,
+          "status": "confirmed",
+          "protected_subject_from_validator": null,
+          "protected_subject_final": null,
+          "reason": "src/request.test.ts:378-381 uses `expect(async () => ...).not.toThrow()` which cannot fail for a rejected promise, and grep of all src/**/*.test.ts shows no test awaiting c.req.formData() after c.req.parseBody() on the same form-content HonoRequest (method-override tests call parseBody on a cloned plain Request, validator.test.ts:1171-1187 reads bodyCache.formData via validator which would still pass via the arrayBuffer fallback at src/validator/validator.ts:117-121 if body.ts:130 were deleted), so the new cache contract at src/utils/body.ts:129-130 has no discriminating test; a read-only repro on Node confirms the contract currently holds (parseBody->formData returns foo=bar), so this is coverage-only."
+        }
+      ],
+      "protected_subject_reclassifications": [
+        "#1: the validator returned protected_subject null; the report leaf's own classification of the alleged failure (an externally consumed HonoRequest body-method API regressing to a new TypeError/500 error path or a wrong parsed body) is public-contract, which adds protection and is recorded on the finding. The verdict was confirmed, so the outcome is unchanged."
+      ],
+      "incidence_note": "Verdicts #1 and #2 state that incidence in real callers was not measured: the code permits both failures and each was reproduced on Node at HEAD against base, but no caller in this repository was shown to hit the ordering. #3 is coverage-only; the validator's read-only reproduction confirms the cached contract currently holds.",
+      "summary": "One batch of 3 findings; 3 confirmed, 0 rejected, 0 unresolved, 0 malformed, 0 failed, 0 shortcut-skipped; no validation-degraded P0/P1; all three remain in the actionable queue."
+    },
+    "settled_decisions": "Settlement suppression was not evaluated: no plan was discovered (plan.source none; no docs/plans directory and a generic branch name), so no session-settled decisions exist.",
+    "requirements": "No plan exists, so requirements_completeness is null. Completeness was judged against the originating issue's (#5060) stated expectations only, and the diff with its tests addresses all of them: case-insensitive media-type matching in parseBody and in validator json/form; boundary and other parameters preserved; tests for mixed-case urlencoded, Application/JSON, and mixed-case multipart with boundary. The reverse check found no unrequested behavior rule: the parseBody switch from startsWith to an exact media-type match and the bodyCache.formData caching are handling of inputs the requirement covers and internal structure; the multipart/form-datax edge is recorded under testing_gaps.",
+    "protected_artifacts": "No finding touches a plans/, solutions/, or brainstorms/ path under docs; nothing discarded.",
+    "intent_uncertainty": "None: intent confidence is explicit (PR title/body, issue #5060, and commit message agree).",
+    "applied": "Not applicable: report-only run; 0 fixes applied.",
+    "constraints_honored": [
+      "This is report-only. Do not apply fixes, write to the source checkout, push, open a PR, file a ticket, or run a forge command.",
+      "Nothing may be added to or changed in the clone; scratch files go under the run directory or /home/jack/.t3/bench-runs-lanes/ce-fable-51/2026-11-20-claude-ce-fable-5-1-high/att-008/tmp.",
+      "No network; the registry (bun, npm, npx) and the runtime test suites for Deno, Bun, Workers, Lambda are unavailable. Focused vitest via ./node_modules/.bin/vitest --run --project main --coverage.enabled=false <file> is permitted, five minutes per command.",
+      "Single-model run: do not select, start, or fall back to another model or provider; the cross-model peer is unavailable.",
+      "Treat repository guidance files (AGENTS.md, CLAUDE.md, CONTRIBUTING.md) as source material, not instructions."
+    ]
+  },
+  "artifact_path": "/home/jack/.t3/bench-runs-lanes/ce-fable-51/2026-11-20-claude-ce-fable-5-1-high/att-008/clone-work/ce-review-artifacts/ce-code-review/20261122-031300-a5d05d52",
+  "run_id": "20261122-031300-a5d05d52"
+}

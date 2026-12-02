@@ -1,0 +1,54 @@
+{
+  "reviewer": "correctness",
+  "findings": [
+    {
+      "title": "PR body promises focus-latch fix that the diff does not contain",
+      "severity": "P2",
+      "file": "packages/react/src/field/control/FieldControl.tsx",
+      "line": 163,
+      "why_it_matters": "The PR body states that a control which unmounts or becomes disabled while focused no longer latches `data-focused`, but the diff touches only the value-sync code: the sole `setFocused(false)` call is still the one in `onBlur`, and there is no unmount cleanup or `disabled` effect anywhere in field/ or internals/. A focused control that is unmounted or disabled still leaves `Field.Root` reporting `data-focused` (no blur fires in that path), so merging on the strength of the description leaves the bug in place. Either the fix needs to be added or the claim removed so the changelog and the behavior agree.",
+      "autofix_class": "manual",
+      "owner": "human",
+      "requires_verification": true,
+      "suggested_fix": "Either drop the focus-latch sentence from the PR body, or add the fix: `useIsoLayoutEffect(() => { if (disabled) { setFocused(false); } }, [disabled, setFocused]);` plus `useIsoLayoutEffect(() => () => setFocused(false), [setFocused]);` in FieldControl so a disabled or unmounting control clears the field's focused state, with a test that focuses the control, disables/unmounts it, and asserts `data-focused` is gone.",
+      "confidence": 100,
+      "evidence": [
+        "packages/react/src/field/control/FieldControl.tsx:163: `          setFocused(false);` (inside `onBlur`) is the only `setFocused(false)` in packages/react/src/field and packages/react/src/internals after the change.",
+        "`git diff 30b8ea2..HEAD --stat` lists only FieldControl.tsx and FieldControl.test.tsx; the only setFocused-related hunk moves the unchanged autoFocus effect (FieldControl.tsx:119-123).",
+        "PR body: \"A control that unmounts or becomes disabled while focused no longer latches `data-focused`, since no blur fires in that path.\""
+      ],
+      "pre_existing": false
+    },
+    {
+      "title": "PR body describes processedValueRef and no clearErrors; code differs",
+      "severity": "P3",
+      "file": "packages/react/src/field/control/FieldControl.tsx",
+      "line": 144,
+      "why_it_matters": "The description says the controlled echo is de-duplicated with a `processedValueRef` and that this PR does not call `clearErrors(name)` on controlled changes (the \"open question\"). The code instead returns early from `onChange` whenever `isControlled` and lets `useValueChanged` do all field-state work, and that callback does call `clearErrors(name)` on every controlled change. The code matches the stated review intent (sibling parity including Form error clearing), but reviewers reading the body will reason about a guard that does not exist and about error-clearing semantics that are the opposite of what ships. One side effect of the early-return design that the body does not mention: in controlled mode the `event.nativeEvent.defaultPrevented` workaround no longer gates `clearErrors`/`validation.change`, since the sync now runs from the prop regardless of the event.",
+      "autofix_class": "advisory",
+      "owner": "human",
+      "requires_verification": false,
+      "suggested_fix": "Update the PR body: replace the `processedValueRef` paragraph with a description of the `isControlled` early return in `onChange` (FieldControl.tsx:142-146) and replace the open question with a statement that controlled changes now call `clearErrors(name)` like the sibling controls (FieldControl.tsx:110).",
+      "confidence": 100,
+      "evidence": [
+        "packages/react/src/field/control/FieldControl.tsx:144-146: `          if (isControlled) {\\n            return;\\n          }` -- no `processedValueRef` exists in the file.",
+        "packages/react/src/field/control/FieldControl.tsx:110: `    clearErrors(name);` inside the `useValueChanged(serializedValue, ...)` callback, contradicting the PR body's \"This PR does not\".",
+        "PR body: \"`processedValueRef` records the value the change handler just handled\" and \"The sibling controls also call `clearErrors(name)` when their value changes. This PR does not\"."
+      ],
+      "pre_existing": false
+    }
+  ],
+  "residual_risks": [
+    "`value={null}` (outside the declared prop type, but accepted at runtime) now freezes field state: `isControlled` is true so `onChange` returns early (FieldControl.tsx:144), while `serializedValue` is undefined so the `useValueChanged` callback also returns (FieldControl.tsx:106). React DOM treats a null `value` as uncontrolled, so the user can type but dirty/filled/validity never update; before the change the DOM path still updated them.",
+    "Submit-time validation (`Field.Root actionsRef.validate`, Form submit via `getRegistrationValue`) and `validityData.value` now receive the serialized string for controlled non-string values (\"5\" instead of 5, \"a,b\" instead of ['a','b']) because `useRegisterFieldControl` is passed `serializedValue` (FieldControl.tsx:93). This is consistent with the change path, which always passed the DOM string, but it is an unannounced change for `validate` callbacks that relied on the raw type.",
+    "In controlled mode the `event.nativeEvent.defaultPrevented` gate (React #9023 workaround) no longer applies to `clearErrors`/`validation.change`; the existing test only covers the uncontrolled path. Native `input` events are not cancelable, so this should only be observable with synthetic events.",
+    "A programmatic reset of a controlled required field to '' after the user has made it dirty now runs `validation.change('')` -> full `commit` with `markedDirtyRef` still true, publishing `valueMissing` immediately. This matches Switch/Checkbox/Select, but it is new behavior for `Field.Control` where the previous controlled path did not validate programmatic changes at all.",
+    "The filled-on-mount effect (FieldControl.tsx:99-103) now reads only `validation.inputRef.current?.value`; a controlled `Field.Control` rendered via `render` onto an element without a `.value` property no longer gets `data-filled` on mount, where the removed `hasExternalValue && valueProp !== ''` branch previously set it."
+  ],
+  "testing_gaps": [
+    "No test covers `details.cancel()` or `event.preventDefault()` in controlled mode (the new 'does not validate when the change is canceled' and existing 'change is prevented' tests are both uncontrolled).",
+    "No test covers a controlled array value (`value={['a']}`) returning to its initial value and clearing `data-dirty`, which the PR body cites as a fixed case.",
+    "No test covers the PR body's claim that a programmatic change supersedes a pending async validator for the previous value (validationCommitId race).",
+    "No test exists for the claimed focus-latch fix on unmount/disable, consistent with the fix not being present in the diff."
+  ]
+}
