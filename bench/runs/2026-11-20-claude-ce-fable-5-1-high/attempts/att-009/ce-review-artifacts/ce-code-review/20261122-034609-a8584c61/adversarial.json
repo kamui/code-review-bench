@@ -1,0 +1,32 @@
+{
+  "reviewer": "adversarial",
+  "findings": [
+    {
+      "title": "Short-circuit drops per-run BitBucket OAuth _FILE diagnostics",
+      "severity": "P3",
+      "file": "internal/backup.go",
+      "line": 101,
+      "why_it_matters": "The PR claims log output is unchanged, but the base revision read all five BitBucket credential variables on every backup run, so a misconfigured BITBUCKET_USER_FILE / BITBUCKET_KEY_FILE / BITBUCKET_SECRET_FILE path produced a 'file ... does not exist' (or 'error opening file ...') line from GetEnvOrFile on each scheduled run. With `bitbucketAPITokenDefined() || bitbucketOAuthDefined()` the OAuth variables are never read once the email+API-token pair is complete, so those diagnostics disappear from the per-run log. The operator still gets the line once at startup from checkProvidersDefined (which evaluates bitbucketOAuthDefined() unconditionally), so the impact is a quieter run log rather than lost functionality; flagged because it is an observable divergence from the stated 'behaviour and log output unchanged' contract.",
+      "autofix_class": "advisory",
+      "owner": "human",
+      "requires_verification": false,
+      "suggested_fix": "If strict log parity is wanted, evaluate both predicates before combining: `apiToken, oauth := bitbucketAPITokenDefined(), bitbucketOAuthDefined(); if apiToken || oauth { ... }`. Otherwise accept the change and amend the PR description to note the reduced per-run diagnostics.",
+      "confidence": 75,
+      "evidence": [
+        "internal/backup.go:101: `if bitbucketAPITokenDefined() || bitbucketOAuthDefined() {`",
+        "Base (c77f548 internal/backup.go runProviderBackups) unconditionally called GetEnvOrFile for envBitBucketEmail, envBitBucketAPIToken, envBitBucketUser, envBitBucketKey and envBitBucketSecret before computing apiTokenComplete || oauth2Complete.",
+        "internal/envfile.go:33-41: GetEnvOrFile logs `file %s does not exist` / `error opening file %s: %v` when the _FILE path cannot be opened, and envfile.go:47,53 log read/size errors.",
+        "Scenario: BITBUCKET_EMAIL and BITBUCKET_API_TOKEN set (non-empty); BITBUCKET_USER unset but BITBUCKET_USER_FILE=/run/secrets/missing. Base: every run logs 'file /run/secrets/missing does not exist'. Head: bitbucketAPITokenDefined() returns true, bitbucketOAuthDefined() is skipped by ||, no line is logged during runs.",
+        "internal/backup.go:695: `if bitbucketOAuthDefined() && !bitbucketAPITokenComplete {` still evaluates the OAuth predicate first at startup, so the diagnostic is emitted once by checkProvidersDefined; only the per-run repetition is lost."
+      ],
+      "pre_existing": false
+    }
+  ],
+  "residual_risks": [
+    "displayBitBucketStartupConfig now uses strings.EqualFold for the compare-method log where the base used strings.ToLower(compare) == compareTypeRefs; these differ only for Unicode simple-fold inputs such as 'refſ' (U+017F), and the actual compare method is passed raw to githosts (internal/bitbucket.go:59), so the divergence is log-only and semantically irrelevant. Not raised as a finding.",
+    "Provider-credentialed integration tests (15 SKIP in go-checks.txt, including TestGiteaOrgsRepositoryBackup and all BitBucket tests) did not execute in this environment, so the refactored credential-detection and test-helper paths were verified by static trace only."
+  ],
+  "testing_gaps": [
+    "No unit test exercises collectProviderBackupResults / checkProvidersDefined with both BitBucket auth methods fully set, or with a complete API-token pair plus a partial OAuth triple; a table-driven test over these env combinations would pin the counting and provider-selection behaviour the refactor preserved."
+  ]
+}

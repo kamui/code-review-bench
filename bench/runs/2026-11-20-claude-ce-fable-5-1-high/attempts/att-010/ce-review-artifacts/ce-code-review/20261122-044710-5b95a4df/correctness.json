@@ -1,0 +1,38 @@
+{
+  "reviewer": "correctness",
+  "findings": [
+    {
+      "title": "PR body promises data-focused latch fix that is not in the diff",
+      "severity": "P2",
+      "file": "packages/react/src/field/control/FieldControl.tsx",
+      "line": 161,
+      "why_it_matters": "The PR body states 'A control that unmounts or becomes disabled while focused no longer latches data-focused, since no blur fires in that path', but the only place the control resets focused state is still the onBlur handler; no unmount cleanup or disabled-transition effect was added, and no test covers it. A reviewer or changelog reader will believe the latch is fixed when FieldRoot's `focused` state still stays true after a focused Field.Control unmounts or is disabled without a blur (Chrome does not fire blur on disable). Either the fix needs to be added (e.g. a layout effect with cleanup `() => setFocused(false)` keyed on `disabled`, guarded by whether the control is the active element) or the PR body needs correcting so the claim is not shipped as a release note. The body is also stale in other respects (it describes a `processedValueRef` guard that this revision replaced with the `if (isControlled) return` early-return, and says `clearErrors` is not called while line 110 does call it), so this appears to be an earlier-revision description.",
+      "autofix_class": "manual",
+      "owner": "human",
+      "requires_verification": true,
+      "confidence": 75,
+      "evidence": [
+        "packages/react/src/field/control/FieldControl.tsx:161-163: `onBlur(event) {` / `setTouched(true);` / `setFocused(false);` -- the only `setFocused(false)` in the component; the diff adds no cleanup or disabled-transition path.",
+        "PR body: 'A control that unmounts or becomes disabled while focused no longer latches `data-focused`, since no blur fires in that path.'",
+        "grep `setFocused|data-focused` under packages/react/src/field: FieldControl.tsx hits only at lines 57, 121-123 (autoFocus true path), 159 (onFocus true), 163 (onBlur false); FieldControl.test.tsx has no unmount/disabled focus test (only the SSR autoFocus test at line 244).",
+        "git show 14d39e5d1 --stat: only FieldControl.tsx and FieldControl.test.tsx changed; the diff hunk touching focus is a pure relocation of the autoFocus layout effect (lines 119-123)."
+      ],
+      "pre_existing": false,
+      "suggested_fix": "Either add the promised behavior, e.g. in FieldControl.tsx after the autoFocus effect: `useIsoLayoutEffect(() => { if (disabled) { setFocused(false); } return () => { if (inputRef.current === activeElement(ownerDocument(inputRef.current))) { setFocused(false); } }; }, [disabled, setFocused]);` with a jsdom test (focus the control, unmount / set disabled, assert `data-focused` is gone on Field.Root), or remove the claim (and the stale `processedValueRef` / 'does not call clearErrors' statements) from the PR body before merge."
+    }
+  ],
+  "residual_risks": [
+    "PR body 'Open question' says this PR does not call clearErrors(name) on controlled value change; the code at FieldControl.tsx:110 does call it inside useValueChanged, matching Switch/Checkbox/RadioGroup/Select. Behavior is aligned with siblings and with the orchestrator intent, but the description is stale; a programmatic reset now clears a Form server error for an Input.",
+    "Controlled mode with validationMode=\"onChange\": state updates moved from the DOM event handler (batched with the consumer's setValue into one render) to a layout effect (setValidityData from commit now forces a second synchronous render per keystroke). The 'renders once per keystroke' test only covers the default onSubmit mode where commit(value, true) returns before setValidityData. Same pattern as the sibling useValueChanged consumers, so likely accepted, but it is a render-count change not covered by the test.",
+    "A controlled value change while the control is disabled now runs clearErrors/setDirty/setFilled/validation.change (the layout effect does not check `disabled`, and registration is removed when disabled so commit falls back to inputRef.current). Previously no change path existed while disabled. Consistent with Switch and the other siblings; FieldRoot masks computed validity while disabled (`valid = disabled ? null : ...`), but the stale result becomes visible on re-enable.",
+    "In controlled mode the react#9023 `defaultPrevented` guard and the new `details.isCanceled` guard are no longer consulted (early return at FieldControl.tsx:144); a consumer that prevents/cancels and still updates `value` will have the update validated via the prop path. Judged intentional (rejecting means not updating value), so not emitted as a finding.",
+    "callsite completeness: grep-only for `useValueChanged(` and `setFocused` occurrences."
+  ],
+  "testing_gaps": [
+    "No test for the array `value` dirty-baseline claim in the PR body (only the numeric `value={5}` case is tested).",
+    "No test that a programmatic controlled change invalidates a pending async `validate` result for the old value (PR body claim; relies on validationCommitIdRef bump in commit).",
+    "No test that a programmatic controlled change clears a Form `errors` entry for the field (new clearErrors call at FieldControl.tsx:110).",
+    "No test for controlled mode with validationMode=\"onChange\" render count per keystroke (see residual risk on the extra synchronous layout-effect render).",
+    "No test for the PR-body-claimed data-focused unlatch on unmount/disable while focused (and no implementation; see finding)."
+  ]
+}

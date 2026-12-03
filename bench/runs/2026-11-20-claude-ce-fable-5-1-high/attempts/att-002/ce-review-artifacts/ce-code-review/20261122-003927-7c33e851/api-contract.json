@@ -1,0 +1,76 @@
+{
+  "reviewer": "api-contract",
+  "findings": [
+    {
+      "title": "Overwrite<Ctx, unknown> now yields unknown; ctx collapses to {} after always-throw middleware",
+      "severity": "P1",
+      "file": "packages/server/src/core/internals/utils.ts",
+      "line": 21,
+      "why_it_matters": "A middleware whose `$Params` cannot be inferred (it never returns a `next()` result, e.g. `t.procedure.use(() => { throw new TRPCError(...) })` or a reusable `t.middleware(() => { throw ... })`) falls back to the `ProcedureParams` constraint, whose `_ctx_out` defaults to `unknown` (procedure.ts:28). At BASE, `Overwrite<Ctx, unknown>` produced a copy of `Ctx`, so the resolver's `ctx` stayed typed. At HEAD the new non-object branch returns `TWith` = `unknown`, `_ctx_out` becomes `unknown`, and `Simplify<Overwrite<Ctx, unknown>>` in ResolveOptions/MiddlewareFunction is `{}`: `ctx.db` that compiled yesterday now errors with `Property 'db' does not exist on type '{}'`. The `_input_in`/`_input_out` slots are protected from exactly this by the `UnsetMarker extends TNext[...]` guard at procedureBuilder.ts:39-44 (which also matches `unknown`), but `_ctx_out` at procedureBuilder.ts:38 and middleware.ts:65,103 is unguarded, so the regression leaks straight into user code.",
+      "autofix_class": "gated_auto",
+      "owner": "downstream-resolver",
+      "requires_verification": true,
+      "suggested_fix": "Mirror the input guard for `_ctx_out` at every merge site, e.g. in packages/server/src/core/internals/procedureBuilder.ts:38 and packages/server/src/core/middleware.ts:65,103: `_ctx_out: UnsetMarker extends TNext['_ctx_out'] ? TPrev['_ctx_out'] : Overwrite<TPrev['_ctx_out'], TNext['_ctx_out']>;` (UnsetMarker extends unknown/any, so an un-inferred `$Params` keeps the previous ctx). Alternatively make `Overwrite` itself treat an unconstrained `TWith` as 'nothing to overwrite': `export type Overwrite<TType, TWith> = unknown extends TWith ? TType : TType extends object ? ...` (assumption: `Overwrite<X, any>` becoming `X` instead of `any` is acceptable; verify against tests using `MiddlewareFunction<any, any>`). Add a regression test: `t.procedure.use(() => { throw new TRPCError({ code: 'FORBIDDEN' }) }).query(({ ctx }) => { expectTypeOf(ctx).toEqualTypeOf<Ctx>(); })`.",
+      "confidence": 100,
+      "evidence": [
+        "packages/server/src/core/internals/utils.ts:21-23: `: TWith extends any ? // TWith is not an object but some non-never type, so fully overwrite TType  TWith`",
+        "packages/server/src/core/procedure.ts:28: `TContextOut = unknown,` -- the constraint `ProcedureParams` that `$Params` falls back to when no inference candidates exist has `_ctx_out: unknown`",
+        "packages/server/src/core/internals/procedureBuilder.ts:38: `_ctx_out: Overwrite<TPrev['_ctx_out'], TNext['_ctx_out']>;` (unguarded) vs :39-41 `_input_in: UnsetMarker extends TNext['_input_in'] ? TPrev['_input_in'] : Overwrite<...>` (guarded)",
+        "packages/server/src/core/internals/utils.ts:70-72: `ctx: Simplify<Overwrite<TParams['_config']['$types']['ctx'], TParams['_ctx_out']>>` -- Simplify<unknown> is `{}`",
+        "tsc probe (unit A/B, scratch/api-contract/ab-unit.ts c2): OLD `Overwrite<Ctx, unknown>` == `{ user: {id:string}|null; db: string }`; NEW `Overwrite<Ctx, unknown>` == `unknown` (both assertions pass)",
+        "tsc probe (NEW source, scratch/api-contract/chains2.ts:19): `Eq<ParamsOf<typeof alwaysThrow>['_ctx_out'], unknown> = true` passes; chains2.ts:27 `ctx.db` -> `error TS2339: Property 'db' does not exist on type '{}'` for `t.procedure.use(t.middleware(() => { throw ... })).query(({ctx}) => ctx.db)`; same for direct `.use(() => { throw })` (chains.ts:24)",
+        "tsc probe (OLD source copied with BASE utils.ts, scratch/api-contract/old/chains-old.ts:22-23,29-31): identical chains compile with `Eq<typeof ctx, Ctx> = true` passing and `ctx.db` accepted"
+      ],
+      "pre_existing": false
+    },
+    {
+      "title": "Fix incomplete: array/tuple inputs with middleware still infer mangled object types",
+      "severity": "P2",
+      "file": "packages/server/src/core/internals/utils.ts",
+      "line": 11,
+      "why_it_matters": "The PR's stated intent is that non-plain inputs followed by `.use()` infer correctly, but the chosen discriminator is `TType extends object`, and arrays, tuples (and Map/Set/class instances) are `object` in TypeScript. `.input(z.array(z.string())).use(mw)` therefore still goes through the non-homomorphic key-by-key branch and `inferRouterInputs<AppRouter>['arr']` / the resolver's `input` is `{ [x: number]: string; length: number; push: ...; ... }` rather than `string[]` -- exactly the mangling the commit message describes for `string`, just for the most common non-object input class. `string[]` values remain assignable so client calls compile, but `expectTypeOf(...).toEqualTypeOf<string[]>()`, hover types, and `Array.isArray` narrowing of the inferred type are wrong. Result is unchanged from BASE (not a regression) but is squarely within the diff's claimed scope.",
+      "autofix_class": "gated_auto",
+      "owner": "downstream-resolver",
+      "requires_verification": true,
+      "suggested_fix": "Exclude array-like and callable types from the key-by-key branch so they are replaced wholesale like primitives: `export type Overwrite<TType, TWith> = TType extends readonly unknown[] | ((...args: any[]) => unknown) ? TWith : TType extends object ? TWith extends readonly unknown[] | ((...args: any[]) => unknown) ? TWith : TWith extends object ? { ...key-by-key... } : TWith : TWith;` and extend issue-5020 test with `.input(z.array(z.string())).use(...)` and `.input(z.tuple([z.string(), z.number()])).use(...)` asserting `toEqualTypeOf<string[]>` / `toEqualTypeOf<[string, number]>`.",
+      "confidence": 100,
+      "evidence": [
+        "packages/server/src/core/internals/utils.ts:11: `export type Overwrite<TType, TWith> = TType extends object`",
+        "packages/server/src/core/internals/utils.ts:15: `[K in keyof TType | keyof TWith]: K extends keyof TWith` -- non-homomorphic mapped type, so array method keys are enumerated as properties",
+        "tsc probe (scratch/api-contract/chains.ts:71,75,82): `Eq<Inputs['arr'], string[]> = true`, `Eq<Inputs['tuple'], [string, number]> = true`, and in-resolver `Eq<typeof input, string[]> = true` all fail (`Type 'true' is not assignable to type 'false'`) for `.input(z.array(z.string())).use((o) => o.next())`",
+        "tsc probe (scratch/api-contract/ab-unit.ts c7_same): `Eq<OverwriteOld<string[], string[]>, Overwrite<string[], string[]>> = true` passes -- unchanged (still mangled) between BASE and HEAD",
+        "Commit message: 'Overwrite<string,string> resulted in a mangled object type because the existing implementation iterated over the string type's keys' -- the same mechanism applies to `keyof string[]`"
+      ],
+      "pre_existing": false
+    },
+    {
+      "title": "Doc says TType kept when TWith is never; actual result is never (dead branch)",
+      "severity": "P3",
+      "file": "packages/server/src/core/internals/utils.ts",
+      "line": 9,
+      "why_it_matters": "`Overwrite` is re-exported from `@trpc/server/src/internals.ts:11`, so its JSDoc is the only contract consumers of the utility see. The comment promises the whole-replacement 'unless TWith is never', implying `TType` is preserved, and the `: TType` fallback at line 29 exists to deliver that. But `TWith extends any` on a naked type parameter distributes over `never` and produces `never` before the fallback is ever reached, so `Overwrite<Ctx, never>` is `never` (same as BASE) and line 29 is unreachable. Anyone reading the doc to decide how to handle a `never` ctx/input slot gets the wrong answer.",
+      "autofix_class": "gated_auto",
+      "owner": "downstream-resolver",
+      "requires_verification": false,
+      "suggested_fix": "Either make the doc match behavior (replace lines 8-9 with 'Otherwise TWith fully replaces TType (a `never` TWith yields `never`).' and drop the unreachable `: TType` at line 29), or make the code match the doc by checking never non-distributively up front: `export type Overwrite<TType, TWith> = [TWith] extends [never] ? TType : TType extends object ? ...`.",
+      "confidence": 100,
+      "evidence": [
+        "packages/server/src/core/internals/utils.ts:8-9: ` * Otherwise it will overwrite the entire TType with TWith,` / ` * unless TWith is never.`",
+        "packages/server/src/core/internals/utils.ts:26-29: `? TWith extends any ? // Same as above: just overwrite TType with TWith  TWith : TType` -- `TWith extends any` is true for every non-never type and distributes `never` to `never`, so `: TType` is unreachable",
+        "tsc probe (scratch/api-contract/ab-unit.ts c4_new): `Eq<Overwrite<Ctx, never>, never> = true` passes under HEAD"
+      ],
+      "pre_existing": false
+    }
+  ],
+  "residual_risks": [
+    "`next({ ctx: undefined })` / `next({ ctx: null })` now yields resolver ctx `undefined`/`null` (BASE: previous ctx preserved; probe ab-unit.ts c3 and chains.ts F). Judged unrealistic usage, not flagged.",
+    "`Overwrite<Ctx, any>` changed from an index-signature mapped type to `any` (probe ab-unit.ts c11). Both are permissive; MiddlewareFunction<any, any> consumers (ProcedureBuilderMiddleware, trpc-openapi) not traced beyond grep -- callsite completeness: grep-only.",
+    "Optional-property modifiers are dropped by the key-by-key branch (`{ b?: number }` -> `{ b: number | undefined }`) after `.use()`; identical at BASE and HEAD (probes old/chains-old.ts:39, chains2.ts:35), so pre-existing and not flagged.",
+    "Date/Map/Set/class-instance inputs with middleware were not exhaustively probed; Date passed an identity check in the probe but other non-plain objects likely share the array behaviour in finding 2."
+  ],
+  "testing_gaps": [
+    "No test covers a middleware whose `$Params` cannot be inferred (always-throw / never-returning, directly via `.use(() => { throw })` or via `t.middleware(() => { throw })`) followed by a resolver that reads `ctx`; this is the path on which the P1 regression manifests.",
+    "issue-5020 test only covers `z.string()`; no coverage for `z.array(...)`, `z.tuple(...)`, `z.string().optional()`, or `z.object(...).optional()` inputs followed by `.use()` (optional primitives/objects verified correct by probe, arrays/tuples verified wrong).",
+    "No test pins `Overwrite<Ctx, unknown>` / `Overwrite<Ctx, never>` semantics for the re-exported utility, so the unguarded `_ctx_out` merge has no safety net against `ProcedureParams` default slots."
+  ]
+}

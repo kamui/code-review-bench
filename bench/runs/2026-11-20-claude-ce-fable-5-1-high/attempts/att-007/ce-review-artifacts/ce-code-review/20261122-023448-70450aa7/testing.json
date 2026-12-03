@@ -1,0 +1,58 @@
+{
+  "reviewer": "testing",
+  "findings": [
+    {
+      "title": "New x-vercel-isr path-rewrite branch has no test; suite passes with the fix deleted",
+      "severity": "P1",
+      "file": "packages/integrations/vercel/src/serverless/entrypoint.ts",
+      "line": 24,
+      "why_it_matters": "This diff exists because #15959 silently broke every ISR route (404) and nothing in the suite noticed; the fix adds the `x-vercel-isr`/`x_astro_path` branch but still adds no test, so the identical regression (anyone tightening the trust check again, or renaming the header/param) would ship undetected. I ran the only two relevant suites against the HEAD build (`node --test test/path-override-security.test.js test/isr.test.js`): 4/4 pass, and none of the four sends `x-vercel-isr` or loads the `_isr` function, so they would pass identically with lines 24-26 removed. The repo already has the exact harness needed: `loadFunctionModule(fixture, name)` in path-override-security.test.js calls the built function's `fetch()` in-process, and the `fixtures/isr` build emits `_isr.func/.vc-config.json` with a handler path (verified in the build output), so a behavioral ISR test is a ~15-line addition, not new infrastructure.",
+      "autofix_class": "gated_auto",
+      "owner": "downstream-resolver",
+      "requires_verification": false,
+      "suggested_fix": "Add to packages/integrations/vercel/test/isr.test.js (reuse/extract `loadFunctionModule` from path-override-security.test.js into test-utils.js; the fixture already builds `_isr.func`):\n\nit('serves an ISR page via the x_astro_path rewrite', async () => {\n  const isrFn = await loadFunctionModule(fixture, '_isr');\n  const res = await isrFn.default.fetch(new Request('https://example.com/_isr?x_astro_path=/one', { headers: { 'x-vercel-isr': '1' } }));\n  assert.equal(res.status, 200);\n  assert.match(await res.text(), /<h1>One<\\/h1>/);\n});\n\nit('does not rewrite path from x_astro_path without the x-vercel-isr header', async () => {\n  const isrFn = await loadFunctionModule(fixture, '_isr');\n  const res = await isrFn.default.fetch(new Request('https://example.com/_isr?x_astro_path=/one'));\n  assert.equal(res.status, 404); // /_isr matches no route; /one must NOT be rendered\n});\n\nNote the isr fixture builds with `output: 'server'` and `/one` is routed to `/_isr?x_astro_path=$0` (asserted in the existing 'generates expected routes' test), so this mirrors the real Vercel rewrite exactly.",
+      "confidence": 100,
+      "evidence": [
+        "packages/integrations/vercel/src/serverless/entrypoint.ts:24: `} else if(request.headers.get('x-vercel-isr') === '1') {`",
+        "packages/integrations/vercel/src/serverless/entrypoint.ts:25: `realPath = url.searchParams.get(ASTRO_PATH_PARAM);`",
+        "Grep for `x-vercel-isr` across packages/integrations/vercel (excluding node_modules): only hit is entrypoint.ts:24 — no test file references the header.",
+        "packages/integrations/vercel/test/isr.test.js:16-74 only asserts `_isr.prerender-config.json` contents and `config.json` routes; it never imports or calls the `_isr` function.",
+        "packages/integrations/vercel/test/path-override-security.test.js:30-52 only loads `_render` and never sends `x-vercel-isr`.",
+        "Test run (permitted single run) against HEAD build: `ℹ tests 4 / ℹ pass 4 / ℹ fail 0` — all green with zero requests exercising the new branch.",
+        "Fixture build output: test/fixtures/isr/.vercel/output/functions/ contains `_isr.func/.vc-config.json` with `handler: packages/integrations/vercel/test/fixtures/isr/dist/server/entry.mjs`, so `loadFunctionModule(fixture, '_isr')` works unchanged.",
+        "PR body: 'No additional test cases added. Manual e2e tests performed' — statement of fact, not a mitigation."
+      ],
+      "pre_existing": false
+    },
+    {
+      "title": "#15959 security test does not cover the new header-gated acceptance of x_astro_path",
+      "severity": "P2",
+      "file": "packages/integrations/vercel/test/path-override-security.test.js",
+      "line": 30,
+      "why_it_matters": "After this diff the test named 'ignores untrusted x_astro_path query param on _render' is only true when `x-vercel-isr` is absent: the same built module (serving both `_render` and `_isr`) now rewrites the path for any request that carries `x-vercel-isr: 1`, and no test pins what happens when an external client supplies that header together with `?x_astro_path=/api/private`. Whether that is acceptable depends on a platform guarantee (Vercel stripping/owning `x-vercel-isr` on inbound requests) that cannot be verified offline, which is precisely why the trust boundary should be pinned by a test so a future change to it is deliberate rather than accidental. The existing test therefore gives false confidence that #15959's guarantee still holds in full.",
+      "autofix_class": "manual",
+      "owner": "human",
+      "requires_verification": true,
+      "suggested_fix": "Decide the intended contract and encode it. If `x-vercel-isr` is trusted as platform-set, add to path-override-security.test.js a test that documents the trust assumption explicitly, e.g. `it('rewrites x_astro_path only when x-vercel-isr: 1 is present (platform-trusted header)')` sending `new Request('https://example.com/api/public?x_astro_path=/api/private', { headers: { 'x-vercel-isr': '1' } })` and asserting the observed behavior (`body.id === 'private'`) with a comment citing the Vercel docs for the header. If it is NOT meant to be trusted on `_render`, the fix needs a design change (e.g. only honor the param when `url.pathname === '/_isr'`, or gate on the function name) and the test should assert `body.id === 'public'` for the spoofed request. Also add a negative case for a non-'1' header value (`x-vercel-isr: true`) asserting no rewrite.",
+      "confidence": 75,
+      "evidence": [
+        "packages/integrations/vercel/test/path-override-security.test.js:30-33: `it('ignores untrusted x_astro_path query param on _render', ...)` sends `new Request('https://example.com/api/public?x_astro_path=/api/private')` with no headers.",
+        "packages/integrations/vercel/src/serverless/entrypoint.ts:24-25: `} else if(request.headers.get('x-vercel-isr') === '1') { realPath = url.searchParams.get(ASTRO_PATH_PARAM);` — the acceptance condition the test never exercises.",
+        "packages/integrations/vercel/src/index.ts:474 and :499 both pass the same `entryFile` to `buildISRFolder`/`buildServerlessFolder`, so `_render` and `_isr` run the identical entrypoint and the branch is reachable from `_render` requests too.",
+        "Grep across packages/integrations/vercel test/ for `x-vercel-isr`: zero hits."
+      ],
+      "pre_existing": false
+    }
+  ],
+  "residual_risks": [
+    "grep-only coverage: the claim that no test references `x-vercel-isr` or loads `_isr` is based on ripgrep over packages/integrations/vercel (node_modules excluded) plus reading isr.test.js and path-override-security.test.js in full; a test constructing the header name dynamically would evade this, though none of the 17 test files in the package appears to do so.",
+    "Whether Vercel strips or reserves the inbound `x-vercel-isr` request header (the security premise of the new branch) could not be verified — no network access. Deferred to the correctness/security reviewer; the testing finding stands regardless because the trust boundary is unpinned either way.",
+    "Test run was limited to the permitted single invocation of path-override-security.test.js and isr.test.js; other suites (serverless-with-dynamic-routes, edge-middleware) were not executed but were grep-checked for the header/param and do not reference them."
+  ],
+  "testing_gaps": [
+    "No test ever loads the built `_isr` function in-process; all ISR coverage is config/route-manifest assertions (isr.test.js), so the ISR request lifecycle (rewrite -> match -> render) has zero behavioral coverage.",
+    "ISR request with `x-vercel-isr: 1` but missing `x_astro_path` (searchParams.get returns null -> no rewrite -> `/_isr` matches nothing -> 404) is untested.",
+    "Header value variants (`x-vercel-isr: true`, `X-Vercel-ISR: 1` case handling via Headers is fine, but values other than exactly '1') are untested; the strict `=== '1'` comparison is an unpinned contract.",
+    "Interaction of the two trust paths is untested: a request with a valid middleware secret AND `x-vercel-isr: 1` takes the header branch (`ASTRO_PATH_HEADER`) and ignores the query param — correct for the edge-middleware -> ISR flow only if middleware forwards the path header; no test covers edge middleware + ISR together."
+  ]
+}

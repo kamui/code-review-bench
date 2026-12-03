@@ -1,0 +1,73 @@
+{
+  "reviewer": "adversarial",
+  "findings": [
+    {
+      "title": "Composition: throw-only middleware now collapses resolver ctx to {}",
+      "severity": "P1",
+      "file": "packages/server/src/core/internals/utils.ts",
+      "line": 23,
+      "why_it_matters": "A middleware that always throws and never returns next() (e.g. `t.middleware(() => { throw new TRPCError({ code: 'UNAUTHORIZED' }) })`) gives TypeScript no inference candidates for TNewParams, so it falls back to the `ProcedureParams` constraint whose `_ctx_out` default is `unknown`. Before this change `Overwrite<Ctx, unknown>` mapped over `keyof Ctx | never` and returned `Ctx`; the new `TWith extends any ? TWith` branch returns `unknown`, which `Simplify` turns into `{}`. Any procedure with such a middleware anywhere in its chain (`.use(alwaysThrow)`, `.use(addCtx).use(alwaysThrow)`, or `addCtx.unstable_pipe(alwaysThrow)`) now has resolver `ctx: {}` and every `ctx.foo` access becomes a compile error -- a type-level breaking change shipped as a fix.",
+      "autofix_class": "gated_auto",
+      "owner": "downstream-resolver",
+      "requires_verification": true,
+      "suggested_fix": "Treat an `unknown` (top-type) TWith as 'nothing to overwrite', restoring the old behaviour for the ProcedureParams default slot, e.g. prepend a non-distributive guard: `export type Overwrite<TType, TWith> = unknown extends TWith ? TType : TType extends object ? (TWith extends object ? { ...key-by-key... } : TWith) : TWith;`. Add a regression test with a throw-only `t.middleware` used directly, after a ctx-adding middleware, and via `unstable_pipe`, asserting `ctx` keeps the root context type.",
+      "confidence": 100,
+      "evidence": [
+        "packages/server/src/core/internals/utils.ts:21-23: `    : TWith extends any\\n    ? // TWith is not an object but some non-never type, so fully overwrite TType\\n      TWith`",
+        "Trigger: `const alwaysThrow = t.middleware(() => { throw new TRPCError({ code: 'UNAUTHORIZED' }); });` -- tsc probe shows its type is `MiddlewareFunction<deriveParamsFromConfig<$Config, unknown>, ProcedureParams<AnyRootConfig, unknown, unknown, unknown, unknown, unknown, unknown>>`, i.e. `_ctx_out: unknown` (packages/server/src/core/procedure.ts default slots).",
+        "Path: `.use(alwaysThrow)` -> packages/server/src/core/internals/procedureBuilder.ts:38 `_ctx_out: Overwrite<TPrev['_ctx_out'], TNext['_ctx_out']>` = `Overwrite<Ctx, unknown>`; `Ctx extends object` true, `unknown extends object` false, `unknown extends any` true -> `unknown`. Then packages/server/src/core/internals/utils.ts:70-72 `ctx: Simplify<Overwrite<Ctx, unknown>>` = `Simplify<unknown>` = `{}`.",
+        "A/B probe (scratch/adversarial/probe-ab.ts): `Eq<Overwrite<Ctx, unknown>, unknown>` is true with the new type; `Eq<OverwriteOld<Ctx, unknown>, Ctx>` is true with the removed definition (old preserved Ctx).",
+        "Outcome probe (scratch/adversarial/probe-trpc.ts): `t.procedure.use(alwaysThrow).query(({ ctx }) => ctx.session)` -> `error TS2339: Property 'session' does not exist on type '{}'`. Same `{}` ctx with `.use(({next}) => next({ctx:{foo:'bar'}})).use(alwaysThrow)` and with `addFoo.unstable_pipe(alwaysThrow)` (middleware.ts:65/103 use the same Overwrite)."
+      ],
+      "pre_existing": false
+    },
+    {
+      "title": "next({ctx: nullable}) now types ctx as null while runtime spread never yields null",
+      "severity": "P2",
+      "file": "packages/server/src/core/internals/utils.ts",
+      "line": 23,
+      "why_it_matters": "When a middleware forwards a nullable value as the new context (`next({ ctx: ctx.session })` with `session: Session | null`), the conditional distributes over `null`; the new full-overwrite branch returns `null`, so the resolver sees `ctx: { ...Ctx, userId: string } | null`. At runtime `callRecursive` spreads `{ ...ctx, ...opts.ctx }`, so ctx is never null and, when session is null, has no `userId`. The old type `merged | Ctx` was sound (it rejected `ctx.userId`); the new type invites `if (!ctx) throw` narrowing after which `ctx.userId: string` is claimed but is `undefined` at runtime.",
+      "autofix_class": "gated_auto",
+      "owner": "downstream-resolver",
+      "requires_verification": true,
+      "suggested_fix": "Mirror the runtime spread semantics for nullish TWith: in the non-object TWith branch return `TType` when `TWith extends null | undefined` (spreading null/undefined is a no-op), e.g. `: TWith extends null | undefined ? TType : TWith`. This also fixes `next({ ctx: undefined })` which currently yields `ctx: undefined` in the resolver.",
+      "confidence": 75,
+      "evidence": [
+        "packages/server/src/core/internals/utils.ts:21-23: `    : TWith extends any\\n    ? // TWith is not an object but some non-never type, so fully overwrite TType\\n      TWith`",
+        "Runtime: packages/server/src/core/internals/procedureBuilder.ts:360-367 `next(_nextOpts?: any)` ... `ctx?: Record<string, unknown>` is spread into the next ctx, so a null/undefined ctx leaves the previous ctx unchanged.",
+        "Probe: `Eq<Overwrite<Ctx, Session | null>, {req; session; userId: string} | null>` is true (new); `Eq<OverwriteOld<Ctx, Session | null>, {req; session; userId} | Ctx>` is true (old). `Simplify<null>` is `null`, so the resolver type is `merged | null`.",
+        "Outcome probe: `t.procedure.use(({ ctx, next }) => next({ ctx: ctx.session })).query(({ ctx }) => ctx.userId)` -> `error TS18047: 'ctx' is possibly 'null'`; after narrowing with `if (!ctx)` the access type-checks as `string` though it is `undefined` at runtime when session is null. `next({ ctx: undefined })` yields resolver `ctx: undefined` (probe: `Type '\"SHOW_B2\"' is not assignable to type 'undefined'`)."
+      ],
+      "pre_existing": false
+    },
+    {
+      "title": "Array/tuple input followed by .use() still infers a mangled object type",
+      "severity": "P3",
+      "file": "packages/server/src/core/internals/utils.ts",
+      "line": 11,
+      "why_it_matters": "The PR's stated intent is to fix input inference when a non-object input is followed by middleware, but the new `TType extends object` test routes arrays, tuples, readonly arrays, Maps and Sets into the key-by-key branch. `Overwrite<string[], string[]>` is a non-homomorphic mapped type over `keyof string[] | keyof string[]` and produces `{ [x: number]: string; concat: ...; ... 32 more ... }` instead of `string[]`. Every usage still compiles (assignability to `string[]`, `.map`, destructuring, client call) so this is a hover/`toEqualTypeOf` quality defect rather than a hard break, but `.input(z.array(z.string())).use(auth)` is a very common composition and remains in the same broken state the PR fixes for `z.string()`.",
+      "autofix_class": "gated_auto",
+      "owner": "downstream-resolver",
+      "requires_verification": true,
+      "suggested_fix": "Exclude non-record objects from the key-by-key branch the same way `Simplify` does (packages/server/src/types.ts:60 `TType extends any[] | Date ? TType : ...`), e.g. test `TType extends readonly unknown[] | Date | Map<any, any> | Set<any>` (or `TWith extends readonly unknown[]`) and fall through to the full-overwrite branch; add `z.array(...)` and `z.tuple(...)` cases to the issue-5020 regression test.",
+      "confidence": 100,
+      "evidence": [
+        "packages/server/src/core/internals/utils.ts:11-12: `export type Overwrite<TType, TWith> = TType extends object\\n  ? TWith extends object`",
+        "Path: `.input(z.array(z.string())).use(mw)` -> procedureBuilder.ts:39-44 `UnsetMarker extends TNext['_input_in'] ? ... : Overwrite<TPrev['_input_in'], TNext['_input_in']>` = `Overwrite<string[], string[]>`; `string[] extends object` is true so the mapped type over `keyof string[] | keyof string[]` is produced.",
+        "Probe: `Eq<Overwrite<string[], string[]>, string[]>` is false for both new and old definitions; `inferRouterInputs<typeof router>['arrMw']` displays as `{ [x: number]: string; [iterator]: () => IterableIterator<string>; concat: {...}; ... 32 more ...; flat: ... }`; tuple input displays as `{ [x: number]: string | number; ... 34 more ...; 1: number }`. `readonly string[]` and `Map<string, number>` also fail identity.",
+        "Impact probe: `const asArr: string[] = input`, `input.map(...)`, `const [a, b] = input`, and `client.arrMw.query(['a','b'])` all compile, so the defect is confined to displayed/identity types."
+      ],
+      "pre_existing": false
+    }
+  ],
+  "residual_risks": [
+    "callsite completeness: grep-only for Overwrite usages (procedureBuilder.ts:38-44, middleware.ts:65/81/103/136, utils.ts:71, internals.ts:11 re-export); external consumers of the re-exported `Overwrite` (e.g. trpc-openapi) were not inspected.",
+    "Union root context with a spread-based `next({ ctx: { ...ctx, extra } })` produces a 16-member cross-product union (probe Scenario E); the old definition distributed identically, so not reported as a regression, but any future tightening of Overwrite distribution should be checked against packages/tests/server/regression/issue-4321-context-union-inference.test.ts.",
+    "`Overwrite<Ctx, () => void>` (function-typed TWith) takes the key-by-key branch because functions extend `object`, yielding Ctx and discarding the call signature; no realistic tRPC composition found that produces a function-typed `_ctx_out`, so not reported.",
+    "The `: TType` branch at utils.ts:29 and the comment 'unless TWith is never' are unreachable/inaccurate: distributive conditionals over `never` yield `never`, so `Overwrite<Ctx, never>` is `never` (same as before). Not a behaviour change; left to style/correctness reviewers."
+  ],
+  "testing_gaps": [
+    "No test asserts resolver `ctx` for a middleware that never returns `next()` (throw-only), which is the composition that now collapses ctx to `{}`.",
+    "issue-5020 regression test covers only `z.string()`; no array, tuple, or `union(string | object)` input followed by `.use()`."
+  ]
+}
