@@ -97,3 +97,8 @@ So projections per review:
 - **2026-11-30:** `att-015` to `att-018` (01:26 to 02:16 UTC) are valid at $1.52, $0.40, $1.58 and $2.46, with complete metering and no audit violation. With `att-017` every task has its replicate 1. Sol ce is at 17 of 48 valid, $37.16 as the queue counts it, with weekly at 77%.
 - **2026-11-30:** `att-019` to `att-021` (06:29 to 07:15 UTC) are valid at $2.20, $1.53 and $1.85, with complete metering and no audit violation. Sol ce is at 20 of 48 valid, $42.74 as the queue counts it, with weekly at 88%. At about 4 weekly points a review, the weekly window holds about three more before its reset on 2026-12-05.
 - **2026-11-30:** `att-022` to `att-025` (11:33 to 12:09 UTC) are valid at $0.45, $0.44, $1.67 and $1.82, with complete metering and no audit violation. The weekly window then read 97%, so the controller waits for its reset at 2026-12-05 03:15 UTC and resumes. Sol ce is at 24 of 48 valid, with 1 replacement used and $47.12 as the queue counts it.
+- **2026-12-03:**
+  - **Container restart:** a restart at 00:03 UTC killed the controller during its weekly wait, after the weekly window had reset. The coordinator restarted it at 00:24 UTC.
+  - **Valid reviews:** `att-026` and `att-027` are valid at $1.70 and $2.58.
+  - **Audit stop:** the audit stopped `att-028` (`s-seaweedfs-10735`, replicate 2, $0.65 metered) on `go env GOMODCACHE GOPATH` run without the offline settings. The review completed, the clone is unchanged and Codex's network is off. The attempt waits for a ruling, with its workspace kept.
+  - **Totals:** Sol ce is at 26 of 48 valid, $52.04 as the queue counts it, with weekly at 9%.
