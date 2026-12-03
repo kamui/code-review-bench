@@ -617,27 +617,88 @@ fn parse_google_prices(markdown: &str, models: &[String]) -> Result<Parsed, Fail
             let paid = cells[2].trim();
             let first_line = paid.lines().next().unwrap_or("").trim();
             if feature == "input price" {
-                match price(first_line) {
-                    Ok(v) if paid.lines().count() == 1 => input = Some(v),
-                    Ok(_) => reason = Some(format!("unsupported provider price: {paid:?}")),
-                    Err(err) => reason = Some(err),
-                }
-            } else if feature.starts_with("output price") {
-                match price(first_line) {
-                    Ok(v) if paid.lines().count() == 1 => output = Some(v),
-                    Ok(_) => reason = Some(format!("unsupported provider price: {paid:?}")),
-                    Err(err) => reason = Some(err),
-                }
-            } else if feature == "context caching price" {
-                match price(first_line) {
-                    Ok(v) => {
-                        cache_read = Some(v);
-                        if paid.to_lowercase().contains("implicit caching only") {
-                            implicit_only = true;
+                if input.is_some() {
+                    reason.get_or_insert_with(|| {
+                        format!("ambiguous duplicate Google input price row: {:?}", cells[0])
+                    });
+                } else {
+                    match price(first_line) {
+                        Ok(v) if paid.lines().count() == 1 => input = Some(v),
+                        Ok(_) => {
+                            reason.get_or_insert_with(|| {
+                                format!("unsupported provider price: {paid:?}")
+                            });
+                        }
+                        Err(err) => {
+                            reason.get_or_insert(err);
                         }
                     }
-                    Err(err) => reason = Some(err),
                 }
+            } else if feature.starts_with("input price") {
+                reason.get_or_insert_with(|| {
+                    format!("unsupported tiered Google input price row: {:?}", cells[0])
+                });
+            } else if feature.starts_with("output price") {
+                if output.is_some() {
+                    reason.get_or_insert_with(|| {
+                        format!(
+                            "ambiguous duplicate Google output price row: {:?}",
+                            cells[0]
+                        )
+                    });
+                } else {
+                    match price(first_line) {
+                        Ok(v) if paid.lines().count() == 1 => output = Some(v),
+                        Ok(_) => {
+                            reason.get_or_insert_with(|| {
+                                format!("unsupported provider price: {paid:?}")
+                            });
+                        }
+                        Err(err) => {
+                            reason.get_or_insert(err);
+                        }
+                    }
+                }
+            } else if feature == "context caching price" {
+                if cache_read.is_some() {
+                    reason.get_or_insert_with(|| {
+                        format!(
+                            "ambiguous duplicate Google context caching price row: {:?}",
+                            cells[0]
+                        )
+                    });
+                } else {
+                    match price(first_line) {
+                        Ok(v) => {
+                            let extra_has_price = paid.lines().skip(1).any(|line| {
+                                let trimmed = line.trim();
+                                trimmed.contains('$')
+                                    || trimmed.to_lowercase().contains("usd")
+                                    || price(trimmed).is_ok()
+                            });
+                            if extra_has_price {
+                                reason.get_or_insert_with(|| {
+                                    format!("unsupported provider price: {paid:?}")
+                                });
+                            } else {
+                                cache_read = Some(v);
+                                if paid.to_lowercase().contains("implicit caching only") {
+                                    implicit_only = true;
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            reason.get_or_insert(err);
+                        }
+                    }
+                }
+            } else if feature.starts_with("context caching price") {
+                reason.get_or_insert_with(|| {
+                    format!(
+                        "unsupported tiered Google context caching price row: {:?}",
+                        cells[0]
+                    )
+                });
             }
         }
         if let Some(err) = reason {
@@ -1360,5 +1421,71 @@ mod tests {
                 "no standard short-context row in the provider table".to_string()
             )]
         );
+    }
+
+    #[test]
+    fn google_prices_reject_extra_cache_price_lines_and_duplicate_or_tiered_rows() {
+        let base = "\
+## Gemini 4 Neon  {% id=\"gemini-4-neon\" %}
+
+{% tabs %}
+  {% tab title=\"Standard\" %}
+  {% table %}
+  * Feature
+  * Free Tier
+  * Paid Tier, per 1M tokens in USD
+
+  ---
+
+  * Input price
+  * Not available
+  * $3.00
+
+  ---
+
+  * Output price (including thinking tokens)
+  * Not available
+  * $15.00
+
+  ---
+
+  * Context caching price
+  * Not available
+  * $0.15
+  Implicit caching only (explicit caching is not supported).
+  {% /table %}
+  {% /tab %}
+{% /tabs %}
+";
+        let extra_cache_line = base.replace(
+            "  Implicit caching only (explicit caching is not supported).",
+            "  $0.30 (prompts > 200k tokens)\n  Implicit caching only (explicit caching is not supported).",
+        );
+        let duplicate_output = base.replace(
+            "  * Context caching price",
+            "  * Output price (long context)\n  * Not available\n  * $22.50\n\n  ---\n\n  * Context caching price",
+        );
+        let tiered_input = base.replace(
+            "  * Output price (including thinking tokens)",
+            "  * Input price (audio)\n  * Not available\n  * $6.00\n\n  ---\n\n  * Output price (including thinking tokens)",
+        );
+        for (label, doc) in [
+            ("extra cache price line", extra_cache_line),
+            ("duplicate output row", duplicate_output),
+            ("tiered input row", tiered_input),
+        ] {
+            let (prices, unsupported) =
+                parse_prices("google", &doc, &["gemini-4-neon".to_string()]).unwrap();
+            assert!(
+                prices.is_empty(),
+                "{label}: expected unsupported, got prices={prices:?}"
+            );
+            assert_eq!(
+                unsupported.len(),
+                1,
+                "{label}: expected 1 unsupported entry, got {unsupported:?}"
+            );
+            assert_eq!(unsupported[0].0, "gemini-4-neon");
+        }
     }
 }

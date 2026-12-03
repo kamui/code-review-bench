@@ -1500,13 +1500,33 @@ fn capture_gaps(
         } else if harness == Harness::Antigravity {
             let cid = antigravity_conversation_id(path).unwrap_or_else(|| name.to_string());
             held.insert(cid.clone());
-            let has_response = records
-                .iter()
-                .any(|r| is(at(r, "type"), "PLANNER_RESPONSE") && is(at(r, "status"), "DONE"));
-            let last_done = records.last().is_some_and(|r| is(at(r, "status"), "DONE"));
-            if !has_response || !last_done {
+            for record in &records {
+                if is(at(record, "type"), "GENERIC")
+                    && let Some(content) = at(record, "content").as_str()
+                {
+                    for child_id in antigravity_subagent_ids(content) {
+                        expect(&text(&child_id), &cid);
+                    }
+                } else if is(at(record, "type"), "SYSTEM_MESSAGE")
+                    && let Some(content) = at(record, "content").as_str()
+                {
+                    for sender in antigravity_message_senders(content) {
+                        expect(&text(&sender), &cid);
+                    }
+                }
+            }
+            let ended = records.last().is_some_and(|r| {
+                is(at(r, "type"), "PLANNER_RESPONSE")
+                    && is(at(r, "status"), "DONE")
+                    && match at(r, "tool_calls") {
+                        Value::Null => true,
+                        Value::Array(items) => items.is_empty(),
+                        _ => false,
+                    }
+            });
+            if !ended {
                 gaps.push(format!(
-                    "{cid} does not end with a completed PLANNER_RESPONSE"
+                    "{cid} does not end with a completed final PLANNER_RESPONSE"
                 ));
             }
         } else {
@@ -1540,6 +1560,63 @@ fn capture_gaps(
             .map(|(stream, source)| format!("{stream} is named by {source} but was not captured")),
     );
     Ok(gaps)
+}
+
+fn antigravity_subagent_ids(content: &str) -> Vec<String> {
+    let mut ids = Vec::new();
+    let trimmed = content.trim();
+    if trimmed.starts_with('{')
+        && let Ok(Value::Object(obj)) = pyjson::loads(trimmed, Duplicates::KeepLast)
+        && let Some(id) = obj
+            .get("conversationId")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+    {
+        ids.push(id.to_string());
+        return ids;
+    }
+    let marker = "Created the following subagent:";
+    let mut rest = content;
+    while let Some((_, after)) = rest.split_once(marker) {
+        let after_ws = after.trim_start();
+        if after_ws.starts_with('{')
+            && let Some((_, tail)) = after_ws.split_once("\"conversationId\"")
+            && let Some((_, after_colon)) = tail.split_once(':')
+            && let Some((_, after_q)) = after_colon.split_once('"')
+            && let Some((child_id, remainder)) = after_q.split_once('"')
+        {
+            if !child_id.is_empty() {
+                ids.push(child_id.to_string());
+            }
+            rest = remainder;
+        } else {
+            rest = after;
+        }
+    }
+    ids
+}
+
+fn antigravity_message_senders(content: &str) -> Vec<String> {
+    let mut senders = Vec::new();
+    let mut push_from_header = |header: &str| {
+        if let Some((_, rest)) = header.split_once("sender=")
+            && let Some(token) = rest.split_whitespace().next()
+            && !token.is_empty()
+            && !token.contains('/')
+        {
+            senders.push(token.to_string());
+        }
+    };
+    if content.contains("[Message]") {
+        for block in content.split("[Message]").skip(1) {
+            let header = block.split_once("content=").map_or(block, |(h, _)| h);
+            push_from_header(header);
+        }
+    } else {
+        let header = content.split_once("content=").map_or(content, |(h, _)| h);
+        push_from_header(header);
+    }
+    senders
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -3866,6 +3943,138 @@ mod tests {
         assert_eq!(observed.models, vec!["gemini-4-neon".to_string()]);
         assert_eq!(observed.efforts, vec!["high".to_string()]);
         assert_eq!(observed.requests.len(), 2);
+        fs::remove_dir_all(&base).expect("cleanup");
+    }
+
+    #[test]
+    fn antigravity_capture_gaps_detects_mid_loop_truncation_and_missing_nested_children() {
+        let base = publish_directory("antigravity-capture-gaps");
+        let root_log =
+            base.join("home/.gemini/antigravity-cli/brain/conv-root/.system_generated/logs");
+        let child_log =
+            base.join("home/.gemini/antigravity-cli/brain/conv-child/.system_generated/logs");
+        fs::create_dir_all(&root_log).unwrap();
+        fs::create_dir_all(&child_log).unwrap();
+        fs::write(
+            base.join("stdout.jsonl"),
+            "{\"event\":\"result\",\"conversation_id\":\"conv-root\",\"result\":{\"status\":\"SUCCESS\"}}\n",
+        )
+        .unwrap();
+        let attempt_str = base.to_str().unwrap();
+        let root_path = root_log.join("transcript_full.jsonl");
+        let child_path = child_log.join("transcript_full.jsonl");
+        let paths = vec![
+            root_path.to_str().unwrap().to_string(),
+            child_path.to_str().unwrap().to_string(),
+        ];
+
+        // 1. Clean completion + read_file mentioning "conversationId" + background task sender -> no gaps.
+        fs::write(
+            &root_path,
+            concat!(
+                "{\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"step_index\":1,\"tool_calls\":[{\"name\":\"read_file\",\"args\":{\"Path\":\"a.ts\"}}]}\n",
+                "{\"type\":\"GENERIC\",\"status\":\"DONE\",\"step_index\":2,\"content\":\"Created At: x\\nShowing lines 1-2\\n1: {\\\"conversationId\\\": \\\"not-a-subagent\\\"}\"}\n",
+                "{\"type\":\"SYSTEM_MESSAGE\",\"status\":\"DONE\",\"step_index\":3,\"content\":\"[Message] timestamp=2026-12-03T00:00:00Z sender=conv-root/task-1 priority=HIGH content=done sender=ignored\"}\n",
+                "{\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"step_index\":4,\"tool_calls\":[]}\n"
+            ),
+        )
+        .unwrap();
+        fs::write(
+            &child_path,
+            concat!(
+                "{\"type\":\"SYSTEM_MESSAGE\",\"status\":\"DONE\",\"step_index\":0,\"content\":\"[Message] timestamp=2026-12-03T00:00:00Z sender=conv-root priority=HIGH content=go\"}\n",
+                "{\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"step_index\":1}\n"
+            ),
+        )
+        .unwrap();
+        let gaps = capture_gaps(
+            Harness::Antigravity,
+            attempt_str,
+            true,
+            &paths,
+            &[],
+            &HashSet::new(),
+        )
+        .unwrap();
+        assert!(gaps.is_empty(), "expected no gaps, got {gaps:?}");
+
+        // 2. Child truncated mid-tool-loop on a DONE GENERIC tool output -> flagged as gap.
+        fs::write(
+            &child_path,
+            concat!(
+                "{\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"step_index\":1,\"tool_calls\":[{\"name\":\"run_command\"}]}\n",
+                "{\"type\":\"GENERIC\",\"status\":\"DONE\",\"step_index\":2,\"content\":\"output\"}\n"
+            ),
+        )
+        .unwrap();
+        let gaps = capture_gaps(
+            Harness::Antigravity,
+            attempt_str,
+            true,
+            &paths,
+            &[],
+            &HashSet::new(),
+        )
+        .unwrap();
+        assert!(
+            gaps.iter()
+                .any(|g| g
+                    .contains("conv-child does not end with a completed final PLANNER_RESPONSE")),
+            "expected mid-loop GENERIC gap, got {gaps:?}"
+        );
+
+        // 3. Child truncated on a DONE PLANNER_RESPONSE with non-empty tool_calls -> flagged as gap.
+        fs::write(
+            &child_path,
+            "{\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"step_index\":1,\"tool_calls\":[{\"name\":\"run_command\"}]}\n",
+        )
+        .unwrap();
+        let gaps = capture_gaps(
+            Harness::Antigravity,
+            attempt_str,
+            true,
+            &paths,
+            &[],
+            &HashSet::new(),
+        )
+        .unwrap();
+        assert!(
+            gaps.iter()
+                .any(|g| g
+                    .contains("conv-child does not end with a completed final PLANNER_RESPONSE")),
+            "expected non-empty tool_calls gap, got {gaps:?}"
+        );
+
+        // 4. Nested child conversationId in GENERIC invoke_subagent output and missing sender in SYSTEM_MESSAGE -> both flagged.
+        fs::write(
+            &child_path,
+            concat!(
+                "{\"type\":\"SYSTEM_MESSAGE\",\"status\":\"DONE\",\"step_index\":0,\"content\":\"[Message] timestamp=2026-12-03T00:00:00Z sender=conv-missing-parent priority=HIGH content=go\"}\n",
+                "{\"type\":\"GENERIC\",\"status\":\"DONE\",\"step_index\":1,\"content\":\"Created the following subagent:\\n{\\n  \\\"conversationId\\\": \\\"conv-grandchild\\\"\\n}\"}\n",
+                "{\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"step_index\":2,\"tool_calls\":[]}\n"
+            ),
+        )
+        .unwrap();
+        let gaps = capture_gaps(
+            Harness::Antigravity,
+            attempt_str,
+            true,
+            &paths,
+            &[],
+            &HashSet::new(),
+        )
+        .unwrap();
+        assert!(
+            gaps.iter()
+                .any(|g| g.contains("conv-grandchild is named by conv-child but was not captured")),
+            "expected missing grandchild gap, got {gaps:?}"
+        );
+        assert!(
+            gaps.iter()
+                .any(|g| g
+                    .contains("conv-missing-parent is named by conv-child but was not captured")),
+            "expected missing parent sender gap, got {gaps:?}"
+        );
         fs::remove_dir_all(&base).expect("cleanup");
     }
 }

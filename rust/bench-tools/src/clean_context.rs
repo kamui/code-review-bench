@@ -214,17 +214,15 @@ pub fn configure_antigravity(
         .map(|name| (*name).to_string())
         .collect();
     let mut discovered = Vec::new();
-    for parent in clone.ancestors() {
-        for sub in [
-            ".agents/skills",
-            ".agent/skills",
-            "_agents/skills",
-            "_agent/skills",
-        ] {
-            let directory = parent.join(sub);
-            if directory.is_dir() {
-                skill_directories(&directory, &mut discovered);
-            }
+    for sub in [
+        ".agents/skills",
+        ".agent/skills",
+        "_agents/skills",
+        "_agent/skills",
+    ] {
+        let directory = clone.join(sub);
+        if directory.is_dir() {
+            skill_directories(&directory, &mut discovered);
         }
     }
     for dir in discovered {
@@ -359,6 +357,12 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
         let home = base.join("home");
         let clone = base.join("clone");
+        std::fs::create_dir_all(base.join(".agents/skills/host-personal-skill")).unwrap();
+        std::fs::write(
+            base.join(".agents/skills/host-personal-skill/SKILL.md"),
+            "# host personal\n",
+        )
+        .unwrap();
         std::fs::create_dir_all(clone.join(".agents/skills/repo-skill")).unwrap();
         std::fs::write(clone.join(".agents/skills/repo-skill/SKILL.md"), "# repo\n").unwrap();
         let selected = home.join(".gemini/antigravity-cli/skills/thermo-nuclear-review");
@@ -403,6 +407,7 @@ mod tests {
             .collect();
         assert!(exclude.contains(&"repo-skill"));
         assert!(exclude.contains(&"antigravity-guide"));
+        assert!(!exclude.contains(&"host-personal-skill"));
         assert!(!exclude.contains(&"thermo-nuclear-review"));
 
         assert_eq!(
