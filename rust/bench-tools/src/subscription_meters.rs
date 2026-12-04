@@ -294,7 +294,7 @@ pub fn meters(clients: &[Pinned], env: &[(String, String)]) -> Result<Value, Unr
     Ok(Value::Object(usage))
 }
 
-/// The reading, once it reports a usage window with a finite number for every pinned client.
+/// The reading, once it reports a usage window with a finite number for every pinned client that has a meter.
 pub fn checked(clients: &[Pinned], usage: Value) -> Result<Value, Unreadable> {
     let (claude, codex) = used(&usage).map_err(unreadable)?;
     let silent: Vec<&str> = clients
