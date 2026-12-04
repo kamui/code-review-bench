@@ -303,6 +303,8 @@ pub fn checked(clients: &[Pinned], usage: Value) -> Result<Value, Unreadable> {
         .filter(|name| match *name {
             "claude" => claude.is_empty(),
             "codex" => codex.is_empty(),
+            // Antigravity CLI exposes no quota endpoint, so its queue launches on the spend caps alone.
+            "antigravity" => false,
             _ => true,
         })
         .collect();
@@ -398,6 +400,35 @@ mod tests {
         assert_eq!(
             at(r#"{"codex": {"ordinaryUsageAllowed": true, "rateLimits": {"secondary": {"usedPercent": 99}}}}"#).as_deref(),
             Some("ChatGPT usage reached the quota stop")
+        );
+    }
+
+    #[test]
+    fn antigravity_reads_no_window_while_an_unknown_client_stays_silent() {
+        let pin = |name: &str| Pinned {
+            name: name.into(),
+            path: name.into(),
+            version: "1.5.22".into(),
+        };
+        let usage = read(&[pin("antigravity")], &[]).unwrap();
+        assert_eq!(
+            usage
+                .as_object()
+                .unwrap()
+                .iter()
+                .map(|(key, _)| key)
+                .collect::<Vec<_>>(),
+            ["at"]
+        );
+        assert_eq!(
+            quota_stop(&usage, 95.0, 1_000_000.0, "review").unwrap(),
+            None
+        );
+        assert_eq!(
+            checked(&[pin("antigravity"), pin("other")], usage)
+                .unwrap_err()
+                .message,
+            "no usage window was reported for other"
         );
     }
 
