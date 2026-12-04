@@ -544,6 +544,42 @@ fn meters_that_are_silent_or_unreadable_start_no_launch() {
 }
 
 #[test]
+fn an_antigravity_queue_launches_without_a_usage_window() {
+    let fx = fake();
+    for arm in ["arm-a", "arm-b", "arm-c"] {
+        save(
+            &fx.base.join(format!("bench/arms/{arm}.json")),
+            &json(&format!(
+                r#"{{"id": "{arm}", "kind": "antigravity-skill", "budget_usd_per_attempt": 5.0}}"#
+            )),
+        );
+    }
+    let client = fx.base.join("clients/antigravity");
+    fs::write(&client, "fake antigravity\n").expect("write");
+    let mut spec = fx.spec();
+    put(
+        &mut spec,
+        "clients",
+        json(&format!(
+            r#"{{"antigravity": {{"path": "{}", "sha256": "{}", "version": "1.5.22"}}}}"#,
+            display(&client),
+            sha256_file(&client).expect("hash"),
+        )),
+    );
+    put(&mut spec, "ceilings_usd", json(r#"{"antigravity": 900}"#));
+    fx.write_queue(&spec);
+    *fx.meters.borrow_mut() = Ok(json(r#"{"at": "2027-01-15T08:00:00Z"}"#));
+    let report = fx.check();
+    assert!(
+        matches!(get(&report, "ready"), Value::Bool(true)),
+        "{report:?}"
+    );
+    assert!(matches!(get(&report, "quota_stop"), Value::Null));
+    assert_eq!(fx.run(Some(1)), 0, "{:?}", fx.events());
+    assert_eq!(fx.launched().len(), 1);
+}
+
+#[test]
 fn a_stored_sign_in_that_cannot_be_read_is_an_input_error() {
     let fx = fake();
     *fx.meters.borrow_mut() = Err(("the stored Claude sign-in is not JSON".into(), true));

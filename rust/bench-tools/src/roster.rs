@@ -20,6 +20,7 @@ pub fn client_of_kind(kind: &str) -> Option<&'static str> {
     match kind {
         "claude-builtin" | "claude-skill" | "review-code" => Some("claude-code"),
         "codex" | "codex-skill" => Some("codex"),
+        "antigravity-skill" => Some("antigravity"),
         _ => None,
     }
 }
