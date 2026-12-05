@@ -1,0 +1,45 @@
+{
+  "reviewer": "adversarial",
+  "findings": [
+    {
+      "title": "Legacy message objects become empty binary log entries",
+      "severity": "P2",
+      "file": "internal/binarylog/method_logger.go",
+      "line": 31,
+      "why_it_matters": "The import migration also changes the runtime message-type assertions in ClientMessage.toProto and ServerMessage.toProto. A caller using the exported Build/Log message-object entry path with a V1-only generated protobuf now receives an apparently valid log entry with Length 0 and no Data instead of the serialized message. This loses observable request/response content silently. The ordinary gRPC stream/server call sites pass byte slices and are unaffected by this particular manifestation.",
+      "autofix_class": "manual",
+      "owner": "downstream-resolver",
+      "requires_verification": true,
+      "confidence": 75,
+      "evidence": [
+        "internal/binarylog/method_logger.go:31: \"google.golang.org/protobuf/proto\"",
+        "internal/binarylog/method_logger.go:242 and 282 assert c.Message.(proto.Message), which now requires ProtoReflect; the fallback at lines 249-250/289-290 merely logs a diagnostic and then constructs an entry from nil data at lines 255-257/295-297.",
+        "Construct ClientMessage or ServerMessage with a populated V1-only generated message such as reflection/grpc_testing_not_regenerate.SearchResponseV3 (Reset/String/ProtoMessage/Descriptor at testv3.go:90-93, without ProtoReflect), then pass it to NewTruncatingMethodLogger(...).Build. Both the new proto.Message and []byte assertions fail, producing Length:0 and Data:nil. The base import uses the V1 interface, so the same object is marshaled.",
+        "internal/binarylog/method_logger.go:87-91 explicitly exposes Build for reuse by other libraries and calls c.toProto directly; ClientMessage.Message and ServerMessage.Message remain any with documentation accepting proto.Message. Core stream.go/server.go callers use []byte, so this finding is bounded to callers providing message objects."
+      ],
+      "pre_existing": false,
+      "suggested_fix": "In both message conversion methods, accept protoadapt.MessageV1 and adapt it with protoadapt.MessageV2Of before new-proto marshaling, while retaining direct support for V2 messages and []byte. Add a V1-only message-object case for both client and server log entries."
+    },
+    {
+      "title": "Oversized negative LRS intervals now crash clients",
+      "severity": "P2",
+      "file": "xds/internal/xdsclient/transport/loadreport.go",
+      "line": 177,
+      "why_it_matters": "A first LRS response containing a protobuf-valid duration that is too negative for time.Duration previously caused a rejected response and stream retry. The replacement validation accepts it, saturation converts it to a negative time.Duration, and the runner passes it to time.NewTicker. The resulting unrecovered panic in the LRS goroutine terminates the client process. Negative intervals that already fit time.Duration were a pre-existing weakness; the new regression is accepting previously rejected out-of-range durations.",
+      "autofix_class": "manual",
+      "owner": "downstream-resolver",
+      "requires_verification": true,
+      "confidence": 100,
+      "evidence": [
+        "xds/internal/xdsclient/transport/loadreport.go:177: interval := rInterval.AsDuration()",
+        "Supply LoadStatsResponse{LoadReportingInterval: &durationpb.Duration{Seconds: -10000000000}} with ReportEndpointGranularity false. CheckValid at line 174 succeeds because the duration lies within the protobuf +/-10000-year range; durationpb.AsDuration saturates this overflow to math.MinInt64.",
+        "xds/internal/xdsclient/transport/loadreport.go:122-130 passes the successfully parsed interval to sendLoads, and line 137 calls time.NewTicker(interval), which panics for this negative value. No recovery exists in lrsRunner.",
+        "The deleted ptypes.Duration call rejected this same value: github.com/golang/protobuf@v1.5.3/ptypes/duration.go:30-32 detects when converting seconds to time.Duration overflows and returns an error. The replacement CheckValid checks protobuf range rather than time.Duration range."
+      ],
+      "pre_existing": false,
+      "suggested_fix": "Reject nonpositive LRS reporting intervals and preserve rejection of conversion overflow before starting the ticker. After AsDuration, comparing durationpb.New(interval) to the original duration can detect saturation; return the validation error from this branch. Add a focused response-validation case using an oversized negative duration."
+    }
+  ],
+  "residual_risks": [],
+  "testing_gaps": []
+}
