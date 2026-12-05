@@ -1,0 +1,45 @@
+{
+  "reviewer": "api-contract",
+  "findings": [
+    {
+      "title": "Configure pooled roles using the supplied raw connection",
+      "severity": "P1",
+      "file": "django/db/backends/postgresql/base.py",
+      "line": 101,
+      "why_it_matters": "Combining the existing assume_role option with the new pool option prevents the first connection from opening. The pool calls _configure_connection before returning its connection, while the wrapper's connection is still None. ensure_role calls ops.compose_sql(), which opens a cursor through that wrapper and recursively requests another connection from the same pool. With max_size=1 this necessarily times out; larger pools can exhaust their workers the same way. A focused local check using a mocked psycopg.Connection.connect and a real size-one ConnectionPool reproduced PoolTimeout without a database server.",
+      "autofix_class": "gated_auto",
+      "owner": "downstream-resolver",
+      "requires_verification": true,
+      "suggested_fix": "Compose SET ROLE using the supplied raw connection rather than ops.compose_sql(), for example with the driver's SQL/Identifier objects, retaining support for both psycopg versions. Add a size-one pool test with assume_role so initialization cannot borrow another connection.",
+      "confidence": 100,
+      "evidence": [
+        "django/db/backends/postgresql/base.py:101:             sql = ops.compose_sql(\"SET ROLE %s\", [role_name])",
+        "django/db/backends/postgresql/base.py:231 passes configure=self._configure_connection to ConnectionPool; line 381 calls ensure_role(connection, self.ops, role_name).",
+        "django/db/backends/postgresql/operations.py:193-194: compose_sql returns mogrify(sql, params, self.connection), where self.connection is the DatabaseWrapper.",
+        "django/db/backends/postgresql/psycopg_any.py:21-23: mogrify opens connection.cursor(), which reaches BaseDatabaseWrapper.ensure_connection while its raw connection is still None.",
+        "Focused check: configure a real ConnectionPool with min_size=0, max_size=1, timeout=0.15 and assume_role='application'; mock psycopg.Connection.connect to return a raw connection with the correct timezone; wrapper.connect() raises PoolTimeout and the pool logs a configure callback timeout."
+      ],
+      "pre_existing": false
+    },
+    {
+      "title": "Honor an empty dictionary as pool configuration",
+      "severity": "P2",
+      "file": "django/db/backends/postgresql/base.py",
+      "line": 205,
+      "why_it_matters": "The documented configuration contract accepts a dictionary of ConnectionPool options, but an empty dictionary disables pooling because it is falsey. Consequently OPTIONS={'pool': {}} opens direct database connections even though it is the dictionary form of selecting all defaults. Applications constructing a pool options dictionary dynamically can silently lose pooling when no overrides are supplied.",
+      "autofix_class": "gated_auto",
+      "owner": "downstream-resolver",
+      "requires_verification": true,
+      "suggested_fix": "Distinguish an absent or explicitly false pool setting from a dictionary, including an empty dictionary, rather than disabling on general falseyness. Add coverage asserting that pool={} creates the same default pool as pool=True.",
+      "confidence": 100,
+      "evidence": [
+        "django/db/backends/postgresql/base.py:205:         if self.alias == NO_DB_ALIAS or not pool_options:",
+        "docs/ref/databases.txt:256-259 documents pool as a dictionary passed to ConnectionPool or True for defaults, without excluding an empty dictionary.",
+        "Focused local check: with OPTIONS={'pool': {}}, connections['default'].pool evaluates to None."
+      ],
+      "pre_existing": false
+    }
+  ],
+  "residual_risks": [],
+  "testing_gaps": []
+}

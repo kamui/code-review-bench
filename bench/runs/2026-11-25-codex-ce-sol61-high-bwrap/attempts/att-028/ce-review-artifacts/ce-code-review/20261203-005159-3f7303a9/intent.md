@@ -1,0 +1,1 @@
+Remove stale redis2 directory ZSET members when their entry value is missing, including Redis TTL expiry. Preserve live entries when a concurrent InsertEntry recreates the value during cleanup, and support configured key prefixes.

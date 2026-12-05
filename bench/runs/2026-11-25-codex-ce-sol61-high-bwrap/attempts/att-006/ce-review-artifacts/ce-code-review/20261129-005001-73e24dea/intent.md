@@ -1,0 +1,1 @@
+Allow zsh users to source dynamically generated ripgrep completion directly, registering _rg for rg without running completion outside a completion context. Preserve fpath/autoload completion and the options-listing harness; document both fpath installation and dynamic sourcing. Source: PR title/body and pinned commits. No plan supplied or found in docs/plans.

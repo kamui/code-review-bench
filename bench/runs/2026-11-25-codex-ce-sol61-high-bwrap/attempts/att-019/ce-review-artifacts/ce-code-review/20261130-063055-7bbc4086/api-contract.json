@@ -1,0 +1,32 @@
+{
+  "reviewer": "api-contract",
+  "findings": [
+    {
+      "title": "Preserve context when middleware overrides are optional",
+      "severity": "P2",
+      "file": "packages/server/src/core/internals/utils.ts",
+      "line": 23,
+      "why_it_matters": "Existing middleware that conditionally adds context, such as next({ ctx: condition ? { extra: 'value' } : undefined }), now makes the resolver's existing ctx possibly undefined and fails compilation on ctx.user. The public next overload accepts this argument, and runtime still merges the override into the existing context with object spread. Because Overwrite also computes middleware context, primitive replacement must be limited to procedure inputs or context must retain its previous merge behavior.",
+      "autofix_class": "gated_auto",
+      "owner": "downstream-resolver",
+      "requires_verification": true,
+      "suggested_fix": "Preserve the old key-by-key merge for context computations. Introduce a separate primitive-aware input merge (the new Overwrite implementation) and apply it only to _input_in and _input_out in CreateProcedureReturnInput; keep context uses on the old merge helper. Add a compile-time regression for an object context and next({ ctx: condition ? { extra: 'value' } : undefined }) whose resolver accesses the original context property.",
+      "confidence": 75,
+      "evidence": [
+        "packages/server/src/core/internals/utils.ts:23 --       TWith",
+        "packages/server/src/core/internals/procedureBuilder.ts:38 --   _ctx_out: Overwrite<TPrev['_ctx_out'], TNext['_ctx_out']>;",
+        "packages/server/src/core/middleware.ts:145 --       <$Context>(opts: { ctx: $Context }): Promise<",
+        "packages/server/src/core/internals/procedureBuilder.ts:373 --                   ? { ...callOpts.ctx, ...nextOpts.ctx }",
+        "At BASE 2abb2d5cd19740be37272dac6ad7fdd36244ae54, Overwrite distributes TType/TWith and maps keyof TType | keyof TWith for every combination; keyof undefined is never, so an undefined context override retains the existing object's keys.",
+        "Focused compiler command (exit 2): PATH=/usr/local/bin:/usr/bin:/bin timeout 300 node node_modules/typescript/bin/tsc -p ../clone-work/api-contract-tsconfig.json --pretty false",
+        "Scratch config ../clone-work/api-contract-tsconfig.json: compilerOptions={strict:true,noEmit:true,skipLibCheck:true,target:'ES2020',module:'commonjs',moduleResolution:'node',esModuleInterop:true,types:['node'],typeRoots:['../clone/node_modules/@types']}; files=['api-contract-probe.ts'].",
+        "Scratch reproduction ../clone-work/api-contract-probe.ts: const t = initTRPC.context<{ user: string }>().create(); declare const condition: boolean; const optionalContext = t.middleware((opts) => opts.next({ ctx: condition ? { extra: 'value' } : undefined })); t.procedure.use(optionalContext).query(({ ctx }) => ctx.user);",
+        "Compiler output: ../clone-work/api-contract-probe.ts(12,53): error TS18048: 'ctx' is possibly 'undefined'.",
+        "The same compiler probe confirms null context overrides produce TS18047 ('ctx' is possibly 'null'), false | object context overrides produce TS2339 (Property 'user' does not exist on type 'false | { user: string; extra: string; }'), and plain no-op middleware preserves ctx.user without diagnostics."
+      ],
+      "pre_existing": false
+    }
+  ],
+  "residual_risks": [],
+  "testing_gaps": []
+}

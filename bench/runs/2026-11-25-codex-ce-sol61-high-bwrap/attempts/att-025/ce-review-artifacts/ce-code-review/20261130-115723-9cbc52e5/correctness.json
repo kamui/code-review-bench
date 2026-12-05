@@ -1,0 +1,27 @@
+{
+  "reviewer": "correctness",
+  "findings": [
+    {
+      "title": "Reuse cached FormData before reparsing the body",
+      "severity": "P2",
+      "file": "src/utils/body.ts",
+      "line": 126,
+      "why_it_matters": "Calling c.req.parseBody() after c.req.formData() now throws for an ordinary multipart request and returns corrupted fields for a URL-encoded request. HonoRequest.arrayBuffer() reconstructs a previously cached FormData using new Response(formData), which generates multipart bytes with a fresh boundary; this code then interprets those bytes using the original request's Content-Type. Reusing the existing formData cache before converting through arrayBuffer preserves the previously supported call order and avoids both failures.",
+      "autofix_class": "gated_auto",
+      "owner": "downstream-resolver",
+      "requires_verification": true,
+      "suggested_fix": "In parseFormData, first check whether a HonoRequest already has bodyCache.formData and await/reuse that cached value. Only call arrayBuffer() and bufferToFormData(), and populate the cache, when no cached FormData exists. Cover formData() followed by parseBody() for both multipart and URL-encoded requests.",
+      "confidence": 100,
+      "evidence": [
+        "src/utils/body.ts:126 --   const arrayBuffer = await (request as Request).arrayBuffer()",
+        "src/utils/body.ts:127 --   const formDataPromise = bufferToFormData(arrayBuffer, headers.get('Content-Type') || '')",
+        "src/request.ts:230 --       return (bodyCache[anyCachedKey as keyof Body] as Promise<BodyInit>).then((body) => { ; src/request.ts:234 --         return new Response(body)[key]()",
+        "src/validator/validator.ts:115-116 already checks and reuses c.req.bodyCache.formData before its arrayBuffer conversion.",
+        "Offline reproduction bundled pinned src/request.ts with esbuild write:false, then called await req.formData(); await req.parseBody() for a HonoRequest containing message=hello. Multipart output: parseBody failed: Error: Unexpected end of form. URL-encoded output contained a generated multipart delimiter/Content-Disposition as the field name rather than message."
+      ],
+      "pre_existing": false
+    }
+  ],
+  "residual_risks": [],
+  "testing_gaps": []
+}

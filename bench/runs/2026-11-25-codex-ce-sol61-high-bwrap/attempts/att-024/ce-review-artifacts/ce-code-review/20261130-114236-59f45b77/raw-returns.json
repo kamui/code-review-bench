@@ -1,0 +1,72 @@
+[
+  {
+    "reviewer": "correctness",
+    "findings": [],
+    "residual_risks": [
+      "Vercel platform behavior was unavailable for independent verification; the source relies on ISR requests supplying x-vercel-isr: 1 and x_astro_path as configured by ISR_PATH."
+    ],
+    "testing_gaps": [
+      "packages/integrations/vercel/test/isr.test.js checks generated configuration only. Add a runtime regression case for /_isr?x_astro_path=/one with x-vercel-isr: 1 that verifies app.match receives /one, plus a case confirming a valid middleware secret retains precedence over the ISR query path. These exercise the changed branch and preserve the authenticated path behavior promised by this fix."
+    ]
+  },
+  {
+    "reviewer": "testing",
+    "findings": [
+      {
+        "title": "Cover ISR path restoration through the runtime entrypoint",
+        "severity": "P2",
+        "file": "packages/integrations/vercel/src/serverless/entrypoint.ts",
+        "line": 24,
+        "confidence": 75,
+        "autofix_class": "gated_auto",
+        "owner": "downstream-resolver",
+        "requires_verification": true,
+        "pre_existing": false,
+        "suggested_fix": "Extend test/isr.test.js using the generated-function loader pattern from test/path-override-security.test.js: load _isr, fetch https://example.com/_isr?x_astro_path=/one with x-vercel-isr: 1, and assert status 200 and the One page body. Include a missing/non-1 ISR header case that proves the query parameter alone does not restore the route; verify authenticated middleware path precedence when both signals are present.",
+        "first_evidence": "packages/integrations/vercel/src/serverless/entrypoint.ts:24 -- \t\t} else if(request.headers.get('x-vercel-isr') === '1') {",
+        "evidence": [
+          "packages/integrations/vercel/src/serverless/entrypoint.ts:24 -- \t\t} else if(request.headers.get('x-vercel-isr') === '1') {",
+          "packages/integrations/vercel/src/serverless/entrypoint.ts:25 -- \t\t\trealPath = url.searchParams.get(ASTRO_PATH_PARAM);",
+          "packages/integrations/vercel/test/isr.test.js:16 -- \tit('generates expected prerender config', async () => {",
+          "packages/integrations/vercel/test/isr.test.js:28 -- \tit('generates expected routes', async () => {",
+          "packages/integrations/vercel/test/path-override-security.test.js:30 -- \tit('ignores untrusted x_astro_path query param on _render', async () => {",
+          "Focused execution with /usr/local/bin/node v24.22.3: /usr/local/bin/node --test test/path-override-security.test.js test/isr.test.js (cwd packages/integrations/vercel), exit 0. Output:\n\u2714 test/isr.test.js (14175.134583ms)\n\u2714 test/path-override-security.test.js (14346.403737ms)\n\u2139 tests 2\n\u2139 suites 0\n\u2139 pass 2\n\u2139 fail 0\n\u2139 cancelled 0\n\u2139 skipped 0\n\u2139 todo 0\n\u2139 duration_ms 14363.502673",
+          "Initial execution infrastructure failure before test loading: node --test test/path-override-security.test.js test/isr.test.js, exit 1. Output:\nmise WARN  tracking config: failed create_dir_all: /home/t3/.local/state/mise/tracked-configs: Read-only file system (os error 30)\nmise WARN  tracking config: failed create_dir_all: /home/t3/.local/state/mise/tracked-configs: Read-only file system (os error 30)\nmise ERROR error parsing config file: /etc/mise/config.toml\nmise ERROR failed create_dir_all: /home/t3/.local/state/mise/trusted-configs\nmise ERROR Read-only file system (os error 30)\nmise ERROR Version: 2026.9.10 linux-x64 (2026-09-16)\nmise ERROR Run with --verbose or MISE_VERBOSE=1 for more information",
+          "Second execution infrastructure failure before assertions: explicit /home/t3/.local/share/mise/installs/node/latest/bin/node resolved to Node.js v18.16.0. Both files failed loading @clack/core/dist/index.mjs with SyntaxError: The requested module 'node:util' does not provide an export named 'styleText'. TAP summary: 1..2; tests 2; pass 0; fail 2; cancelled 0; skipped 0; todo 0; duration_ms 3349.918347. The dependency's single-line minified source dump is omitted."
+        ]
+      }
+    ],
+    "residual_risks": [
+      "Vercel deployment behavior, including whether the platform supplies or strips x-vercel-isr and the resulting cache behavior, is unavailable in this offline review. Local adapter selection exits successfully, but its output reports two file-level tests rather than individual cases."
+    ],
+    "testing_gaps": []
+  },
+  {
+    "reviewer": "security",
+    "findings": [],
+    "residual_risks": [
+      "ISR marker trust remains unverified at the Vercel boundary. An isolated in-process probe of the changed entrypoint, with app.match/render mocked, confirmed that GET /public?x_astro_path=/private with only x-vercel-isr: 1 matches /private without a middleware secret; the same request without that marker matches /public. This establishes entrypoint behavior, but not a deployed authorization bypass: the supplied source does not establish whether Vercel strips or overwrites client-supplied x-vercel-isr. No Vercel platform behavior was verified."
+    ],
+    "testing_gaps": [
+      "The existing path-override-security.test.js exercises an untrusted query parameter and x-astro-path header independently, but does not combine x-vercel-isr: 1 with x_astro_path on a normal _render request. Add that case and verify deployed Vercel header handling before relying on this marker as an ISR provenance check. The in-process probe confirmed forged x-astro-locals still receives 403."
+    ]
+  },
+  {
+    "reviewer": "api-contract",
+    "findings": [],
+    "residual_risks": [
+      "Vercel platform behavior is unavailable: source inspection cannot establish whether x-vercel-isr is reserved or sanitized on public requests, or verify the deployed ISR request envelope."
+    ],
+    "testing_gaps": [
+      "packages/integrations/vercel/test/isr.test.js checks generated routes and prerender configuration but never invokes the runtime handler. No added test verifies that an ISR request for /_isr?x_astro_path=/one renders /one while middleware-authenticated path precedence remains unchanged."
+    ]
+  },
+  {
+    "reviewer": "adversarial",
+    "findings": [],
+    "residual_risks": [
+      "Vercel request delivery remains unverified: src/index.ts:60-63 identifies ISR path forwarding as undocumented platform behavior, while the new fallback depends on x-vercel-isr being exactly 1 and x_astro_path containing the original path. Offline source inspection cannot establish platform header delivery or rewrite encoding."
+    ],
+    "testing_gaps": []
+  }
+]
