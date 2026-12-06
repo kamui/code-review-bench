@@ -63,9 +63,10 @@
 //! - A filed valid attempt whose clone or cache remains is pruned; a refusal blocks the queue.
 //! - A filed attempt that is not valid and has no successor blocks the queue until the run's `deviations/` holds a
 //!   diagnosis for it (see below).
-//! - The subscription meters must have been read within the hour, report a usage window with a finite number for
-//!   every pinned client, and be under the quota stop. For Antigravity that is the Gemini group's weekly window;
-//!   its 5-hour window stops the queue only once 90% of it is used, and either stop names the window's reset time.
+//! - The subscription meters must have been read within the hour, Antigravity's just before the launch, report a
+//!   usage window with a finite number for every pinned client, and be under the quota stop. For Antigravity that is
+//!   the Gemini group's weekly window; its 5-hour window stops the queue only once 90% of it is used, and either stop
+//!   names the window's reset time.
 //! - The stored Claude sign-in must have more than half an hour left: a reviewer started on an expired one stops
 //!   before its first request, and nothing renews it while no person is signed in.
 //! - No filed attempt of any run may have used more than was reserved for it without a reconciling charge line.
@@ -1810,7 +1811,9 @@ impl<'q, 'e> Session<'q, 'e> {
     }
 
     /// The reason the meters stop the queue, from a reading no older than an hour. A sign-in that an earlier
-    /// reading shows about to expire is read again, since a person may have renewed it.
+    /// reading shows about to expire is read again, since a person may have renewed it. Antigravity is read before
+    /// every launch, since its reading is local and uses no quota; between full readings its fresh part replaces the
+    /// `antigravity` member and stamps `antigravity_at`.
     fn quota(&mut self) -> Q<Option<String>> {
         let moment = (self.effects.clock)();
         let stale = match &self.usage {
@@ -1821,9 +1824,25 @@ impl<'q, 'e> Session<'q, 'e> {
                         && subscription_meters::sign_in_expiring(usage, moment))
             }
         };
-        if stale {
-            let usage = read_meters(self.queue, &self.launcher.env, self.effects)?;
-            self.usage_read = moment;
+        let pinned = self.queue.pinned();
+        let clients = pinned.len();
+        let due: Vec<Pinned> = pinned
+            .into_iter()
+            .filter(|client| stale || client.name == "antigravity")
+            .collect();
+        if !due.is_empty() {
+            let reading = read_meters(&due, &self.launcher.env, self.effects)?;
+            let usage = match self.usage.take() {
+                Some(Value::Object(mut kept)) if due.len() < clients => {
+                    kept.insert("antigravity".into(), get(&reading, "antigravity").clone());
+                    kept.insert("antigravity_at".into(), get(&reading, "at").clone());
+                    Value::Object(kept)
+                }
+                _ => {
+                    self.usage_read = moment;
+                    reading
+                }
+            };
             write(&self.queue.state.join("meters.json"), &usage)?;
             emit(self.queue, vec![("meters", usage.clone())])?;
             self.usage = Some(usage);
@@ -1850,10 +1869,9 @@ impl<'q, 'e> Session<'q, 'e> {
 // --- quota and spend -------------------------------------------------------------------------
 
 /// A reading that says how much of each pinned client's quota is used, or no launch.
-fn read_meters(queue: &Queue, env: &[(String, String)], effects: &Effects<'_>) -> Q<Value> {
-    let pinned = queue.pinned();
-    match (effects.meters)(&pinned, env)
-        .and_then(|usage| subscription_meters::checked(&pinned, usage))
+fn read_meters(pinned: &[Pinned], env: &[(String, String)], effects: &Effects<'_>) -> Q<Value> {
+    match (effects.meters)(pinned, env)
+        .and_then(|usage| subscription_meters::checked(pinned, usage))
     {
         Ok(usage) => Ok(usage),
         Err(Unreadable {
@@ -3080,7 +3098,7 @@ fn check(queue: &Queue, effects: &Effects<'_>) -> Q<Outcome> {
             }
         }
     }
-    let usage = read_meters(queue, &launcher.env, effects)?;
+    let usage = read_meters(&queue.pinned(), &launcher.env, effects)?;
     let stop =
         subscription_meters::quota_stop(&usage, queue.quota_stop, (effects.clock)(), "review")
             .map_err(Failure::Input)?;

@@ -607,6 +607,107 @@ fn an_antigravity_queue_stops_at_the_gemini_weekly_quota_and_names_its_reset() {
     fx.assert_blocked(fx.run(None), "no usage window was reported for antigravity");
 }
 
+/// Runs the queue while the first review waits for its release, then swaps in `later` within the hour.
+fn run_with_meters_changed_during_the_first_review(
+    fx: &Fixture,
+    count: Option<u64>,
+    later: Value,
+) -> u8 {
+    fx.touch("hold", "");
+    let later = RefCell::new(Some(later));
+    let sleep = |_: f64| {
+        if let Some(reading) = later.borrow_mut().take() {
+            fx.clock.set(fx.clock.get() + 600.0);
+            *fx.meters.borrow_mut() = Ok(reading);
+            fx.touch("release", "");
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    code(fx.with(&sleep, |effects| {
+        command(
+            &fx.queue,
+            Action::Run {
+                count,
+                detach: false,
+            },
+            effects,
+        )
+    }))
+}
+
+#[test]
+fn an_antigravity_queue_reads_gemini_again_before_each_launch() {
+    let fx = fake();
+    antigravity_queue(&fx);
+    *fx.meters.borrow_mut() = Ok(gemini_meters(0.61));
+    assert_eq!(
+        run_with_meters_changed_during_the_first_review(&fx, None, gemini_meters(0.6)),
+        0
+    );
+    assert_eq!(fx.launched().len(), 1, "{:?}", fx.events());
+    assert_eq!(
+        get(&fx.events().pop().expect("an event"), "stopped").py_str(),
+        "Gemini weekly usage reached the quota stop; the weekly window resets at 2027-01-20T09:00:00Z"
+    );
+}
+
+#[test]
+fn a_queue_that_also_pins_claude_keeps_the_hourly_claude_reading_between_gemini_readings() {
+    let fx = fake();
+    let client = |name: &str| {
+        let path = fx.base.join(format!("clients/{name}"));
+        fs::write(&path, format!("fake {name}\n")).expect("write");
+        format!(
+            r#""{name}": {{"path": "{}", "sha256": "{}", "version": "1.0.0"}}"#,
+            display(&path),
+            sha256_file(&path).expect("hash")
+        )
+    };
+    fx.edit_queue(
+        "clients",
+        json(&format!(
+            "{{{}, {}}}",
+            client("claude"),
+            client("antigravity")
+        )),
+    );
+    let reading = |at: &str, claude: u8, weekly: f64| {
+        let mut usage = gemini_meters(weekly);
+        put(&mut usage, "at", json(&format!(r#""{at}""#)));
+        put(
+            &mut usage,
+            "claude",
+            json(&format!(r#"{{"five_hour": {{"utilization": {claude}}}}}"#)),
+        );
+        usage
+    };
+    *fx.meters.borrow_mut() = Ok(reading("2027-01-15T08:00:00Z", 10, 0.9));
+    assert_eq!(
+        run_with_meters_changed_during_the_first_review(
+            &fx,
+            Some(2),
+            reading("2027-01-15T08:10:00Z", 20, 0.8)
+        ),
+        0
+    );
+    assert_eq!(fx.launched().len(), 2);
+    let readings: Vec<Value> = fx
+        .events()
+        .iter()
+        .map(|event| get(event, "meters").clone())
+        .filter(|meters| !matches!(meters, Value::Null))
+        .collect();
+    assert_eq!(readings.len(), 2, "{readings:?}");
+    let second = &readings[1];
+    assert_eq!(get(second, "at").py_str(), "2027-01-15T08:00:00Z");
+    assert_eq!(
+        get(second, "antigravity_at").py_str(),
+        "2027-01-15T08:10:00Z"
+    );
+    assert!(get(second, "claude").py_eq(get(&readings[0], "claude")));
+    assert!(get(second, "antigravity").py_eq(get(&reading("", 0, 0.8), "antigravity")));
+}
+
 #[test]
 fn a_stored_sign_in_that_cannot_be_read_is_an_input_error() {
     let fx = fake();
