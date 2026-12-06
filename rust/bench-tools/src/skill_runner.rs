@@ -3184,12 +3184,12 @@ mod claude {
     }
 }
 
-mod antigravity {
+pub(crate) mod antigravity {
     use super::*;
     use std::collections::BTreeSet;
 
     /// Locate the single Antigravity OAuth sign-in token to copy into the attempt's fresh home.
-    pub(super) fn oauth_token_source() -> R<PathBuf> {
+    pub(crate) fn oauth_token_source() -> R<PathBuf> {
         if let Ok(explicit) = std::env::var("BENCH_ANTIGRAVITY_OAUTH_TOKEN")
             && !explicit.is_empty()
         {

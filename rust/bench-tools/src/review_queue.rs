@@ -64,7 +64,8 @@
 //! - A filed attempt that is not valid and has no successor blocks the queue until the run's `deviations/` holds a
 //!   diagnosis for it (see below).
 //! - The subscription meters must have been read within the hour, report a usage window with a finite number for
-//!   every pinned client, and be under the quota stop.
+//!   every pinned client, and be under the quota stop. For Antigravity that is the Gemini group's weekly window;
+//!   its 5-hour window stops the queue only once 90% of it is used, and either stop names the window's reset time.
 //! - The stored Claude sign-in must have more than half an hour left: a reviewer started on an expired one stops
 //!   before its first request, and nothing renews it while no person is signed in.
 //! - No filed attempt of any run may have used more than was reserved for it without a reconciling charge line.

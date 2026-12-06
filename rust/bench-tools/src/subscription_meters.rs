@@ -2,14 +2,19 @@
 
 use crate::normalize_review::utc_now;
 use crate::pyjson::{self, Dumps, Duplicates, Object, Value};
-use std::io::{BufRead, BufReader, Write};
-use std::path::PathBuf;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 pub const SIGN_IN_MARGIN_SECONDS: f64 = 1800.0;
 const PROVIDER_SECONDS: u64 = 30;
+/// The Gemini 5-hour window refills within hours, so it stops a queue only when a review started now could run out
+/// of quota partway through, not at the queue's `quota_stop_percent`.
+pub const GEMINI_FIVE_HOUR_STOP_PERCENT: f64 = 90.0;
 
 /// A client whose meters are read: its executable and the version its pin names.
 pub struct Pinned {
@@ -245,6 +250,163 @@ fn codex(pinned: &Pinned, env: &[(String, String)], usage: &mut Object) -> Resul
     ended
 }
 
+/// The Gemini model group from `antigravity usage --json`: the one group whose description lists a model named
+/// `Gemini …`. Antigravity orders its groups as it likes, so the group is found by name, not by position.
+fn gemini_group(output: &str) -> Result<Value, String> {
+    let reading = pyjson::loads(output, Duplicates::KeepLast)
+        .map_err(|error| format!("antigravity usage --json is not JSON: {error}"))?;
+    let status = get(&reading, "status");
+    if status.as_str() != Some("SUCCESS") {
+        return Err(format!(
+            "antigravity usage reported status {}",
+            status.py_str()
+        ));
+    }
+    let groups = get(get(get(&reading, "command"), "data"), "groups")
+        .as_array()
+        .ok_or("the Antigravity usage reading has no list of model groups")?;
+    let lists_gemini = |group: &&Value| {
+        get(group, "description")
+            .as_str()
+            .and_then(|description| description.strip_prefix("Models within this group: "))
+            .is_some_and(|models| models.split(", ").any(|model| model.starts_with("Gemini ")))
+    };
+    match groups
+        .iter()
+        .filter(lists_gemini)
+        .collect::<Vec<_>>()
+        .as_slice()
+    {
+        [group] => Ok((*group).clone()),
+        [] => Err("no Antigravity model group lists a Gemini model".into()),
+        many => Err(format!(
+            "{} Antigravity model groups list a Gemini model",
+            many.len()
+        )),
+    }
+}
+
+static METER_HOMES: AtomicU64 = AtomicU64::new(0);
+
+/// Run `antigravity usage --json` in a fresh home that holds only a copy of the sign-in `token`, which is deleted
+/// with the home once the CLI has answered or failed.
+fn antigravity(pinned: &Pinned, token: &Path, usage: &mut Object) -> Result<(), String> {
+    let home = std::env::temp_dir().join(format!(
+        "bench-meter-antigravity-{}-{}",
+        std::process::id(),
+        METER_HOMES.fetch_add(1, Ordering::Relaxed)
+    ));
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&home)
+        .map_err(|error| format!("{}: {error}", home.display()))?;
+    let read = antigravity_in(pinned, token, &home);
+    let removed = std::fs::remove_dir_all(&home)
+        .map_err(|error| format!("cannot remove {}: {error}", home.display()));
+    let group = read?;
+    removed?;
+    usage.insert("antigravity".into(), group);
+    Ok(())
+}
+
+fn antigravity_in(pinned: &Pinned, token: &Path, home: &Path) -> Result<Value, String> {
+    let directory = home.join(".gemini/antigravity-cli");
+    std::fs::create_dir_all(&directory).map_err(|error| error.to_string())?;
+    let copy = directory.join("antigravity-oauth-token");
+    std::fs::copy(token, &copy)
+        .and_then(|_| std::fs::set_permissions(&copy, std::fs::Permissions::from_mode(0o600)))
+        .map_err(|error| format!("cannot copy the Antigravity sign-in: {error}"))?;
+    let path = |relative: &str| home.join(relative).display().to_string();
+    let mut child = Command::new(&pinned.path)
+        .args(["usage", "--json"])
+        .env_clear()
+        .envs([
+            ("HOME", home.display().to_string()),
+            ("XDG_CONFIG_HOME", path(".config")),
+            ("XDG_DATA_HOME", path(".local/share")),
+            ("XDG_CACHE_HOME", path(".cache")),
+            ("TMPDIR", home.display().to_string()),
+            ("LANG", "C.UTF-8".into()),
+            ("LC_ALL", "C.UTF-8".into()),
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|error| format!("{}: {error}", pinned.path.display()))?;
+    let mut stdout = child
+        .stdout
+        .take()
+        .ok_or("antigravity usage has no output")?;
+    let (sender, output) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut text = String::new();
+        let _ = sender.send(stdout.read_to_string(&mut text).map(|_| text));
+    });
+    let deadline = Instant::now() + Duration::from_secs(PROVIDER_SECONDS);
+    let late = || format!("antigravity usage did not finish within {PROVIDER_SECONDS} seconds");
+    let answered = output
+        .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+        .map_err(|_| late())
+        .and_then(|text| text.map_err(|error| error.to_string()))
+        .and_then(|text| {
+            loop {
+                match child.try_wait().map_err(|error| error.to_string())? {
+                    Some(status) if status.success() => break Ok(text),
+                    Some(status) => {
+                        break Err(format!("antigravity usage --json exited with {status}"));
+                    }
+                    None if Instant::now() >= deadline => break Err(late()),
+                    None => std::thread::sleep(Duration::from_millis(20)),
+                }
+            }
+        });
+    if answered.is_err() {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    gemini_group(&answered?)
+}
+
+struct GeminiWindow {
+    used_percent: f64,
+    reset_time: String,
+}
+
+/// The weekly and 5-hour windows of the stored Gemini group, or `None` when the reading has no Antigravity part.
+fn gemini(usage: &Value) -> Result<Option<(GeminiWindow, GeminiWindow)>, String> {
+    let group = get(usage, "antigravity");
+    if matches!(group, Value::Null) {
+        return Ok(None);
+    }
+    let buckets = member(group, "buckets", "the Gemini reading")?
+        .as_array()
+        .ok_or("the Gemini reading has no list of buckets")?;
+    let window = |name: &str| {
+        let mut named = buckets
+            .iter()
+            .filter(|bucket| get(bucket, "window").as_str() == Some(name));
+        let (Some(bucket), None) = (named.next(), named.next()) else {
+            return Err(format!("the Gemini reading has no single {name} bucket"));
+        };
+        let remaining = match get(bucket, "remaining_fraction") {
+            Value::Int(digits) => digits.parse::<f64>().ok(),
+            Value::Float(number) => Some(*number),
+            _ => None,
+        }
+        .filter(|fraction| (0.0..=1.0).contains(fraction))
+        .ok_or_else(|| format!("the Gemini {name} bucket has no remaining_fraction from 0 to 1"))?;
+        let reset_time = get(bucket, "reset_time")
+            .as_str()
+            .ok_or_else(|| format!("the Gemini {name} bucket has no reset_time"))?;
+        Ok(GeminiWindow {
+            used_percent: (1.0 - remaining) * 100.0,
+            reset_time: reset_time.to_string(),
+        })
+    };
+    Ok(Some((window("weekly")?, window("5h")?)))
+}
+
 /// The percentages each client's usage windows report; a window that reports no finite number is left out.
 pub fn used(usage: &Value) -> Result<(Vec<f64>, Vec<f64>), String> {
     let finite = |value: &Value| match value {
@@ -276,7 +438,7 @@ pub fn used(usage: &Value) -> Result<(Vec<f64>, Vec<f64>), String> {
 }
 
 /// A reading of each pinned client's meters, stamped `at`; `env` is the environment the Codex app-server runs in,
-/// and its `HOME` holds the stored Claude sign-in.
+/// and its `HOME` holds the stored Claude sign-in. Antigravity's sign-in is found as its skill runner finds it.
 pub fn read(clients: &[Pinned], env: &[(String, String)]) -> Result<Value, Unreadable> {
     checked(clients, meters(clients, env)?)
 }
@@ -291,20 +453,25 @@ pub fn meters(clients: &[Pinned], env: &[(String, String)]) -> Result<Value, Unr
     for client in clients.iter().filter(|client| client.name == "codex") {
         codex(client, env, &mut usage).map_err(unreadable)?;
     }
+    for client in clients.iter().filter(|client| client.name == "antigravity") {
+        crate::skill_runner::antigravity::oauth_token_source()
+            .and_then(|token| antigravity(client, &token, &mut usage))
+            .map_err(unreadable)?;
+    }
     Ok(Value::Object(usage))
 }
 
 /// The reading, once it reports a usage window with a finite number for every pinned client that has a meter.
 pub fn checked(clients: &[Pinned], usage: Value) -> Result<Value, Unreadable> {
     let (claude, codex) = used(&usage).map_err(unreadable)?;
+    let gemini = gemini(&usage).map_err(unreadable)?;
     let silent: Vec<&str> = clients
         .iter()
         .map(|client| client.name.as_str())
         .filter(|name| match *name {
             "claude" => claude.is_empty(),
             "codex" => codex.is_empty(),
-            // Antigravity CLI exposes no quota endpoint, so its queue launches on the spend caps alone.
-            "antigravity" => false,
+            "antigravity" => gemini.is_none(),
             _ => true,
         })
         .collect();
@@ -350,6 +517,20 @@ pub fn quota_stop(
     }
     if codex.iter().any(|percent| *percent >= threshold) {
         return Ok(Some("ChatGPT usage reached the quota stop".into()));
+    }
+    if let Some((weekly, five_hour)) = gemini(usage)? {
+        if weekly.used_percent >= threshold {
+            return Ok(Some(format!(
+                "Gemini weekly usage reached the quota stop; the weekly window resets at {}",
+                weekly.reset_time
+            )));
+        }
+        if five_hour.used_percent >= GEMINI_FIVE_HOUR_STOP_PERCENT {
+            return Ok(Some(format!(
+                "the Gemini 5-hour window is nearly used up; it resets at {}",
+                five_hour.reset_time
+            )));
+        }
     }
     Ok(None)
 }
@@ -403,33 +584,182 @@ mod tests {
         );
     }
 
-    #[test]
-    fn antigravity_reads_no_window_while_an_unknown_client_stays_silent() {
-        let pin = |name: &str| Pinned {
+    const GEMINI: &str = r#"{"description": "Models within this group: Gemini 4 Neon, Gemini 4 Carbon, Gemini 4 Hydrogen, Orchestrator (Neon), Orchestrator (Carbon), Orchestrator (Argon)",
+        "buckets": [{"window": "weekly", "remaining_fraction": 1, "reset_time": "2026-12-13T09:21:53Z"},
+                    {"window": "5h", "remaining_fraction": 1, "reset_time": "2026-12-06T14:21:53Z"}]}"#;
+    const CLAUDE: &str = r#"{"description": "Models within this group: Claude Opus 5.5, Claude Sonnet 5.5",
+        "buckets": [{"window": "weekly", "remaining_fraction": 1, "reset_time": "1970-01-01T00:00:00Z"},
+                    {"window": "5h", "remaining_fraction": 1, "reset_time": "1970-01-01T00:00:00Z"}]}"#;
+
+    fn usage_output(groups: &[&str]) -> String {
+        format!(
+            r#"{{"status": "SUCCESS", "response": "Gemini\tweekly\t100%", "command": {{"data": {{"description": "Model quota", "groups": [{}]}}}}}}"#,
+            groups.join(", ")
+        )
+    }
+
+    fn gemini_reading(weekly: &str, five_hour: &str) -> Value {
+        reading(&format!(
+            r#"{{"antigravity": {{"description": "Models within this group: Gemini 4 Neon",
+                "buckets": [{{"window": "5h", "remaining_fraction": {five_hour}, "reset_time": "2026-12-06T14:21:53Z"}},
+                            {{"window": "weekly", "remaining_fraction": {weekly}, "reset_time": "2026-12-13T09:21:53Z"}}]}}}}"#
+        ))
+    }
+
+    fn pin(name: &str) -> Pinned {
+        Pinned {
             name: name.into(),
             path: name.into(),
             version: "1.5.22".into(),
+        }
+    }
+
+    #[test]
+    fn the_gemini_group_is_the_one_that_lists_a_gemini_model_wherever_it_stands() {
+        let gemini = reading(GEMINI);
+        for groups in [[GEMINI, CLAUDE], [CLAUDE, GEMINI]] {
+            assert!(gemini_group(&usage_output(&groups)).unwrap().py_eq(&gemini));
+        }
+        assert_eq!(
+            gemini_group(&usage_output(&[CLAUDE])).unwrap_err(),
+            "no Antigravity model group lists a Gemini model"
+        );
+        assert_eq!(
+            gemini_group(&usage_output(&[GEMINI, CLAUDE, GEMINI])).unwrap_err(),
+            "2 Antigravity model groups list a Gemini model"
+        );
+        assert_eq!(
+            gemini_group(r#"{"status": "ERROR"}"#).unwrap_err(),
+            "antigravity usage reported status ERROR"
+        );
+        assert_eq!(
+            gemini_group(r#"{"status": "SUCCESS", "command": {}}"#).unwrap_err(),
+            "the Antigravity usage reading has no list of model groups"
+        );
+    }
+
+    #[test]
+    fn gemini_weekly_usage_stops_at_the_quota_and_the_five_hour_window_only_when_nearly_used_up() {
+        let at = |weekly: &str, five_hour: &str| {
+            quota_stop(
+                &gemini_reading(weekly, five_hour),
+                40.0,
+                1_000_000.0,
+                "review",
+            )
+            .unwrap()
         };
-        let usage = read(&[pin("antigravity")], &[]).unwrap();
         assert_eq!(
-            usage
-                .as_object()
-                .unwrap()
-                .iter()
-                .map(|(key, _)| key)
-                .collect::<Vec<_>>(),
-            ["at"]
+            at("0.6", "1").as_deref(),
+            Some(
+                "Gemini weekly usage reached the quota stop; the weekly window resets at 2026-12-13T09:21:53Z"
+            )
+        );
+        assert_eq!(at("0.61", "0.5"), None);
+        assert_eq!(at("0.61", "0.11"), None);
+        assert_eq!(
+            at("0.61", "0.1").as_deref(),
+            Some("the Gemini 5-hour window is nearly used up; it resets at 2026-12-06T14:21:53Z")
         );
         assert_eq!(
-            quota_stop(&usage, 95.0, 1_000_000.0, "review").unwrap(),
-            None
+            at("1", "0")
+                .as_deref()
+                .map(|why| why.starts_with("the Gemini 5-hour")),
+            Some(true)
         );
+    }
+
+    #[test]
+    fn an_antigravity_queue_needs_a_whole_gemini_reading_while_an_unknown_client_stays_silent() {
+        let error = |usage: Value| checked(&[pin("antigravity")], usage).unwrap_err().message;
+        assert_eq!(
+            error(reading(r#"{"at": "2026-12-06T09:00:00Z"}"#)),
+            "no usage window was reported for antigravity"
+        );
+        assert_eq!(
+            error(gemini_reading("1.5", "1")),
+            "the Gemini weekly bucket has no remaining_fraction from 0 to 1"
+        );
+        assert_eq!(
+            error(gemini_reading("0.5", "null")),
+            "the Gemini 5h bucket has no remaining_fraction from 0 to 1"
+        );
+        assert_eq!(
+            error(reading(
+                r#"{"antigravity": {"buckets": [{"window": "weekly", "remaining_fraction": 1, "reset_time": "x"}]}}"#
+            )),
+            "the Gemini reading has no single 5h bucket"
+        );
+        let usage = gemini_reading("1", "1");
+        assert!(checked(&[pin("antigravity")], usage.clone()).is_ok());
         assert_eq!(
             checked(&[pin("antigravity"), pin("other")], usage)
                 .unwrap_err()
                 .message,
             "no usage window was reported for other"
         );
+    }
+
+    #[test]
+    fn the_gemini_reading_runs_in_a_fresh_home_holding_only_the_sign_in_and_removes_it() {
+        let root = std::env::temp_dir().join(format!("meters-antigravity-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let token = root.join("token");
+        std::fs::write(&token, "sign-in").unwrap();
+        let homes = root.join("homes");
+        let output = root.join("output.json");
+        std::fs::write(&output, usage_output(&[CLAUDE, GEMINI])).unwrap();
+        let client = root.join("antigravity");
+        let source = root.join("antigravity.sh");
+        // See the Codex test: the client is copied in a child so that no writer of it stays open here (ETXTBSY).
+        let install = |exit: u8| {
+            std::fs::write(
+                &source,
+                format!(
+                    "#!/bin/sh\necho \"$HOME\" >> '{homes}'\n[ \"$*\" = 'usage --json' ] || exit 9\n\
+                     cd \"$HOME\" && [ \"$(find . | sort | tr '\\n' ' ')\" = '. ./.gemini ./.gemini/antigravity-cli ./.gemini/antigravity-cli/antigravity-oauth-token ' ] || exit 8\n\
+                     [ \"$(stat -c %a .gemini/antigravity-cli/antigravity-oauth-token)\" = 600 ] || exit 7\n\
+                     [ \"$(cat .gemini/antigravity-cli/antigravity-oauth-token)\" = sign-in ] || exit 6\n\
+                     cat '{output}'\nexit {exit}\n",
+                    homes = homes.display(),
+                    output = output.display(),
+                ),
+            )
+            .unwrap();
+            assert!(
+                Command::new("cp")
+                    .arg(&source)
+                    .arg(&client)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            std::fs::set_permissions(&client, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        let pinned = Pinned {
+            name: "antigravity".into(),
+            path: client.clone(),
+            version: "1.5.22".into(),
+        };
+        install(0);
+        let mut usage = Object::default();
+        antigravity(&pinned, &token, &mut usage).unwrap();
+        assert!(usage.get("antigravity").unwrap().py_eq(&reading(GEMINI)));
+        install(3);
+        assert_eq!(
+            antigravity(&pinned, &token, &mut Object::default()).unwrap_err(),
+            "antigravity usage --json exited with exit status: 3"
+        );
+        let used: Vec<String> = std::fs::read_to_string(&homes)
+            .unwrap()
+            .lines()
+            .map(String::from)
+            .collect();
+        assert_eq!(used.len(), 2);
+        for home in used {
+            assert!(!Path::new(&home).exists(), "{home} was left behind");
+        }
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

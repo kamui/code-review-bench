@@ -543,9 +543,7 @@ fn meters_that_are_silent_or_unreadable_start_no_launch() {
     assert_eq!(fx.launched(), [] as [String; 0]);
 }
 
-#[test]
-fn an_antigravity_queue_launches_without_a_usage_window() {
-    let fx = fake();
+fn antigravity_queue(fx: &Fixture) {
     for arm in ["arm-a", "arm-b", "arm-c"] {
         save(
             &fx.base.join(format!("bench/arms/{arm}.json")),
@@ -567,8 +565,23 @@ fn an_antigravity_queue_launches_without_a_usage_window() {
         )),
     );
     put(&mut spec, "ceilings_usd", json(r#"{"antigravity": 900}"#));
+    put(&mut spec, "quota_stop_percent", json("40"));
     fx.write_queue(&spec);
-    *fx.meters.borrow_mut() = Ok(json(r#"{"at": "2027-01-15T08:00:00Z"}"#));
+}
+
+fn gemini_meters(weekly: f64) -> Value {
+    json(&format!(
+        r#"{{"at": "2027-01-15T08:00:00Z", "antigravity": {{"description": "Models within this group: Gemini 4 Neon",
+        "buckets": [{{"window": "weekly", "remaining_fraction": {weekly}, "reset_time": "2027-01-20T09:00:00Z"}},
+                    {{"window": "5h", "remaining_fraction": 0.5, "reset_time": "2027-01-15T12:00:00Z"}}]}}}}"#
+    ))
+}
+
+#[test]
+fn an_antigravity_queue_launches_under_the_gemini_weekly_quota_stop() {
+    let fx = fake();
+    antigravity_queue(&fx);
+    *fx.meters.borrow_mut() = Ok(gemini_meters(0.61));
     let report = fx.check();
     assert!(
         matches!(get(&report, "ready"), Value::Bool(true)),
@@ -577,6 +590,21 @@ fn an_antigravity_queue_launches_without_a_usage_window() {
     assert!(matches!(get(&report, "quota_stop"), Value::Null));
     assert_eq!(fx.run(Some(1)), 0, "{:?}", fx.events());
     assert_eq!(fx.launched().len(), 1);
+}
+
+#[test]
+fn an_antigravity_queue_stops_at_the_gemini_weekly_quota_and_names_its_reset() {
+    let fx = fake();
+    antigravity_queue(&fx);
+    *fx.meters.borrow_mut() = Ok(gemini_meters(0.6));
+    assert_eq!(fx.run(None), 0);
+    assert_eq!(fx.launched(), [] as [String; 0]);
+    assert_eq!(
+        get(&fx.events().pop().expect("an event"), "stopped").py_str(),
+        "Gemini weekly usage reached the quota stop; the weekly window resets at 2027-01-20T09:00:00Z"
+    );
+    *fx.meters.borrow_mut() = Ok(json(r#"{"at": "2027-01-15T08:00:00Z"}"#));
+    fx.assert_blocked(fx.run(None), "no usage window was reported for antigravity");
 }
 
 #[test]
