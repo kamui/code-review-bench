@@ -438,7 +438,7 @@ pub fn used(usage: &Value) -> Result<(Vec<f64>, Vec<f64>), String> {
 }
 
 /// A reading of each pinned client's meters, stamped `at`; `env` is the environment the Codex app-server runs in,
-/// and its `HOME` holds the stored Claude sign-in. Antigravity's sign-in is found as its skill runner finds it.
+/// and its `HOME` holds the stored Claude sign-in; Antigravity's sign-in is found in it as its skill runner finds it.
 pub fn read(clients: &[Pinned], env: &[(String, String)]) -> Result<Value, Unreadable> {
     checked(clients, meters(clients, env)?)
 }
@@ -454,7 +454,7 @@ pub fn meters(clients: &[Pinned], env: &[(String, String)]) -> Result<Value, Unr
         codex(client, env, &mut usage).map_err(unreadable)?;
     }
     for client in clients.iter().filter(|client| client.name == "antigravity") {
-        crate::skill_runner::antigravity::oauth_token_source()
+        crate::skill_runner::antigravity::oauth_token_source(env)
             .and_then(|token| antigravity(client, &token, &mut usage))
             .map_err(unreadable)?;
     }
@@ -704,7 +704,9 @@ mod tests {
     fn the_gemini_reading_runs_in_a_fresh_home_holding_only_the_sign_in_and_removes_it() {
         let root = std::env::temp_dir().join(format!("meters-antigravity-{}", std::process::id()));
         std::fs::create_dir_all(&root).unwrap();
-        let token = root.join("token");
+        let source_home = root.join("source-home");
+        let token = source_home.join(".gemini/antigravity-cli/antigravity-oauth-token");
+        std::fs::create_dir_all(token.parent().unwrap()).unwrap();
         std::fs::write(&token, "sign-in").unwrap();
         let homes = root.join("homes");
         let output = root.join("output.json");
@@ -742,9 +744,22 @@ mod tests {
             version: "1.5.22".into(),
         };
         install(0);
-        let mut usage = Object::default();
-        antigravity(&pinned, &token, &mut usage).unwrap();
-        assert!(usage.get("antigravity").unwrap().py_eq(&reading(GEMINI)));
+        let env = |name: &str, value: &Path| vec![(name.to_string(), value.display().to_string())];
+        let usage = meters(std::slice::from_ref(&pinned), &env("HOME", &source_home)).unwrap();
+        assert!(get(&usage, "antigravity").py_eq(&reading(GEMINI)));
+        let elsewhere = root.join("elsewhere");
+        assert_eq!(
+            meters(
+                std::slice::from_ref(&pinned),
+                &env("BENCH_ANTIGRAVITY_OAUTH_TOKEN", &elsewhere)
+            )
+            .unwrap_err()
+            .message,
+            format!(
+                "Antigravity OAuth token from BENCH_ANTIGRAVITY_OAUTH_TOKEN is missing at {}",
+                elsewhere.display()
+            )
+        );
         install(3);
         assert_eq!(
             antigravity(&pinned, &token, &mut Object::default()).unwrap_err(),
@@ -755,7 +770,7 @@ mod tests {
             .lines()
             .map(String::from)
             .collect();
-        assert_eq!(used.len(), 2);
+        assert_eq!(used.len(), 2, "a missing sign-in starts no client");
         for home in used {
             assert!(!Path::new(&home).exists(), "{home} was left behind");
         }
