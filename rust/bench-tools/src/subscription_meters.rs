@@ -303,10 +303,14 @@ fn antigravity(pinned: &Pinned, token: &Path, usage: &mut Object) -> Result<(), 
     let read = antigravity_in(pinned, token, &home);
     let removed = std::fs::remove_dir_all(&home)
         .map_err(|error| format!("cannot remove {}: {error}", home.display()));
-    let group = read?;
-    removed?;
-    usage.insert("antigravity".into(), group);
-    Ok(())
+    match (read, removed) {
+        (Ok(group), Ok(())) => {
+            usage.insert("antigravity".into(), group);
+            Ok(())
+        }
+        (Err(read), Err(removed)) => Err(format!("{read}; {removed}")),
+        (Err(error), Ok(())) | (Ok(_), Err(error)) => Err(error),
+    }
 }
 
 fn antigravity_in(pinned: &Pinned, token: &Path, home: &Path) -> Result<Value, String> {
@@ -794,6 +798,57 @@ mod tests {
             assert!(!Path::new(&home).exists(), "{home} was left behind");
         }
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_meter_home_left_behind_by_a_failed_read_is_reported_with_the_read_error() {
+        if nix::unistd::geteuid().is_root() {
+            return;
+        }
+        let root = std::env::temp_dir().join(format!("meters-kept-home-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let token = root.join("antigravity-oauth-token");
+        std::fs::write(&token, "sign-in").unwrap();
+        let homes = root.join("homes");
+        let source = root.join("antigravity.sh");
+        let client = root.join("antigravity");
+        std::fs::write(
+            &source,
+            format!(
+                "#!/bin/sh\necho \"$HOME\" > '{}'\nmkdir \"$HOME/locked\" && touch \"$HOME/locked/file\" && \
+                 chmod 500 \"$HOME/locked\"\nexit 3\n",
+                homes.display()
+            ),
+        )
+        .unwrap();
+        // See the Codex test: the client is copied in a child so that no writer of it stays open here (ETXTBSY).
+        assert!(
+            Command::new("cp")
+                .arg(&source)
+                .arg(&client)
+                .status()
+                .unwrap()
+                .success()
+        );
+        std::fs::set_permissions(&client, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let pinned = Pinned {
+            name: "antigravity".into(),
+            path: client,
+            version: "1.5.22".into(),
+        };
+        let error = antigravity(&pinned, &token, &mut Object::default()).unwrap_err();
+        let home = PathBuf::from(std::fs::read_to_string(&homes).unwrap().trim());
+        std::fs::set_permissions(home.join("locked"), std::fs::Permissions::from_mode(0o700))
+            .unwrap();
+        std::fs::remove_dir_all(&home).unwrap();
+        std::fs::remove_dir_all(&root).unwrap();
+        assert!(
+            error.starts_with(&format!(
+                "antigravity usage --json exited with exit status: 3; cannot remove {}: ",
+                home.display()
+            )),
+            "{error}"
+        );
     }
 
     #[test]
