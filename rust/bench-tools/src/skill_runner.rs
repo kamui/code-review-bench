@@ -3189,6 +3189,8 @@ pub(crate) mod antigravity {
     use std::collections::BTreeSet;
 
     /// Locate the single Antigravity OAuth sign-in token to copy into a fresh home, from the variables of `env`.
+    /// The queue's meter and its reviews run in different directories, so a relative path is refused rather than
+    /// read as two different files.
     pub(crate) fn oauth_token_source(env: &[(String, String)]) -> R<PathBuf> {
         let var = |name: &str| {
             env.iter()
@@ -3200,6 +3202,12 @@ pub(crate) mod antigravity {
             && !explicit.is_empty()
         {
             let path = PathBuf::from(explicit);
+            if path.is_relative() {
+                return Err(format!(
+                    "BENCH_ANTIGRAVITY_OAUTH_TOKEN is the relative path {}; give an absolute one",
+                    path.display()
+                ));
+            }
             if path.is_file() {
                 return Ok(path);
             }
@@ -3209,6 +3217,12 @@ pub(crate) mod antigravity {
             ));
         }
         let source = PathBuf::from(var("HOME").unwrap_or_default());
+        if source.is_relative() {
+            return Err(format!(
+                "HOME is {:?}, not an absolute path, so the Antigravity sign-in cannot be found",
+                source.display().to_string()
+            ));
+        }
         let providers_root = source.join(".t3/userdata/providers/antigravity");
         let mut t3_tokens = Vec::new();
         if let Ok(entries) = fs::read_dir(&providers_root) {

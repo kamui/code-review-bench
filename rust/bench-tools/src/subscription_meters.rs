@@ -760,6 +760,25 @@ mod tests {
                 elsewhere.display()
             )
         );
+        for (name, value, refusal) in [
+            (
+                "BENCH_ANTIGRAVITY_OAUTH_TOKEN",
+                "token",
+                "BENCH_ANTIGRAVITY_OAUTH_TOKEN is the relative path token; give an absolute one",
+            ),
+            (
+                "HOME",
+                "home",
+                r#"HOME is "home", not an absolute path, so the Antigravity sign-in cannot be found"#,
+            ),
+        ] {
+            assert_eq!(
+                meters(std::slice::from_ref(&pinned), &env(name, Path::new(value)))
+                    .unwrap_err()
+                    .message,
+                refusal
+            );
+        }
         install(3);
         assert_eq!(
             antigravity(&pinned, &token, &mut Object::default()).unwrap_err(),
