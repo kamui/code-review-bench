@@ -3184,16 +3184,30 @@ mod claude {
     }
 }
 
-mod antigravity {
+pub(crate) mod antigravity {
     use super::*;
     use std::collections::BTreeSet;
 
-    /// Locate the single Antigravity OAuth sign-in token to copy into the attempt's fresh home.
-    pub(super) fn oauth_token_source() -> R<PathBuf> {
-        if let Ok(explicit) = std::env::var("BENCH_ANTIGRAVITY_OAUTH_TOKEN")
+    /// Locate the single Antigravity OAuth sign-in token to copy into a fresh home, from the variables of `env`.
+    /// The queue's meter and its reviews run in different directories, so a relative path is refused rather than
+    /// read as two different files.
+    pub(crate) fn oauth_token_source(env: &[(String, String)]) -> R<PathBuf> {
+        let var = |name: &str| {
+            env.iter()
+                .rev()
+                .find(|(key, _)| key == name)
+                .map(|(_, value)| value.as_str())
+        };
+        if let Some(explicit) = var("BENCH_ANTIGRAVITY_OAUTH_TOKEN")
             && !explicit.is_empty()
         {
-            let path = PathBuf::from(&explicit);
+            let path = PathBuf::from(explicit);
+            if path.is_relative() {
+                return Err(format!(
+                    "BENCH_ANTIGRAVITY_OAUTH_TOKEN is the relative path {}; give an absolute one",
+                    path.display()
+                ));
+            }
             if path.is_file() {
                 return Ok(path);
             }
@@ -3202,7 +3216,13 @@ mod antigravity {
                 path.display()
             ));
         }
-        let source = source_home();
+        let source = PathBuf::from(var("HOME").unwrap_or_default());
+        if source.is_relative() {
+            return Err(format!(
+                "HOME is {:?}, not an absolute path, so the Antigravity sign-in cannot be found",
+                source.display().to_string()
+            ));
+        }
         let providers_root = source.join(".t3/userdata/providers/antigravity");
         let mut t3_tokens = Vec::new();
         if let Ok(entries) = fs::read_dir(&providers_root) {
@@ -3619,7 +3639,7 @@ mod antigravity {
         let (model, effort) = (prepared.model.as_str(), prepared.effort.as_str());
         let (executable, executable_hash) =
             pinned_client(&prepared.runner, "antigravity", "Antigravity")?;
-        let credentials = oauth_token_source()?;
+        let credentials = oauth_token_source(&crate::run_cell::environment())?;
         let receipt = clean_context::prepare(attempt)?;
         let home = PathBuf::from(field(&receipt, "home")?);
         let workspace = attempt.join("workspace");
