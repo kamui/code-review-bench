@@ -1,0 +1,49 @@
+{
+  "reviewer": "correctness",
+  "findings": [
+    {
+      "title": "Keep client identities out of the shared context",
+      "severity": "P1",
+      "file": "src/requests/adapters.py",
+      "line": 95,
+      "why_it_matters": "Every verify=True request, including requests carrying a client certificate, receives the same process-wide SSLContext. urllib3 loads cert_file/key_file into that supplied context with load_cert_chain, and does not clear the chain when the next connection has cert_file=None. After one successful mTLS connection, a different pool, host, or Session can therefore send the previous client's certificate even though its caller supplied no certificate. Concurrent requests using different client identities can also overwrite the context before the other connection wraps its socket. Pool keys containing cert_file do not isolate mutable state inside the shared context.",
+      "autofix_class": "gated_auto",
+      "owner": "downstream-resolver",
+      "requires_verification": true,
+      "confidence": 100,
+      "evidence": [
+        "src/requests/adapters.py:95:         pool_kwargs[\"ssl_context\"] = _preloaded_ssl_context",
+        "src/requests/adapters.py:102-109: Client certificates are added to pool_kwargs after the shared context is selected, so client-certificate pools also receive that same object.",
+        "Pre-provisioned urllib3/util/ssl_.py:407:     context = ssl_context",
+        "Pre-provisioned urllib3/util/ssl_.py:429-431:     if certfile: /         if key_password is None: /             context.load_cert_chain(certfile, keyfile)",
+        "Pre-provisioned urllib3/util/ssl_.py:437:     ssl_sock = _ssl_wrap_socket_impl(sock, context, tls_in_tls, server_hostname)",
+        "tests/test_requests.py:2960-2963: Existing mTLS coverage uses verify=False for the successful handshake and verify=True only for a rejected server certificate; it does not exercise successful verified mTLS followed by a request without a client certificate."
+      ],
+      "pre_existing": false,
+      "suggested_fix": "Restrict the shared context to requests without client_cert. For requests with client_cert, omit the shared ssl_context and provide ca_certs=extract_zipped_paths(DEFAULT_CA_BUNDLE_PATH), allowing urllib3 to create an isolated context for that connection. Add a verified mTLS request followed by cert=None through another pool or Session and assert that the second connection presents no client certificate."
+    },
+    {
+      "title": "Honor TLS settings configured by adapter subclasses",
+      "severity": "P2",
+      "file": "src/requests/adapters.py",
+      "line": 95,
+      "why_it_matters": "On the default verify=True path, the per-request ssl_context overrides any context configured through init_poolmanager. Even when the adapter configures ssl_version or minimum/maximum TLS versions rather than a context, urllib3 skips applying those parameters because a context is already supplied. Existing adapter subclasses that select protocols, ciphers, or a custom context therefore use the global defaults instead, causing connection failures for endpoints requiring the adapter's TLS configuration and silently discarding configured protocol restrictions.",
+      "autofix_class": "gated_auto",
+      "owner": "downstream-resolver",
+      "requires_verification": true,
+      "confidence": 100,
+      "evidence": [
+        "src/requests/adapters.py:95:         pool_kwargs[\"ssl_context\"] = _preloaded_ssl_context",
+        "src/requests/adapters.py:240-245: HTTPAdapter.init_poolmanager forwards subclass pool_kwargs into PoolManager.",
+        "src/requests/adapters.py:400-402: self.poolmanager.connection_from_host(**host_params, pool_kwargs=pool_kwargs) passes the new context as a request-level override.",
+        "Pre-provisioned urllib3/poolmanager.py:400-409: _merge_pool_kwargs copies connection_pool_kw, then assigns base_pool_kwargs[key] = value for each request override.",
+        "Pre-provisioned urllib3/connection.py:1031-1040: create_urllib3_context(ssl_version=..., ssl_minimum_version=..., ssl_maximum_version=...) is called only if ssl_context is None; otherwise context = ssl_context.",
+        "docs/user/advanced.rst:1030-1033: The documented adapter extension overrides init_poolmanager and supplies ssl_version through PoolManager."
+      ],
+      "pre_existing": false,
+      "suggested_fix": "Make selection of the preloaded context aware of the selected PoolManager or ProxyManager configuration. Preserve a manager-supplied ssl_context; when explicit TLS construction parameters such as ssl_version or ssl_minimum_version are present, let urllib3 construct the requested context and supply the default CA path. Use the shared default context only when no adapter-specific context or TLS construction parameters are configured."
+    }
+  ],
+  "residual_risks": [],
+  "testing_gaps": []
+}

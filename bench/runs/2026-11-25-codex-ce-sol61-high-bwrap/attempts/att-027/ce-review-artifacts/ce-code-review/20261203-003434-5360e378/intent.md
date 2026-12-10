@@ -1,0 +1,1 @@
+Synchronize controlled Field.Control prop changes with filled, dirty, and validity state, normalize the dirty baseline to DOM strings, and avoid duplicate validation of controlled changes. The PR also states that canceled changes stop internal handling and focused controls clear focus when disabled or unmounted.

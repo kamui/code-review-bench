@@ -1,0 +1,1 @@
+Fix DatePicker displaying the day before the selected day in UTC+ time zones after a manual selection. Preserve the date supplied through Python values, min_date, and max_date, and add integration coverage for selection callbacks and server round trips. Intent confidence: explicit. No plan supplied or discovered.

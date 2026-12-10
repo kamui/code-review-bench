@@ -1,0 +1,80 @@
+[
+  {
+    "#": 1,
+    "autofix_class": "manual",
+    "confidence": 100,
+    "evidence": [
+      "packages/react/src/field/control/FieldControl.tsx:100-101 -- if (validation.inputRef.current?.value) { setFilled(true); }",
+      "Trigger: render a persistent Field.Root with <Field.Control key='a' value='foo' onValueChange={() => {}} />; then replace it with <Field.Control key='b' value='' onValueChange={() => {}} />.",
+      "packages/react/src/field/root/FieldRoot.tsx:52 -- const [filled, setFilled] = React.useState(false); belongs to the persistent root and therefore retains true across the control replacement.",
+      "packages/react/src/internals/useValueChanged.ts:7 -- const valueRef = React.useRef(value); initializes the new control's reference to its empty value. Its line 11 inequality check is false on mount, so the callback that could setFilled(false) does not run.",
+      "The replacement mount reads an empty DOM value and takes no branch at FieldControl.tsx:100. Consequently the root's true filled state survives and is propagated through fieldState to the empty replacement and its associated parts.",
+      "packages/react/src/field/root/FieldRoot.test.tsx:1628-1689 explicitly exercises retained Field.Root with remounted or swapped controls, establishing this as a supported composition. The removed mount effect in the assigned diff explicitly called setFilled(false) for an empty controlled value."
+    ],
+    "file": "packages/react/src/field/control/FieldControl.tsx",
+    "first_evidence": "packages/react/src/field/control/FieldControl.tsx:100-101 -- if (validation.inputRef.current?.value) { setFilled(true); }",
+    "independent_reviewers": [
+      "adversarial"
+    ],
+    "line": 100,
+    "owner": "downstream-resolver",
+    "pre_existing": false,
+    "requires_verification": true,
+    "reviewers": [
+      "adversarial"
+    ],
+    "severity": "P2",
+    "suggested_fix": "Make the initial layout effect setFilled(false) for an empty controlled value as well as setFilled(true) for a nonempty value, preserving the old empty-controlled mount behavior. Add a case that swaps keyed Field.Control value='foo' for keyed Field.Control value='' while retaining Field.Root and checks that data-filled clears.",
+    "title": "Replacing a filled control with empty preserves filled state",
+    "why_it_matters": "Replacing a populated controlled input with an empty keyed control under the same Field.Root leaves data-filled on the root and related parts. Field.Root retains filled=true, the new mount effect only sets true, and useValueChanged does not invoke its callback for the initial empty value. The previous controlled mount effect explicitly cleared filled for an empty value. Existing remount and swap tests establish that retaining Field.Root while replacing its control is supported.",
+    "validation_status": "confirmed",
+    "validation_reason": "On reviewed head 14d39e5, a scratch jsdom test using React 19.2.5, Node v24.22.3 and TZ=UTC reproduced data-filled remaining after a persistent Field.Root swaps keyed value='foo' for value='', because FieldControl.tsx:99-103 only sets true and useValueChanged.ts:7-15 skips initial values, whereas base 30b8ea2 FieldControl.tsx:79-80 cleared this state.",
+    "protected_subject": "public-contract"
+  },
+  {
+    "#": 2,
+    "autofix_class": "manual",
+    "confidence": 100,
+    "evidence": [
+      "packages/react/src/field/control/FieldControl.tsx:110 --     clearErrors(name);",
+      "packages/react/src/field/control/FieldControl.tsx:114 --     validation.change(serializedValue);",
+      "packages/react/src/field/control/FieldControl.tsx:140 --           onValueChange?.(inputValue, details);",
+      "packages/react/src/field/control/FieldControl.tsx:144-145 --           if (isControlled) { return; }",
+      "packages/react/src/field/control/FieldControl.tsx:153 --           if (!event.nativeEvent.defaultPrevented && !details.isCanceled) {",
+      "packages/react/src/field/control/FieldControl.test.tsx:210 --           <Field.Control onValueChange={handleValueChange} />",
+      "packages/react/src/field/control/FieldControl.tsx:144 --           if (isControlled) {",
+      "packages/react/src/field/control/FieldControl.test.tsx:217 --     control.addEventListener('input', (event) => event.preventDefault(), {",
+      "packages/react/src/field/control/FieldControl.test.tsx:224 --     expect(validate).not.toHaveBeenCalled();",
+      "packages/react/src/internals/useValueChanged.ts:12 --       onChangeCallback(valueRef.current);",
+      "packages/react/src/field/control/FieldControl.tsx:114 -- validation.change(serializedValue);",
+      "Trigger: use <Form errors={{ message: 'Server error' }}> with a named Field.Root validationMode='onChange', controlled Field.Control value={value} onValueChange={setValue}, and a capture input listener calling event.preventDefault(), as in the existing uncontrolled test.",
+      "packages/react/src/field/control/FieldControl.tsx:140 -- onValueChange?.(inputValue, details);",
+      "packages/react/src/field/control/FieldControl.tsx:144-145 -- if (isControlled) { return; } bypasses the native prevention guard at line 153.",
+      "packages/react/src/field/control/FieldControl.tsx:110 -- clearErrors(name); runs when the controlled echo changes serializedValue, followed by validation.change at line 114, with no retained event prevention state.",
+      "packages/react/src/field/control/FieldControl.test.tsx:203-231 documents the existing contract: a prevented input event still invokes onValueChange once but must not validate or remove 'Server error'. Its control is uncontrolled, so it does not exercise the new effect path."
+    ],
+    "file": "packages/react/src/field/control/FieldControl.tsx",
+    "first_evidence": "packages/react/src/field/control/FieldControl.tsx:110 --     clearErrors(name);",
+    "independent_reviewers": [
+      "adversarial",
+      "correctness",
+      "julik-frontend-races"
+    ],
+    "line": 110,
+    "owner": "downstream-resolver",
+    "pre_existing": false,
+    "requires_verification": true,
+    "reviewers": [
+      "adversarial",
+      "correctness",
+      "julik-frontend-races"
+    ],
+    "severity": "P2",
+    "suggested_fix": "Carry native-event prevention metadata into the corresponding controlled prop echo and skip clearErrors/validation.change for that echo. Consume and reset that metadata so subsequent programmatic updates still validate. Extend the existing prevented-event test with a state-controlled value and onValueChange={setValue}, asserting zero validation calls and preservation of the server error.",
+    "title": "Prevented controlled changes still validate and clear errors",
+    "why_it_matters": "A controlled input now clears server errors and invokes validation even when its native input event was prevented. With value={value} and onValueChange={setValue}, the callback updates the prop, the controlled event branch returns before checking defaultPrevented, and useValueChanged performs the guarded work unconditionally. This regresses the existing prevented-event behavior: onValueChange still runs, but validation and server-error clearing must remain skipped for that event. Three reviewers identified the same path, and the validator reproduced it with a stable Form errors object.",
+    "validation_status": "confirmed",
+    "validation_reason": "On reviewed head 14d39e5, a scratch jsdom test using React 19.2.5, Node v24.22.3 and TZ=UTC reproduced one validation call and removal of a stable Form server error after a capture listener prevented input on value={value}/onValueChange={setValue}, because FieldControl.tsx:144-145 bypasses the event guard and the prop-change effect at 110-114 performs both operations unconditionally.",
+    "protected_subject": "public-contract"
+  }
+]

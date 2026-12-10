@@ -1,0 +1,29 @@
+{
+  "reviewer": "maintainability",
+  "findings": [
+    {
+      "title": "Information Leakage: pool role setup reenters wrapper",
+      "severity": "P1",
+      "file": "django/db/backends/postgresql/base.py",
+      "line": 101,
+      "why_it_matters": "The new configure callback must operate on the raw connection supplied by the pool, but ensure_role() calls ops.compose_sql(), which opens a cursor through the DatabaseWrapper. On initial checkout that wrapper has not received its connection yet, so role configuration recursively requests another pooled connection instead of completing configuration. Pooling with OPTIONS['assume_role'] can therefore exhaust the pool or fail with a timeout; a wrapper already carrying a connection can instead hit the thread-sharing guard. Passing ops conceals this dependency despite the callback's explicit requirement not to use wrapper state.",
+      "autofix_class": "gated_auto",
+      "owner": "downstream-resolver",
+      "requires_verification": true,
+      "confidence": 75,
+      "evidence": [
+        "django/db/backends/postgresql/base.py:101:             sql = ops.compose_sql(\"SET ROLE %s\", [role_name])",
+        "django/db/backends/postgresql/base.py:231:                 configure=self._configure_connection,",
+        "django/db/backends/postgresql/base.py:381:         commit_role = ensure_role(connection, self.ops, role_name)",
+        "django/db/backends/postgresql/operations.py:193:         return mogrify(sql, params, self.connection)",
+        "django/db/backends/postgresql/psycopg_any.py:21:         with connection.cursor() as cursor:",
+        "django/db/backends/base/base.py:255: self.connection = self.get_new_connection(conn_params) assigns the wrapper connection only after the checkout completes.",
+        "Focused offline check: invoking _configure_connection(raw_connection) with assume_role set, matching UTC timezone, and a patched wrapper.cursor raised 'wrapper cursor used by configure callback'; the supplied raw connection's cursor had already been entered once."
+      ],
+      "pre_existing": false,
+      "suggested_fix": "Use the existing psycopg_any.mogrify() helper with the raw connection argument to compose SET ROLE, rather than DatabaseOperations.compose_sql(). Remove ops from ensure_role()'s parameters and update its caller. Add a pool-plus-assume_role test that verifies configuration completes without opening a wrapper cursor."
+    }
+  ],
+  "residual_risks": [],
+  "testing_gaps": []
+}
