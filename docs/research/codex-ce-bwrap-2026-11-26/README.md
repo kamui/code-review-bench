@@ -180,3 +180,9 @@ Before publishing, as [the evidence contract](../../evidence-storage.md#package-
 - **Authorization:** the owner, 2026-12-10, through the coordinator: "yes publish all the evidence packages that make sense to upload", in reply to a question naming the Sol review-code package and the thermo packages. It covers this local package at this tag.
 - **The package:** `~/.t3/bench-evidence-packages/codex-ce-bwrap-2026-11-26-v1/`, 66 members, `manifest.json` SHA-256 `b91eb8da…c883`. [`evidence-selection.v1.json`](evidence-selection.v1.json) selects the files. It leaves out the frozen skill copies, the filed `ce-review-artifacts` report folders, the Codex sandbox's mount-point stand-ins and daemon folders, a Go build cache, and three Go test log files whose names hold the machine name, with their two links.
 - **Checks before the upload:** `bench-tools redaction check --require-values` under `main`'s rules found nothing on the selected files, the package and its unpacked members. The members hold no credential file, symlink or SQLite file. **(run)**
+
+**Published, 2026-12-10.**
+
+- **Upload:** `bench-tools evidence publish` uploaded the one package (`4637a979…`, 72,807,709 bytes, 66 members) to the release. It read the asset back, restored every member and wrote [`bench/evidence/manifests/codex-ce-bwrap-2026-11-26-v1.json`](../../../bench/evidence/manifests/codex-ce-bwrap-2026-11-26-v1.json) (SHA-256 `8bc7b74a…`).
+- **Cold verification:** `bench-tools evidence verify` then fetched the asset cold into an empty directory and checked its identity, the archive hash, and every member's bytes and permissions. [`bench/evidence/receipts/codex-ce-bwrap-2026-11-26-v1-restoration.json`](../../../bench/evidence/receipts/codex-ce-bwrap-2026-11-26-v1-restoration.json) (SHA-256 `6abd2e6d…`) is its receipt.
+- **The tool:** `bench-tools` `b4a03313`, built from `main` at `6afb3e40b` in its own runtime store. **(run)**
