@@ -357,3 +357,5 @@ The transcript archives filed after the rewrite contain the unredacted identifie
 ## Deviations
 
 Each frozen manifest lists its deviations. thermo: `thermo-pr-discussion-cut-v1` (unchanged from Sol), `terra-thermo-v1` and `terra-skills-runtime-v1`. ce (superseded): `terra-ce-v1`, `ce-provenance-copy-v1`, `terra-skills-runtime-v1` and `owner-cap-ruling-v1`. ce re-freeze (superseded): `terra-ce-v2`, `ce-provenance-copy-v2`, `skill-scripts-policy-v1`, `terra-ce-v2-runtime-v1`, `transcript-hash-bytes-v1` and `owner-cap-ruling-v2`. ce bwrap re-freeze: `terra-ce-v3`, `terra-ce-bwrap-v1`, `ce-provenance-copy-v2`, `skill-scripts-policy-v1`, `terra-ce-v2-runtime-v1`, `transcript-hash-bytes-v1` and `owner-cap-ruling-v3`.
+
+**Thermo package check, 2026-12-10.** The owner authorized publishing the evidence packages that make sense to upload. `bench-tools redaction check --require-values` under `main`'s rules found 49 session files in the 48 archives of `terra-thermo-2026-11-13-v1` that redaction would change, so the package is not published. It needs the same redaction pass and `transcripts.json` repin as the ce bwrap run, then a new package.
