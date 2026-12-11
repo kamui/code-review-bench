@@ -2986,6 +2986,26 @@ fn file_attempt(arguments: &Arguments) -> Result<(Value, String)> {
             }
         }
     }
+    for repair in array(at(&completeness, "session_repairs")) {
+        let transcript = at(repair, "transcript").py_str();
+        for row in &mut requests {
+            let Value::Object(fields) = row else {
+                continue;
+            };
+            if at_object(fields, "request_id").py_eq(at(repair, "request"))
+                && is(at_object(fields, "transcript"), basename(&transcript))
+            {
+                fields.insert("output_tokens".to_string(), at(repair, "output_to").clone());
+                fields.insert(
+                    "repaired".to_string(),
+                    object(vec![
+                        ("session_totals", at(repair, "model").clone()),
+                        ("output_from", at(repair, "output_from").clone()),
+                    ]),
+                );
+            }
+        }
+    }
     let repaired: HashSet<String> = repairs
         .iter()
         .map(|repair| at(repair, "transcript").py_str())
