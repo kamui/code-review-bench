@@ -214,7 +214,15 @@ fn fetch(
         now: &fixed_clock,
         temporary: py(&scratch_temporary()),
     };
-    evidence::materialize(&mut store, document, &py(root), None, false).map(|_| ())
+    evidence::materialize_in(
+        &mut store,
+        document,
+        &py(root),
+        None,
+        false,
+        &evidence::Cache::local(&py(root)),
+    )
+    .map(|_| ())
 }
 
 fn directories(root: &Path) -> Vec<PathBuf> {
@@ -663,4 +671,100 @@ fn collection_refuses_an_archive_that_changes_while_it_is_copied() {
     assert_eq!(std::fs::read(&mapping).unwrap(), b"[]\n");
     assert_eq!(temporaries(&root), Vec::<PathBuf>::new());
     std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn shared_cache_links_verified_members_across_checkouts_and_prunes_only_the_archive() {
+    use std::os::unix::fs::MetadataExt;
+    let root = scratch("shared");
+    let archive = package();
+    let document = manifest(&archive);
+    let mut remote = FakeRemote::new(&archive);
+    let cache = evidence::Cache::at(py(&root.join("cache")));
+    let mut store = Store {
+        remote: &mut remote,
+        disk: &mut System,
+        now: &fixed_clock,
+        temporary: py(&scratch_temporary()),
+    };
+    let first = root.join("first");
+    let second = root.join("second");
+    for checkout in [&first, &second] {
+        std::fs::create_dir(checkout).unwrap();
+        evidence::materialize_in(&mut store, &document, &py(checkout), None, false, &cache)
+            .unwrap();
+        assert_restored(checkout);
+    }
+    assert_eq!(remote.downloads.get(), 1);
+    for (path, _, _) in MEMBERS {
+        assert_eq!(
+            std::fs::metadata(first.join(path)).unwrap().ino(),
+            std::fs::metadata(second.join(path)).unwrap().ino()
+        );
+    }
+    let removed = evidence::prune_cache(&cache, &document, None).unwrap();
+    assert_eq!(
+        removed,
+        vec![format!("{}.tar.gz", sha256::hex_digest(&archive))]
+    );
+    assert!(!root.join("cache").join(&removed[0]).exists());
+    assert_restored(&first);
+    assert_restored(&second);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn explorer_skips_unreferenced_packages_and_prunes_after_selective_restore() {
+    let root = scratch("scoped");
+    let archive = package();
+    let document = manifest(&archive);
+    let cache = root.join("cache");
+    std::fs::create_dir(&cache).unwrap();
+    let run = |doc: &Value| {
+        write_manifest(&root, doc);
+        let result = std::process::Command::new(env!("CARGO_BIN_EXE_bench-tools"))
+            .current_dir(&root)
+            .env("BENCH_EVIDENCE_CACHE", &cache)
+            .args([
+                "evidence",
+                "fetch",
+                "--manifest",
+                "published.json",
+                "--scope",
+                "explorer",
+                "--offline",
+                "--prune-cache",
+            ])
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{result:?}");
+    };
+    let skipped = pyjson::dumps(&document, &pyjson::Dumps::default())
+        .replace(MEMBERS[0].0, "bench/runs/r1/stdout.jsonl")
+        .replace(MEMBERS[1].0, "docs/research/r1/upstream/a.json")
+        .replace(MEMBERS[2].0, "docs/research/r1/upstream/b.json");
+    run(&pyjson::loads(&skipped, Duplicates::KeepLast).unwrap());
+    let download = cache.join(format!("{}.tar.gz", sha256::hex_digest(&archive)));
+    std::fs::write(&download, &archive).unwrap();
+    let current = root.join("bench/grading/current");
+    std::fs::create_dir_all(&current).unwrap();
+    std::fs::write(
+        current.join("claims.json"),
+        format!(
+            r#"{{"review":{{"path":"{}","sha256":"{}"}}}}"#,
+            MEMBERS[1].0,
+            sha256::hex_digest(MEMBERS[1].2)
+        ),
+    )
+    .unwrap();
+    run(&document);
+    assert!(!download.exists());
+    assert_eq!(
+        std::fs::read(root.join(MEMBERS[1].0)).unwrap(),
+        MEMBERS[1].2
+    );
+    for name in [MEMBERS[0].0, MEMBERS[2].0] {
+        assert!(!root.join(name).exists());
+    }
+    std::fs::remove_dir_all(root).unwrap();
 }

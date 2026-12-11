@@ -1397,16 +1397,33 @@ enum EvidenceCommand {
         out: OsString,
     },
     /// Restore a published manifest's members under ROOT, through the verified cache in ROOT/.cache/evidence.
+    ///
+    /// A scope without --manifest searches published manifests. The shared cache defaults to
+    /// $HOME/.cache/code-review-bench/evidence. Set BENCH_EVIDENCE_CACHE to an absolute path or local.
     #[command(infer_long_args = true)]
     Fetch {
-        #[arg(long, allow_negative_numbers = true)]
-        manifest: OsString,
+        #[arg(long, allow_negative_numbers = true, required_unless_present = "scope")]
+        manifest: Option<OsString>,
         #[arg(long, allow_negative_numbers = true)]
         root: Option<OsString>,
-        #[arg(long, allow_negative_numbers = true)]
+        #[arg(long, allow_negative_numbers = true, conflicts_with_all = ["scope", "all"])]
         path: Vec<OsString>,
+        #[arg(long, value_enum, conflicts_with = "all")]
+        scope: Option<evidence::scope::Scope>,
+        #[arg(long)]
+        all: bool,
+        #[arg(long)]
+        prune_cache: bool,
         #[arg(long)]
         offline: bool,
+    },
+    /// Remove verified downloads for a manifest, keeping materialized files.
+    #[command(hide = true)]
+    CachePrune {
+        #[arg(long)]
+        manifest: OsString,
+        #[arg(long)]
+        root: Option<OsString>,
     },
     /// Download and restore every package of a published manifest in an empty temporary directory; --receipt
     /// writes a new cold restoration receipt.
@@ -3638,20 +3655,31 @@ fn run_evidence(command: EvidenceCommand) -> Result<ExitCode, ExitCode> {
             manifest,
             root,
             path,
+            scope,
+            all: _,
+            prune_cache,
             offline,
         } => {
             let root = evidence_root(root.as_deref())?;
+            let manifest = manifest.map(|name| PyPath::new(pytext::os_bytes(&name)));
+            evidence::scope::fetch(
+                &mut store,
+                &root,
+                manifest.as_ref(),
+                scope.unwrap_or(evidence::scope::Scope::All),
+                raw_paths(path).as_deref(),
+                offline,
+                prune_cache,
+            )
+            .map(|_| "fetch: verified".to_string())
+        }
+        EvidenceCommand::CachePrune { manifest, root } => {
+            let root = evidence_root(root.as_deref())?;
             evidence::read(&PyPath::new(pytext::os_bytes(&manifest)))
                 .and_then(|document| {
-                    evidence::materialize(
-                        &mut store,
-                        &document,
-                        &root,
-                        raw_paths(path).as_deref(),
-                        offline,
-                    )
+                    evidence::prune_cache(&evidence::Cache::of(&root)?, &document, None)
                 })
-                .map(|_| "fetch: verified".to_string())
+                .map(|removed| format!("cache-prune: {} archives removed", removed.len()))
         }
         EvidenceCommand::Verify { manifest, receipt } => {
             let manifest = PyPath::new(pytext::os_bytes(&manifest));
