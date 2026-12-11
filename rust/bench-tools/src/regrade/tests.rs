@@ -1595,7 +1595,7 @@ fn an_empty_queue_needs_no_client_probe_or_quota() {
     });
     bench.script().usage = Err("no stored sign-in".into());
     assert_eq!(bench.run(), Ok(0));
-    assert!(bench.fake.calls("preflight").is_empty());
+    assert_eq!(bench.fake.calls("preflight"), [] as [Vec<String>; 0]);
     assert_eq!(bench.fake.calls("map-empty").len(), 1);
     assert_eq!(bench.run(), Ok(0));
     assert_eq!(bench.fake.calls("map-empty").len(), 1);

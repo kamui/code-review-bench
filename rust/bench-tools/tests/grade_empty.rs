@@ -305,7 +305,7 @@ fn an_empty_batch_is_filed_without_a_clone_or_a_grader() {
         get(&sample, &["deterministic_empty_units_excluded"]).py_str(),
         "2"
     );
-    assert!(get(&sample, &["units"]).as_array().unwrap().is_empty());
+    assert_eq!(get(&sample, &["units"]).as_array().unwrap().len(), 0);
     for (path, contents) in [
         (
             "bench/profiles.json",
