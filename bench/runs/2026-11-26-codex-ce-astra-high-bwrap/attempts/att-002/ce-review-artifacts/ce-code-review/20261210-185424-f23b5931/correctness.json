@@ -1,0 +1,66 @@
+{
+  "reviewer": "correctness",
+  "findings": [
+    {
+      "title": "Keep client certificates out of the global SSL context",
+      "severity": "P1",
+      "file": "src/requests/adapters.py",
+      "line": 95,
+      "why_it_matters": "After any verify=True request supplies a client certificate, subsequent requests without cert can present that same identity, including requests from a different Session or to a different host. The pool keys distinguish cert_file, but every such pool receives the same SSLContext and urllib3 mutates that context with load_cert_chain; omitting cert on a later request does not clear it. Concurrent requests using different client certificates can also select the wrong identity. Keeping client-certificate contexts separate prevents authentication state from escaping its configured request or pool.",
+      "autofix_class": "gated_auto",
+      "owner": "downstream-resolver",
+      "requires_verification": true,
+      "suggested_fix": "Use the global preloaded context only when client_cert is None. For requests that specify a client certificate, retain an independent context and provide DEFAULT_CA_BUNDLE_PATH as ca_certs when verify is True, so urllib3 loads the client certificate into that independent context rather than the shared default.",
+      "confidence": 100,
+      "evidence": [
+        "src/requests/adapters.py:95 -- pool_kwargs[\"ssl_context\"] = _preloaded_ssl_context",
+        "src/requests/adapters.py:102-109 supplies cert_file/key_file in the same pool_kwargs after assigning the global context, regardless of client_cert.",
+        "../clone-cache/venv/lib/python3.13/site-packages/urllib3/connection.py:1080-1089 passes both cert_file and the supplied context into ssl_wrap_socket.",
+        "../clone-cache/venv/lib/python3.13/site-packages/urllib3/util/ssl_.py:407 -- context = ssl_context; :429-431 -- if certfile: ... context.load_cert_chain(certfile, keyfile). No certificate mutation occurs when certfile is absent, preserving the previously loaded identity.",
+        "tests/test_requests.py:2929-2966 exercises client certificates only with verify=False and a failing verify=True request, so it does not establish isolation after a successful default-verification mTLS request."
+      ],
+      "pre_existing": false
+    },
+    {
+      "title": "Preserve transport adapters' explicit TLS configuration",
+      "severity": "P2",
+      "file": "src/requests/adapters.py",
+      "line": 95,
+      "why_it_matters": "Transport adapters configuring a custom SSLContext now lose it on every ordinary verify=True request: the per-request context overrides the PoolManager's configured context. This drops custom trust, ciphers, and protocol settings and can make previously working connections fail. The documented ssl_version adapter pattern also stops controlling the protocol because urllib3 only applies ssl_version when creating a context, and this change always supplies one.",
+      "autofix_class": "gated_auto",
+      "owner": "downstream-resolver",
+      "requires_verification": true,
+      "suggested_fix": "Pass the selected pool manager's connection_pool_kw into context construction, and inject the preloaded context only when no custom ssl_context or context-construction TLS options (such as ssl_version or minimum/maximum version) are configured. Preserve the previous default CA loading path when urllib3 must create a context for explicit TLS options.",
+      "confidence": 100,
+      "evidence": [
+        "src/requests/adapters.py:95 -- pool_kwargs[\"ssl_context\"] = _preloaded_ssl_context",
+        "src/requests/adapters.py:400-401 passes these pool_kwargs to self.poolmanager.connection_from_host; :240-244 allows subclass-supplied pool_kwargs on PoolManager initialization.",
+        "../clone-cache/venv/lib/python3.13/site-packages/urllib3/poolmanager.py:400-409 copies connection_pool_kw and overwrites every key supplied in per-request override values.",
+        "../clone-cache/venv/lib/python3.13/site-packages/urllib3/connection.py:1031-1040 only passes ssl_version, ssl_minimum_version, and ssl_maximum_version to create_urllib3_context when ssl_context is None; otherwise it uses the provided context.",
+        "docs/user/advanced.rst:1016-1033 explicitly documents subclassing HTTPAdapter.init_poolmanager to pass ssl_version into PoolManager."
+      ],
+      "pre_existing": false
+    },
+    {
+      "title": "Allow importing Requests when SSL is unavailable",
+      "severity": "P2",
+      "file": "src/requests/adapters.py",
+      "line": 75,
+      "why_it_matters": "Python installations without the optional ssl module can no longer import Requests or perform plain HTTP requests. Requests and urllib3 explicitly tolerate that configuration, but the new unconditional module-level create_urllib3_context call raises TypeError before any request is made. Guarding initialization preserves HTTP support while leaving TLS failures at the point where HTTPS is requested.",
+      "autofix_class": "gated_auto",
+      "owner": "downstream-resolver",
+      "requires_verification": true,
+      "suggested_fix": "Initialize the preloaded context only when urllib3 has an SSLContext backend; otherwise keep it as None and avoid supplying it as a preloaded context. Preserve urllib3's existing lazy error for HTTPS rather than failing Requests import.",
+      "confidence": 100,
+      "evidence": [
+        "src/requests/adapters.py:75 -- _preloaded_ssl_context = create_urllib3_context()",
+        "src/requests/__init__.py:117-136 handles missing ssl and an unavailable pyOpenSSL fallback by continuing import.",
+        "../clone-cache/venv/lib/python3.13/site-packages/urllib3/util/ssl_.py:223-224 -- if SSLContext is None: raise TypeError(\"Can't create an SSLContext object without an ssl module\")",
+        "../clone-cache/venv/lib/python3.13/site-packages/urllib3/__init__.py:26-32 explicitly permits absence of ssl and catches its ImportError."
+      ],
+      "pre_existing": false
+    }
+  ],
+  "residual_risks": [],
+  "testing_gaps": []
+}

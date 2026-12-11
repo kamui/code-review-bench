@@ -169,6 +169,9 @@ The run completed at 08:53 UTC on 2026-12-06: all 48 trials have a valid review.
 - **2026-12-10:**
   - **Moved to #561:** the owner said "skip Astra and move that work to another ticket", relayed by the coordinator, before the weekly reset. The scheduled replacement of `att-001` was cancelled before launch, and the Astra ce phase was removed from the controller. [`moved-to-issue-561.v1.json`](../../../bench/runs/2026-11-26-codex-ce-astra-high-bwrap/deviations/moved-to-issue-561.v1.json) records it.
   - **State:** the run stays frozen, with `att-001` filed as stopped, 0 of 48 trials valid, $8.47 of the $1,120 cap, and none of its 10 replacements used. #561 tracks the rest.
+  - **Resumed for #561:** the owner said "pick up the astra 6.1 ticket to test CE", relayed by the coordinator. The coordinator ran the replacement of `att-001` allowed by the 2026-12-09 ruling at 18:53 UTC, after the weekly reset, with the 5-hour and weekly windows at 0%.
+  - **Replacement stopped:** `att-002` finished scope, select (7 reviewers), dispatch (13 candidates) and merge (4 candidates), then stopped in validate about 8.5 minutes in, at the 5-hour usage limit. It used $10.11 and moved the 5-hour window from 0% to 100% and the weekly window from 0% to 16%. The audit recorded no violation.
+  - **Arm stopped:** under the 2026-12-09 ruling, the Astra ce arm stops as not runnable on the current Codex plan, because one review needs more than one 5-hour window holds. [`usage-limit.att-002.v1.json`](../../../bench/runs/2026-11-26-codex-ce-astra-high-bwrap/deviations/usage-limit.att-002.v1.json) records it. The run stays frozen with `att-001` and `att-002` filed as stopped, 0 of 48 trials valid, $18.58 of the $1,120 cap and 1 of 10 replacements used.
 
 ## Evidence publication, 2026-12-10
 
