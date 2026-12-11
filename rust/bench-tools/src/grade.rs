@@ -10,6 +10,7 @@ mod filing;
 pub(crate) mod provision;
 pub(crate) mod runtime;
 mod source;
+pub mod transient;
 
 pub use filing::{
     BLOCKED_CHECK_EXIT, Mapping, MappingOutcome, blocked_checks, graded_v2, invalidate, inventory,

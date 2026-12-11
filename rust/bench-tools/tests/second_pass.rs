@@ -279,6 +279,10 @@ impl regrade::Effects for Fake {
     fn elapsed(&self) -> f64 {
         0.0
     }
+
+    fn sleep(&self, _: f64) {
+        unreachable!()
+    }
 }
 
 impl Effects for Fake {
@@ -325,10 +329,6 @@ impl Effects for Fake {
 
     fn runtime_pin(&self) -> Result<Value, String> {
         Ok(json(PIN))
-    }
-
-    fn sleep(&self, _: f64) {
-        unreachable!()
     }
 
     fn sign_in_expires(&self) -> Option<f64> {
