@@ -40,7 +40,7 @@ A previously accepted problem used to assess a review attempt. The reference set
 _Avoid_: Complete ground truth.
 
 **Adjudication**:
-The assessment of a finding's validity and eligibility for scoring. Automation gathers evidence and proposes verdicts; the user decides new and disputed findings before they affect official scores. Where an adopted delegation policy allows it, the user can decide one by letting a provisional settlement stand in a veto digest instead of answering a question.
+The assessment of a finding's validity and eligibility for scoring. Automation gathers evidence and proposes verdicts; the user decides new and disputed findings before they affect official scores. Where an adopted delegation policy allows it, agents settle some findings provisionally, and the user decides them by ratifying the round in a veto digest. The digest lists some settlements in full and samples the rest.
 
 **Provisional settlement**:
 A decision that agents settled under a delegation policy that allows it, kept on a staging branch until the user ratifies or vetoes it. Scoring on the main branch never reads one.

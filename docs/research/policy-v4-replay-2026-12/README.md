@@ -62,7 +62,7 @@ Why the 74 candidates still go to the owner. One decision can have several reaso
 
 ## Per decision type
 
-**New problems.** All three parties agreed on 20 new problems on 9 pull requests, and 17 stand. Of the other three, the owner judged one outside the change's scope, one a duplicate of a problem admitted in the same round, and one a suggestion. A majority agreed on 6 more, and 2 stand. The owner judged three of the other four outside the change's scope and one a suggestion. If the recommender must also be at medium or high confidence, 10 of 11 unanimous new problems stand.
+**New problems.** All three parties agreed on 20 new problems on 9 pull requests, and 17 stand. Of the other three, the owner judged one outside the change's scope, one a duplicate of a problem admitted in the same round, and one a suggestion. A majority agreed on 6 more, and 2 stand. The owner judged three of the other four outside the change's scope and one a suggestion. If the recommender must also be at medium or high confidence, 10 of 11 unanimous new problems stand. That term applies only to the unanimous tier, so in that variant most of the decisions it removes settle by majority instead.
 
 **Candidates that are not new problems.** Unanimous, 16 of 16 on 8 pull requests. By majority, 9 of 10 on 4 pull requests. In the one miss, the majority said suggestion and the owner decided a duplicate of a known problem.
 
@@ -159,7 +159,7 @@ The 39 decisions below differ from the answer the parties settled on, under the 
 - The gates and bars were chosen after reading these numbers, so every number here is in-sample.
 - Every difference is counted as a veto. In a real digest the owner reads only one in five unanimous settlements, so most wrong unanimous settlements would not be seen in that round.
 - Bars are applied over all saved rounds at once, not as each round would have opened.
-- The replay does not apply the evidence a new problem needs, the blind audit calls, the first-round reading or the circuit breaker's pause.
+- The replay does not apply the evidence a new problem needs, the blind audit calls, the reading in full of a tier's first round and of a stated gap or conflict, or the circuit breaker's pause.
 - The majority tiers, grouping and pre-existing credit have few decisions, and control has none.
 - Records span several rule versions and model setups, and the replay pools them.
 - A three-family majority, a blind check on low-confidence reconciliations, and credit under rule v6 need new model sessions. This note runs none.

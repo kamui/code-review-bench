@@ -96,4 +96,4 @@ Each round's veto digest: every panel settlement and new problem in full, 1 in 5
 | audit-v2-r4-reconciliation-v3-2026-11-16 | 6 | 2 | 0 | 0 | 5 | reconciliation 2 | reconciliation |
 | audit-r4-reach-candidates-2026-11-20 | 0 | 0 | 0 | 0 | 4 |  |  |
 
-Not replayed: the saved reproduction or code trace a new problem needs, the five audit calls, and pausing a type after its breaker trips. The owner made these decisions with the parties' picks visible, so agreement here is an upper bound. The replay settles nothing and grants no authority.
+Not replayed: the saved reproduction or code trace a new problem needs, the five audit calls, the reading in full of a tier's first round and of a stated gap or conflict, pausing a type after its circuit breaker trips, and ratification. The owner made these decisions with the parties' picks visible, so agreement here is an upper bound. The replay settles nothing and grants no authority.
