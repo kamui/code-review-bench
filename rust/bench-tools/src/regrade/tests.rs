@@ -1716,3 +1716,22 @@ fn a_failed_archive_fails_the_run_and_a_restart_archives_the_mapped_batch() {
     assert!(receipt.is_ok());
     assert_eq!(bench.dispatched(), ["t1"]);
 }
+
+#[test]
+fn a_disposition_other_than_a_retry_is_not_taken_for_one() {
+    let bench = Bench::new(&["t1"], CLAUDE);
+    {
+        let mut script = bench.script();
+        script.session_errors.insert("t1".into(), (1, OVERLOADED));
+        script.lost.insert("t1".into());
+    }
+    assert_eq!(bench.run(), Ok(2));
+    write(
+        &bench.attempt("t1", 1).join("disposition.json"),
+        r#"{"decision": "investigate", "by": "a person"}"#,
+    );
+    bench.script().lost.clear();
+    assert_eq!(bench.run(), Ok(1));
+    assert_eq!(bench.rows(), states(&[("t1", "dispatch-failed")]));
+    assert!(!bench.attempt("t1", 2).exists());
+}

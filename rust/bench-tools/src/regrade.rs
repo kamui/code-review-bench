@@ -1628,7 +1628,11 @@ impl<'e> Controller<'e> {
     /// reservation stay; its `disposition.json` records the evidence.
     fn retried(&mut self, index: usize, attempt: &Path, record: &Value) -> R<bool> {
         let disposition = attempt.join("disposition.json");
-        if !exists(&disposition)? {
+        if exists(&disposition)? {
+            if !retry_recorded(attempt)? {
+                return Ok(false);
+            }
+        } else {
             let errored =
                 matches!(field(record, "exit_code")?, Value::Int(digits) if digits != "0");
             if !errored
@@ -1653,7 +1657,7 @@ impl<'e> Controller<'e> {
             let (mut tried, mut total) = (0, 0);
             for reservation in reservations(&self.directory)? {
                 let earlier = reservation.parent().unwrap_or(&self.directory);
-                if exists(&earlier.join("disposition.json"))? {
+                if retry_recorded(earlier)? {
                     total += 1;
                     tried += usize::from(earlier.parent() == attempt.parent());
                 }
@@ -2189,6 +2193,13 @@ impl<'e> Controller<'e> {
         self.save("mapped", Some("Awaiting the declared evaluator audit"))?;
         Ok(0)
     }
+}
+
+/// Whether `attempt` holds a `disposition.json` that gave its batch another attempt.
+fn retry_recorded(attempt: &Path) -> R<bool> {
+    let path = attempt.join("disposition.json");
+    Ok(exists(&path)?
+        && optional(&read_json(&path)?, "decision").and_then(Value::as_str) == Some("retry"))
 }
 
 /// Archive an attempt's evidence under `archives`; the reference to its `evidence.json`.
