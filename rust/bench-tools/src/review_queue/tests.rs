@@ -999,7 +999,7 @@ fn the_launch_buffer_includes_time_spent_retrying_the_meter() {
     fx.meter_delay.set(120.0);
     *fx.meters.borrow_mut() = Ok(claude_meters(10.0, START + 31.0 * 60.0));
     assert_eq!(fx.run(Some(1)), 0);
-    assert!(fx.launched().is_empty());
+    assert_eq!(fx.launched(), [] as [String; 0]);
     assert!(
         get(&fx.events().pop().expect("stop"), "stopped")
             .py_str()
