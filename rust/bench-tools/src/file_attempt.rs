@@ -3023,6 +3023,8 @@ fn file_attempt(arguments: &Arguments) -> Result<(Value, String)> {
         &silent,
         &repaired,
     )?;
+    let compaction_bound =
+        number(at(&completeness, "compaction_upper_usd")).filter(|_| gaps.is_empty());
     gaps.extend(
         array(at(&completeness, "problems"))
             .iter()
@@ -3515,13 +3517,22 @@ fn file_attempt(arguments: &Arguments) -> Result<(Value, String)> {
         ]),
         None => Value::Null,
     };
+    let bounds = if disposition == "valid completed"
+        && let Some(bound) = compaction_bound
+    {
+        notes.push("bounded estimate for the cap: metered requests plus the session shortfall with 1-hour cache writes".to_string());
+        object(vec![
+            ("low", low),
+            ("high", Value::Float(bound)),
+            ("estimate", text("claude-compaction")),
+        ])
+    } else {
+        object(vec![("low", low), ("high", high)])
+    };
     let mut usage_record = object(vec![
         ("requests", text("usage-requests.jsonl")),
         ("priced_total_usd", priced),
-        (
-            "cost_bounds_usd",
-            object(vec![("low", low), ("high", high)]),
-        ),
+        ("cost_bounds_usd", bounds),
         (
             "rates_as_of",
             rate.as_ref().map_or_else(|| text("n/a"), Pricing::as_of),

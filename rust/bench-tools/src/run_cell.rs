@@ -489,6 +489,20 @@ pub(crate) struct Run {
     charges: Vec<Value>,
 }
 
+pub(crate) fn cap_charge(record: &Value) -> &Value {
+    let usage = get(record, "usage");
+    let priced = get(usage, "priced_total_usd");
+    let bounds = get(usage, "cost_bounds_usd");
+    if matches!(priced, Value::Null)
+        && pyvalue_is(get(record, "disposition"), "valid completed")
+        && pyvalue_is(get(usage, "metering_status"), "incomplete")
+        && pyvalue_is(get(bounds, "estimate"), "claude-compaction")
+    {
+        return get(bounds, "high");
+    }
+    priced
+}
+
 impl Run {
     fn load(context: &Context<'_>) -> R<Self> {
         Self::open(&context.run_dir, &context.work)
@@ -689,7 +703,7 @@ impl Run {
         let mut over = Vec::new();
         for (attempt, record) in &self.filed {
             let usage = get(record, "usage");
-            let mut observed = get(usage, "priced_total_usd");
+            let mut observed = cap_charge(record);
             if matches!(observed, Value::Null) {
                 observed = get(get(usage, "cost_bounds_usd"), "low");
             }
@@ -711,7 +725,7 @@ impl Run {
         let mut attempts = 0.0;
         for (attempt, record) in &self.filed {
             let usage = get(record, "usage");
-            let priced = get(usage, "priced_total_usd");
+            let priced = cap_charge(record);
             attempts += if matches!(priced, Value::Null) {
                 // A reservation is not a billing ceiling: captured usage above it was still spent.
                 let low = get(get(usage, "cost_bounds_usd"), "low");
@@ -2898,6 +2912,28 @@ mod tests {
         assert_eq!(run.spend().expect("spend"), spend(5.4, 0.0, 6.4));
         assert_eq!(run.replacements_used(), 1);
         assert_eq!(run.attempt_ids(), ["att-001", "att-002"]);
+    }
+
+    #[test]
+    fn only_a_valid_compaction_estimate_replaces_the_reservation() {
+        for (disposition, estimate, high, expected) in [
+            ("valid completed", "claude-compaction", "3.5", 3.5),
+            ("valid completed", "claude-compaction", "6.5", 6.5),
+            ("valid completed", "claude-compaction", "null", 5.0),
+            ("valid completed", "other", "3.5", 5.0),
+            ("stopped: failed", "claude-compaction", "3.5", 5.0),
+        ] {
+            let fixture = fixture();
+            fixture.plan(&Plan {
+                attempt_usd: Some(5.0),
+                ..Plan::default()
+            });
+            fixture.file_record("att-001", "t1/arm-a/1", disposition,
+                &format!(r#"null, "metering_status": "incomplete", "cost_bounds_usd": {{"low": 2, "high": {high}, "estimate": "{estimate}"}}"#), "");
+            let run = fixture.run();
+            assert_eq!(run.spend().unwrap().attempts, expected);
+            assert_eq!(run.over_reservation().unwrap().is_empty(), expected <= 5.0);
+        }
     }
 
     #[test]

@@ -280,8 +280,11 @@ attempt's processes are gone: `run_id`, `attempt_id`, `observed_at`, `status: "a
 `verified_by`, which says how that was checked. The command refuses a missing observation, one
 that does not verify the absence, and one made before the attempt's last output. It deletes the
 credential copies left in the attempt's home and files the attempt as `stopped` with its exit code
-and stop time unknown. An attempt with an unknown
-total keeps its whole reservation in the spend check. An attempt whose captured usage exceeds its
+and stop time unknown.
+
+An attempt with an unknown total keeps its whole reservation unless it qualifies for the
+[Claude compaction estimate](../docs/evidence-storage.md#claude-compaction-estimate).
+The run and queue count that estimate at its upper bound. An attempt whose charge exceeds its
 reservation stops every launch until a `charges.jsonl` line carries `"reconciles": "att-NNN"`.
 A valid review whose usage total is unknown keeps its clone until a `charges.jsonl` line
 reconciles it the same way, with `"usd": 0` when the reservation is to stand; the queue launches
@@ -323,7 +326,8 @@ their pins, the subscription meters must have been read within the hour and repo
 window with a finite number for each pinned client, the stored Claude sign-in must have more
 than half an hour left, and the client's spend over all its runs
 plus the next attempt's bound must fit its ceiling. That spend counts probe charges, failed
-attempts, unknown totals at their reservation and attempts in flight. An attempt of any run that
+attempts, compaction estimates at their upper bound, other unknown totals at their reservation
+and attempts in flight. An attempt of any run that
 used more than its reservation stops the whole queue until it is reconciled. `environment`
 cannot replace a pinned client.
 
