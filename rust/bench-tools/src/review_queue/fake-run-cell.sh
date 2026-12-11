@@ -36,7 +36,7 @@ file() {
   usage="{\"priced_total_usd\": $3}"
   case ${4:-} in
   '') ;;
-  priced:*) usage="{\"priced_total_usd\": ${4#priced:}, \"metering_status\": \"bounded\"}" ;;
+  compact:*) usage="{\"priced_total_usd\": null, \"metering_status\": \"incomplete\", \"cost_bounds_usd\": {\"low\": 2.0, \"high\": ${4#compact:}, \"estimate\": \"claude-compaction\"}}" ;;
   *) usage="{\"priced_total_usd\": null, \"metering_status\": \"incomplete\", \"cost_bounds_usd\": {\"low\": $4}}" ;;
   esac
   printf '{"cell": %s, "disposition": "%s", "predecessor": %s, "usage": %s}' \

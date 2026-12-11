@@ -125,7 +125,7 @@ fn stored_sign_in(home: &std::path::Path) -> Result<Value, Unreadable> {
         })
 }
 
-fn claude(pinned: &Pinned, env: &[(String, String)], usage: &mut Object) -> Result<(), Unreadable> {
+fn credentials(env: &[(String, String)]) -> Result<Value, Unreadable> {
     let home = env
         .iter()
         .find(|(name, _)| name == "HOME")
@@ -133,7 +133,16 @@ fn claude(pinned: &Pinned, env: &[(String, String)], usage: &mut Object) -> Resu
         .ok_or_else(|| {
             unreadable("HOME is not set, so the stored Claude sign-in cannot be found")
         })?;
-    let credentials = stored_sign_in(&home)?;
+    stored_sign_in(&home)
+}
+
+pub(crate) fn stored_expiry(env: &[(String, String)]) -> Option<f64> {
+    let credentials = credentials(env).ok()?;
+    expiry_seconds(get(get(&credentials, "claudeAiOauth"), "expiresAt"))
+}
+
+fn claude(pinned: &Pinned, env: &[(String, String)], usage: &mut Object) -> Result<(), Unreadable> {
+    let credentials = credentials(env)?;
     let oauth = get(&credentials, "claudeAiOauth");
     let token = get(oauth, "accessToken")
         .as_str()
@@ -608,12 +617,12 @@ pub fn sign_in_expiring(usage: &Value, moment: f64) -> bool {
 
 /// Whether the stored Claude sign-in the reading names expires within `margin` seconds of `moment`.
 pub fn sign_in_expires_within(usage: &Value, moment: f64, margin: f64) -> bool {
-    let expires = match get(usage, "claude_sign_in_expires_at") {
-        Value::Int(digits) => digits.parse::<f64>().ok(),
-        Value::Float(number) => Some(*number),
-        _ => None,
-    };
-    expires.is_some_and(|expires| expires / 1000.0 - moment < margin)
+    expiry_seconds(get(usage, "claude_sign_in_expires_at"))
+        .is_some_and(|expires| expires - moment < margin || expires <= moment)
+}
+
+fn expiry_seconds(value: &Value) -> Option<f64> {
+    finite(value).map(|expires| expires / 1000.0)
 }
 
 /// Where each meter stops a queue: `quota` for every usage window without its own stop, `five_hour` and `weekly` for

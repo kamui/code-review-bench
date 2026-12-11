@@ -41,10 +41,10 @@
 //!   of any run is in flight, since a renewal invalidates the credentials a running reviewer copied. Only its exit code
 //!   is recorded.
 //! - `incomplete_usage_policy: "keep-and-continue"`, with `incomplete_usage_ruling` naming the owner's ruling, applies
-//!   that ruling to a valid attempt whose metering is not complete and whose priced total, or captured usage when it
-//!   has none, stays within its reservation. The queue writes `deviations/incomplete-usage-reconcile.<attempt>.v1.json`
+//!   that ruling to a valid attempt with incomplete metering whose charge stays within its reservation.
+//!   The queue writes `deviations/incomplete-usage-reconcile.<attempt>.v1.json`
 //!   and a 0-dollar `charges.jsonl` line that reconciles the attempt. The run then counts the charge the filed record
-//!   carries, as before: its priced total, such as an upper bound, or else the whole reservation. The queue then
+//!   carries: its priced total, the Claude compaction upper bound or the whole reservation. The queue then
 //!   prunes the workspace and goes on. The default, `"stop"`, leaves the attempt for a person.
 //!
 //! A client pin may also list `companions`, the files a client installs beside its executable, each as its path
@@ -1948,6 +1948,17 @@ impl<'q, 'e> Session<'q, 'e> {
             .filter(|client| stale || client.name == "antigravity")
             .collect();
         if !due.is_empty() {
+            if self.wait
+                && due.iter().any(|client| client.name == "claude")
+                && let Some(expiry) = subscription_meters::stored_expiry(&self.launcher.env)
+                && expiry <= moment
+            {
+                self.usage = Some(object(vec![(
+                    "claude_sign_in_expires_at",
+                    Value::Float(expiry * 1000.0),
+                )]));
+                return Ok(Some("the stored Claude sign-in has expired".into()));
+            }
             let reading = match reading(&due, &self.launcher.env, self.effects) {
                 Err(unreadable) if self.wait && unreadable.transient => {
                     return Ok(Some(format!(
@@ -1973,7 +1984,7 @@ impl<'q, 'e> Session<'q, 'e> {
             self.usage = Some(usage);
         }
         let usage = self.usage.as_ref().unwrap_or(&Value::Null);
-        subscription_meters::quota_stops(usage, &self.queue.stops, moment, "review")
+        subscription_meters::quota_stops(usage, &self.queue.stops, (self.effects.clock)(), "review")
             .map_err(Failure::Input)
     }
 
@@ -2235,6 +2246,14 @@ fn arm_of(record: &Value) -> String {
     get(get(record, "cell"), "arm").py_str()
 }
 
+fn pruned(workspace: &Path) -> Q<bool> {
+    let receipt = workspace.join("workspace-pruned.json");
+    Ok(is_file(&receipt)?
+        && matches!(get(&read_json(&receipt)?, "applied"), Value::Bool(true))
+        && !exists(&workspace.join("clone"))?
+        && !exists(&workspace.join("clone-cache"))?)
+}
+
 /// Filed valid attempts whose clone or cache remains, or whose cleanup receipt is missing. An attempt whose audit
 /// flag awaits a ruling keeps its clone on purpose, so it blocks nothing.
 fn unpruned(run: &Run) -> Q<Vec<String>> {
@@ -2247,12 +2266,7 @@ fn unpruned(run: &Run) -> Q<Vec<String>> {
         {
             continue;
         }
-        let receipt = workspace.join("workspace-pruned.json");
-        if !is_file(&receipt)?
-            || !matches!(get(&read_json(&receipt)?, "applied"), Value::Bool(true))
-            || exists(&workspace.join("clone"))?
-            || exists(&workspace.join("clone-cache"))?
-        {
+        if !pruned(&workspace)? {
             left.push(attempt.clone());
         }
     }
@@ -2617,25 +2631,15 @@ fn settle(
     Ok(action.to_string())
 }
 
-/// A valid attempt whose metering is not complete, which no charge line reconciles yet, and whose priced total, or
-/// captured usage when it has none, stays within its reservation: the one case `incomplete_usage_policy:
-/// keep-and-continue` reconciles.
 fn awaits_reconcile(run: &Run, attempt: &str) -> Q<bool> {
     let Some(record) = run.filed.get(attempt) else {
         return Ok(false);
     };
     let usage = get(record, "usage");
-    let observed = [
-        get(usage, "priced_total_usd"),
-        get(get(usage, "cost_bounds_usd"), "low"),
-    ]
-    .into_iter()
-    .find_map(number)
-    .unwrap_or(0.0);
     Ok(is_valid(record)
         && get(usage, "metering_status").as_str() != Some("complete")
         && !run.reconciled(attempt)
-        && observed <= run.reserved(attempt)? + 1e-9)
+        && run.charged(attempt)? <= run.reserved(attempt)? + 1e-9)
 }
 
 /// Reconcile such an attempt at the charge its filed record carries, under the owner's ruling the queue file names:
@@ -2647,8 +2651,10 @@ fn reconcile(queue: &Queue, run: &Run, attempt: &str, ruling: &str) -> Q<()> {
     let usage = get(record, "usage");
     let reservation = run.reserved(attempt)?;
     let charged = run.charged(attempt)?;
-    let basis = if matches!(get(usage, "priced_total_usd"), Value::Null) {
+    let basis = if matches!(run_cell::cap_charge(record), Value::Null) {
         "the whole reservation, or the captured usage when that is higher, since the usage total is unknown"
+    } else if matches!(get(usage, "priced_total_usd"), Value::Null) {
+        "the Claude compaction upper bound in cost_bounds_usd.high"
     } else {
         "the priced total the filed record carries"
     };
@@ -2723,15 +2729,30 @@ fn reconcile(queue: &Queue, run: &Run, attempt: &str, ruling: &str) -> Q<()> {
         ),
     ]);
     fs::create_dir_all(deviation.parent().unwrap_or(&run.dir)).map_err(os_failure(&run.dir))?;
-    match OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&deviation)
-    {
-        Ok(mut handle) => handle
-            .write_all(indented(&row).as_bytes())
-            .map_err(os_failure(&deviation))?,
-        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+    let staged = deviation.with_extension(crate::evidence::random_name("partial-"));
+    write(&staged, &row)?;
+    let published = fs::hard_link(&staged, &deviation);
+    fs::remove_file(&staged).map_err(os_failure(&staged))?;
+    match published {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+            let mut existing = read_json(&deviation).map_err(|error| {
+                Failure::Blocked(vec![format!(
+                    "cannot verify {}: {error:?}",
+                    deviation.display()
+                )])
+            })?;
+            if get(&existing, "recorded_at").as_str().is_none() {
+                return blocked(format!("{} has no recorded_at", deviation.display()));
+            }
+            put(&mut existing, "recorded_at", text(&now));
+            if !existing.py_eq(&row) {
+                return blocked(format!(
+                    "{} does not match this reconciliation",
+                    deviation.display()
+                ));
+            }
+        }
         Err(error) => return Err(os_failure(&deviation)(error)),
     }
     let line = object(vec![
@@ -3152,14 +3173,27 @@ fn launch(
             ("output", text(&output)),
         ],
     )?;
-    let kept = match (&filed, &attempt) {
-        (Some(_), Some(attempt)) if queue.keep_incomplete_usage.is_some() => {
-            awaits_reconcile(&after, attempt)?
-        }
-        _ => false,
-    };
     match (filed, attempt) {
-        (Some(filed), Some(attempt)) if code == 0 || kept => Ok((attempt, filed)),
+        (Some(filed), Some(attempt))
+            if queue.keep_incomplete_usage.is_some()
+                && awaits_reconcile(&after, &attempt)?
+                && !crate::prune_workspace::awaits_ruling(&filed)
+                && !pruned(&after.work.join(&attempt))? =>
+        {
+            let assessed = assess(queue, &session.launcher, true, effects)?;
+            if !assessed.blocked.is_empty() {
+                return Err(Failure::Blocked(assessed.blocked));
+            }
+            let current = Run::open(&run.dir, &run.work)?;
+            if !current.reconciled(&attempt) || !pruned(&current.work.join(&attempt))? {
+                return blocked(format!(
+                    "{}/{attempt}: reconciliation or cleanup incomplete",
+                    run.id
+                ));
+            }
+            Ok((attempt, filed))
+        }
+        (Some(filed), Some(attempt)) if code == 0 => Ok((attempt, filed)),
         (filed, _) => blocked(format!(
             "{}: run-cell exit {code}{} ({launch_id}): {}",
             run.id,

@@ -65,6 +65,7 @@ struct Fixture {
     state: PathBuf,
     real_proc: bool,
     clock: Cell<f64>,
+    meter_delay: Cell<f64>,
     uid: Cell<u32>,
     meters: RefCell<Result<Value, (String, bool)>>,
     /// Marks an unreadable reading as one the endpoint may answer later (HTTP 429 or 5xx).
@@ -131,6 +132,7 @@ impl Fixture {
                 r#"{"at": "2027-01-15T08:00:00Z", "claude": {"five_hour": {"utilization": 10}}}"#,
             ))),
             transient: Cell::new(false),
+            meter_delay: Cell::new(0.0),
             cleanup_refusal: RefCell::new(None),
             runner: RefCell::new(Some(vec!["/bin/sh".to_string(), display(&script)])),
             base,
@@ -263,7 +265,11 @@ impl Fixture {
             }
         };
         let meters = |_: &[Pinned], _: &[(String, String)]| match &*self.meters.borrow() {
-            Ok(usage) => Ok(usage.clone()),
+            Ok(usage) => {
+                self.clock
+                    .set(self.clock.get() + self.meter_delay.replace(0.0));
+                Ok(usage.clone())
+            }
             Err((message, sign_in)) => Err(Unreadable {
                 message: message.clone(),
                 sign_in: *sign_in,
@@ -969,8 +975,7 @@ fn incomplete_usage_stops_the_queue_by_default_and_keep_and_continue_reconciles_
     );
 }
 
-#[test]
-fn keep_and_continue_keeps_a_priced_upper_bound_the_filing_recorded() {
+fn keeping_usage() -> Fixture {
     let fx = fake();
     let mut spec = fx.spec();
     put(
@@ -980,7 +985,150 @@ fn keep_and_continue_keeps_a_priced_upper_bound_the_filing_recorded() {
     );
     put(&mut spec, "incomplete_usage_ruling", text(RULING));
     fx.write_queue(&spec);
-    fx.touch("metering", "priced:2.5");
+    fx
+}
+
+#[test]
+fn the_launch_buffer_includes_time_spent_retrying_the_meter() {
+    let fx = fake();
+    fx.meter_delay.set(120.0);
+    *fx.meters.borrow_mut() = Ok(claude_meters(10.0, START + 31.0 * 60.0));
+    assert_eq!(fx.run(Some(1)), 0);
+    assert!(fx.launched().is_empty());
+    assert!(
+        get(&fx.events().pop().expect("stop"), "stopped")
+            .py_str()
+            .contains("sign-in")
+    );
+}
+
+#[test]
+fn an_expired_sign_in_waits_through_a_failed_poll_until_external_renewal() {
+    let fx = fake();
+    let credentials = fx.base.join("home/.claude/.credentials.json");
+    let renew = |expiry: f64| {
+        save(
+            &credentials,
+            &json(&format!(
+                r#"{{"claudeAiOauth": {{"expiresAt": {}}}}}"#,
+                expiry * 1000.0
+            )),
+        )
+    };
+    renew(START + 60.0);
+    *fx.meters.borrow_mut() = Ok(claude_meters(10.0, START + 60.0));
+    assert_eq!(
+        run_waiting(&fx, |minute| {
+            if minute == 1 {
+                *fx.meters.borrow_mut() = Err(("HTTP Error 401: Unauthorized".into(), false));
+            } else if minute == 20 {
+                renew(START + 86400.0);
+                *fx.meters.borrow_mut() = Ok(claude_meters(10.0, START + 86400.0));
+            }
+            assert!(minute <= 30);
+        }),
+        0
+    );
+    assert_eq!(waits_named(&fx, "waiting-for-signin").len(), 2);
+    assert_eq!(fx.launched().len(), 4);
+    let fresh = fake();
+    save(
+        &fresh.base.join("home/.claude/.credentials.json"),
+        &read_json(&credentials).expect("credentials"),
+    );
+    *fresh.meters.borrow_mut() = Err(("HTTP Error 401: Unauthorized".into(), false));
+    fresh.assert_blocked(run_waiting(&fresh, |_| panic!("unexpected wait")), "401");
+}
+
+#[test]
+fn the_last_launch_reconciles_and_prunes_before_returning() {
+    let fx = keeping_usage();
+    fx.touch("metering", "0.8");
+    assert_eq!(fx.run(Some(1)), 0);
+    assert!(fx.open(RUN_A).reconciled("att-001"));
+    assert!(
+        fx.run_dir(RUN_A)
+            .join("deviations/incomplete-usage-reconcile.att-001.v1.json")
+            .is_file()
+    );
+    assert!(
+        fx.work(RUN_A)
+            .join("att-001/workspace-pruned.json")
+            .is_file()
+    );
+
+    let fx = keeping_usage();
+    fx.touch("metering", "0.8");
+    *fx.cleanup_refusal.borrow_mut() = Some("cleanup refused".into());
+    fx.assert_blocked(fx.run(Some(1)), "cleanup refused");
+}
+
+#[test]
+fn a_replacement_reconciles_and_prunes_before_returning() {
+    let fx = keeping_usage();
+    fx.touch("disposition", "stopped: harness");
+    fx.assert_blocked(fx.run(None), "save a diagnosis");
+    fx.diagnose(RUN_A, "att-001", "harness-stop");
+    fx.touch("metering", "0.8");
+    assert_eq!(fx.replace(RUN_A, "att-001"), 0);
+    assert!(fx.open(RUN_A).reconciled("att-002"));
+    assert!(
+        fx.work(RUN_A)
+            .join("att-002/workspace-pruned.json")
+            .is_file()
+    );
+}
+
+#[test]
+fn a_truncated_deviation_blocks_reconciliation_and_pruning() {
+    let fx = keeping_usage();
+    let path = fx
+        .run_dir(RUN_A)
+        .join("deviations/incomplete-usage-reconcile.att-001.v1.json");
+    fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+    fs::write(&path, "{").expect("write");
+    fx.touch("metering", "0.8");
+    fx.assert_blocked(fx.run(None), "incomplete-usage-reconcile");
+    assert!(!fx.open(RUN_A).reconciled("att-001"));
+    assert!(fx.work(RUN_A).join("att-001/clone").exists());
+    assert_eq!(fs::read_to_string(path).expect("deviation"), "{");
+}
+
+#[test]
+fn recovery_reuses_only_a_matching_deviation() {
+    let fx = keeping_usage();
+    fx.touch("metering", "0.8");
+    *fx.cleanup_refusal.borrow_mut() = Some("cleanup refused".into());
+    fx.assert_blocked(fx.run(Some(1)), "cleanup refused");
+    *fx.cleanup_refusal.borrow_mut() = None;
+    let run = fx.run_dir(RUN_A);
+    let path = run.join("deviations/incomplete-usage-reconcile.att-001.v1.json");
+    let original = read_json(&path).expect("deviation");
+    fs::remove_file(run.join("charges.jsonl")).expect("simulate interruption before append");
+    let mut changed = original.clone();
+    put(&mut changed, "ruling", text("different ruling"));
+    save(&path, &changed);
+    fx.assert_blocked(fx.recover(), "does not match");
+    assert!(!fx.open(RUN_A).reconciled("att-001"));
+    save(&path, &original);
+    assert_eq!(fx.recover(), 0);
+    assert!(fx.open(RUN_A).reconciled("att-001"));
+    assert!(read_json(&path).expect("deviation").py_eq(&original));
+}
+
+#[test]
+fn an_over_budget_compaction_bound_cannot_be_reconciled() {
+    let fx = keeping_usage();
+    fx.touch("metering", "compact:6.5");
+    fx.assert_blocked(fx.run(None), "run-cell exit 2");
+    fx.assert_blocked(fx.run(None), "att-001 used more than was reserved");
+    assert!(!fx.open(RUN_A).reconciled("att-001"));
+}
+
+#[test]
+fn keep_and_continue_keeps_the_compaction_bound_the_filing_recorded() {
+    let fx = keeping_usage();
+    fx.touch("metering", "compact:3.5");
     assert_eq!(fx.run(None), 0, "{:?}", fx.events());
     assert_eq!(fx.launched().len(), 4);
     let deviation = read_json(
@@ -989,7 +1137,12 @@ fn keep_and_continue_keeps_a_priced_upper_bound_the_filing_recorded() {
     )
     .expect("deviation");
     let accounting = get(&deviation, "accounting");
-    assert_eq!(get(accounting, "charge_kept_usd").py_str(), "2.5");
+    assert_eq!(get(accounting, "charge_kept_usd").py_str(), "3.5");
+    assert!(
+        get(accounting, "charge_basis")
+            .py_str()
+            .contains("cost_bounds_usd.high")
+    );
     assert_eq!(get(accounting, "reservation_usd").py_str(), "5.0");
     let report = fx.with(&no_wait, |effects| {
         report(
@@ -999,24 +1152,18 @@ fn keep_and_continue_keeps_a_priced_upper_bound_the_filing_recorded() {
         )
         .expect("report")
     });
+    let spent = get(get(&report, "spend_usd"), "claude");
+    assert_eq!(get(spent, "unknown_attempts").py_str(), "0");
     assert_eq!(
-        get(get(get(&report, "spend_usd"), "claude"), "attempts").py_str(),
-        "5.5",
-        "the bounded 2.5 and three reviews at 1.0"
+        get(spent, "attempts").py_str(),
+        "6.5",
+        "the bounded 3.5 and three reviews at 1.0"
     );
 }
 
 #[test]
 fn keep_and_continue_leaves_incomplete_usage_beyond_the_reservation_to_a_person() {
-    let fx = fake();
-    let mut spec = fx.spec();
-    put(
-        &mut spec,
-        "incomplete_usage_policy",
-        text("keep-and-continue"),
-    );
-    put(&mut spec, "incomplete_usage_ruling", text(RULING));
-    fx.write_queue(&spec);
+    let fx = keeping_usage();
     fx.touch("metering", "6.5");
     fx.assert_blocked(fx.run(None), "run-cell exit 2");
     fx.assert_blocked(fx.run(None), "att-001 used more than was reserved");

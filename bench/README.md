@@ -343,12 +343,11 @@ the queue waits at a stop instead of ending. It logs a `waiting` event with the 
 It also waits on a usage endpoint that still answers HTTP 429 or 5xx after the meter read's four
 retries. `sign_in_renewal_command` runs during a sign-in wait, and only while no attempt is in
 flight. With `incomplete_usage_policy: "keep-and-continue"` and `incomplete_usage_ruling`, the
-queue applies that ruling itself to a valid review whose metering is not complete and whose
-priced total, or captured usage when it has none, stays within the reservation. It writes the
-deviation and a `"usd": 0` charge line that reconciles the attempt. The attempt keeps the charge
-its filed record carries: its priced total, such as an upper bound, or else the whole
-reservation. Then the queue goes on. The default `"stop"`
-leaves the attempt for a person.
+queue reconciles a valid review with incomplete metering if its charge fits the reservation.
+For a `claude-compaction` estimate it uses `cost_bounds_usd.high`. Other unpriced attempts
+keep the full reservation. The queue writes the deviation and a `"usd": 0` charge line,
+then verifies cleanup before continuing or returning success. The default `"stop"` leaves
+the attempt for a person.
 
 A client pin may list `companions`, the files a client installs beside its executable, such as
 Codex CLI's `codex-code-mode-host` and `../codex-path/rg`. Each entry maps a path relative to the
