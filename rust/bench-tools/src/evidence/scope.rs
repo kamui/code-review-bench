@@ -31,6 +31,45 @@ fn collect_pins(value: &Value, paths: &mut HashSet<String>) {
     }
 }
 
+fn calibration_searches(root: &PyPath, paths: &mut HashSet<String>) -> Result<()> {
+    use crate::ruling::{Repo, dossier, record, summary};
+    let repo = Repo::new(root.as_bytes());
+    let records = summary::rglob(&repo.join("docs/research"), "*.before.json")
+        .map_err(|error| super::violation(error.describe()))?;
+    let mut dossiers = HashSet::new();
+    for file in records {
+        let before = record::read_before(&repo, &file)
+            .map_err(|error| super::violation(error.describe()))?;
+        let row = object(&before)?;
+        if row.get("decision_type").and_then(Value::as_str) == Some("candidate")
+            && matches!(row.get("reconstructed"), Some(Value::Bool(false)))
+            && let Some(Value::Str(directory)) = row.get("dossier")
+        {
+            dossiers.insert(directory.clone());
+        }
+    }
+    for directory in dossiers {
+        let entries = dossier::entries(&repo, &super::confined(root, &directory)?);
+        for entry in entries.items {
+            let Some(searches) = object(&entry)?
+                .get("promise")
+                .and_then(Value::as_object)
+                .and_then(|promise| promise.get("searched"))
+                .and_then(Value::as_object)
+            else {
+                continue;
+            };
+            for (_, search) in searches.iter() {
+                if let Some(Value::Str(saved)) = search.as_object().and_then(|row| row.get("saved"))
+                {
+                    paths.insert(format!("{directory}/{saved}"));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 fn consumer_paths(root: &PyPath, scope: Scope) -> Result<HashSet<String>> {
     let mut paths = HashSet::new();
     let current = root.join(crate::current_grading::CURRENT.as_bytes());
@@ -61,6 +100,7 @@ fn consumer_paths(root: &PyPath, scope: Scope) -> Result<HashSet<String>> {
             }
         }
         paths.extend(calibration);
+        calibration_searches(root, &mut paths)?;
         if import.is_file() {
             collect_pins(&read(&import)?, &mut paths);
         }
@@ -145,4 +185,34 @@ pub fn fetch(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn verification_follows_saved_searches_in_refreshed_candidate_dossiers() {
+        let root = super::super::TempDir::new(&super::super::system_temp(), "scope-").unwrap();
+        let directory = root.path.to_path_buf().join("docs/research/example");
+        std::fs::create_dir_all(&directory).unwrap();
+        std::fs::write(directory.join("ruling.before.json"), r#"{"decision_type":"candidate","reconstructed":false,"dossier":"docs/research/example"}"#).unwrap();
+        std::fs::write(
+            directory.join("summary.json"),
+            r#"[{"kind":"candidate","group":"N1"}]"#,
+        )
+        .unwrap();
+        std::fs::write(directory.join("refresh.json"), r#"[{"group":"N1","promise":{"searched":{"change":{"saved":"upstream/change.json"}}}}]"#).unwrap();
+        let saved = "docs/research/example/upstream/change.json";
+        assert!(
+            consumer_paths(&root.path, Scope::Verify)
+                .unwrap()
+                .contains(saved)
+        );
+        assert!(
+            !consumer_paths(&root.path, Scope::Explorer)
+                .unwrap()
+                .contains(saved)
+        );
+    }
 }

@@ -51,7 +51,7 @@ pub fn parent(path: &str) -> &str {
 
 /// `sorted(root.rglob(name pattern))`: every entry whose name matches, in subdirectories too but not through
 /// symbolic links, in `PurePosixPath` order.
-fn rglob(directory: &PyPath, pattern: &str) -> Py<Vec<PyPath>> {
+pub(crate) fn rglob(directory: &PyPath, pattern: &str) -> Py<Vec<PyPath>> {
     let pattern: Vec<u32> = pattern.chars().map(u32::from).collect();
     let mut found = Vec::new();
     let mut pending = vec![directory.clone()];
