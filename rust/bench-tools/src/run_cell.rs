@@ -724,23 +724,28 @@ impl Run {
         Ok(over)
     }
 
+    /// Spend counts the priced total or compaction bound. Other unpriced attempts keep at least the reservation.
+    pub(crate) fn charged(&self, attempt: &str) -> R<f64> {
+        let record = self.filed.get(attempt).unwrap_or(&Value::Null);
+        let usage = get(record, "usage");
+        let priced = cap_charge(record);
+        if !matches!(priced, Value::Null) {
+            return required_number(priced, "priced_total_usd");
+        }
+        // A reservation is not a billing ceiling: captured usage above it was still spent.
+        let low = get(get(usage, "cost_bounds_usd"), "low");
+        let low = if low.truthy() {
+            required_number(low, "cost_bounds_usd.low")?
+        } else {
+            0.0
+        };
+        Ok(self.reserved(attempt)?.max(low))
+    }
+
     pub(crate) fn spend(&self) -> R<Spend> {
         let mut attempts = 0.0;
-        for (attempt, record) in &self.filed {
-            let usage = get(record, "usage");
-            let priced = cap_charge(record);
-            attempts += if matches!(priced, Value::Null) {
-                // A reservation is not a billing ceiling: captured usage above it was still spent.
-                let low = get(get(usage, "cost_bounds_usd"), "low");
-                let low = if low.truthy() {
-                    required_number(low, "cost_bounds_usd.low")?
-                } else {
-                    0.0
-                };
-                self.reserved(attempt)?.max(low)
-            } else {
-                required_number(priced, "priced_total_usd")?
-            };
+        for attempt in self.filed.keys() {
+            attempts += self.charged(attempt)?;
         }
         let mut reserved = 0.0;
         for attempt in self.in_flight() {

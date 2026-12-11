@@ -41,10 +41,11 @@
 //!   of any run is in flight, since a renewal invalidates the credentials a running reviewer copied. Only its exit code
 //!   is recorded.
 //! - `incomplete_usage_policy: "keep-and-continue"`, with `incomplete_usage_ruling` naming the owner's ruling, applies
-//!   that ruling to a valid attempt whose usage total is unknown and whose captured usage stays within its
-//!   reservation. The queue writes `deviations/incomplete-usage-reconcile.<attempt>.v1.json` and a 0-dollar
-//!   `charges.jsonl` line that reconciles the attempt, so the run still counts the whole reservation. It then prunes
-//!   the workspace and goes on. The default, `"stop"`, leaves the attempt for a person.
+//!   that ruling to a valid attempt whose metering is not complete and whose priced total, or captured usage when it
+//!   has none, stays within its reservation. The queue writes `deviations/incomplete-usage-reconcile.<attempt>.v1.json`
+//!   and a 0-dollar `charges.jsonl` line that reconciles the attempt. The run then counts the charge the filed record
+//!   carries, as before: its priced total, such as an upper bound, or else the whole reservation. The queue then
+//!   prunes the workspace and goes on. The default, `"stop"`, leaves the attempt for a person.
 //!
 //! A client pin may also list `companions`, the files a client installs beside its executable, each as its path
 //! relative to the executable's directory and its SHA-256. A file the pin does not list is not checked.
@@ -2616,29 +2617,41 @@ fn settle(
     Ok(action.to_string())
 }
 
-/// A valid attempt whose usage total is unknown, which no charge line reconciles yet, and whose captured usage
-/// stays within its reservation: the one case `incomplete_usage_policy: keep-and-continue` reconciles.
+/// A valid attempt whose metering is not complete, which no charge line reconciles yet, and whose priced total, or
+/// captured usage when it has none, stays within its reservation: the one case `incomplete_usage_policy:
+/// keep-and-continue` reconciles.
 fn awaits_reconcile(run: &Run, attempt: &str) -> Q<bool> {
     let Some(record) = run.filed.get(attempt) else {
         return Ok(false);
     };
     let usage = get(record, "usage");
-    let low = number(get(get(usage, "cost_bounds_usd"), "low")).unwrap_or(0.0);
+    let observed = [
+        get(usage, "priced_total_usd"),
+        get(get(usage, "cost_bounds_usd"), "low"),
+    ]
+    .into_iter()
+    .find_map(number)
+    .unwrap_or(0.0);
     Ok(is_valid(record)
         && get(usage, "metering_status").as_str() != Some("complete")
-        && matches!(get(usage, "priced_total_usd"), Value::Null)
         && !run.reconciled(attempt)
-        && low <= run.reserved(attempt)? + 1e-9)
+        && observed <= run.reserved(attempt)? + 1e-9)
 }
 
-/// Reconcile such an attempt at its whole reservation, under the owner's ruling the queue file names: a deviation that
-/// records why, and a `charges.jsonl` line of 0 dollars, so the run goes on counting the reservation. The attempt
-/// record is not touched.
+/// Reconcile such an attempt at the charge its filed record carries, under the owner's ruling the queue file names:
+/// a deviation that records why, and a `charges.jsonl` line of 0 dollars, so the run goes on counting that charge.
+/// The attempt record is not touched.
 fn reconcile(queue: &Queue, run: &Run, attempt: &str, ruling: &str) -> Q<()> {
     let record_path = run.dir.join("attempts").join(attempt).join("attempt.json");
     let record = &run.filed[attempt];
     let usage = get(record, "usage");
     let reservation = run.reserved(attempt)?;
+    let charged = run.charged(attempt)?;
+    let basis = if matches!(get(usage, "priced_total_usd"), Value::Null) {
+        "the whole reservation, or the captured usage when that is higher, since the usage total is unknown"
+    } else {
+        "the priced total the filed record carries"
+    };
     let name = format!("incomplete-usage-reconcile.{attempt}.v1.json");
     let deviation = run.dir.join("deviations").join(&name);
     let now = utc_now();
@@ -2658,20 +2671,23 @@ fn reconcile(queue: &Queue, run: &Run, attempt: &str, ruling: &str) -> Q<()> {
         (
             "reason",
             text(&format!(
-                "{attempt} filed as valid completed, but its usage capture is not proven complete, so its usage total \
-                 is unknown (metering_status {}).",
-                get(usage, "metering_status").py_repr()
+                "{attempt} filed as valid completed, but its usage capture is not proven complete (metering_status \
+                 {}, priced_total_usd {}).",
+                get(usage, "metering_status").py_repr(),
+                get(usage, "priced_total_usd").py_repr()
             )),
         ),
         (
             "accounting",
             object(vec![
-                ("priced_total_usd", Value::Null),
+                ("priced_total_usd", get(usage, "priced_total_usd").clone()),
                 (
                     "captured_lower_bound_usd",
                     get(get(usage, "cost_bounds_usd"), "low").clone(),
                 ),
-                ("reservation_kept_usd", Value::Float(reservation)),
+                ("reservation_usd", Value::Float(reservation)),
+                ("charge_kept_usd", Value::Float(charged)),
+                ("charge_basis", text(basis)),
                 (
                     "charge_line",
                     text(&format!("charges.jsonl, usd 0, reconciles {attempt}")),
@@ -2679,8 +2695,8 @@ fn reconcile(queue: &Queue, run: &Run, attempt: &str, ruling: &str) -> Q<()> {
                 (
                     "note",
                     text(
-                        "The attempt record is unchanged. With usd 0 the run keeps counting the attempt at its whole \
-                         reservation, as bench/README.md sets for a valid review whose usage total is unknown.",
+                        "The attempt record is unchanged. With usd 0 the run keeps counting the attempt at \
+                         charge_kept_usd, the same charge as before the reconcile.",
                     ),
                 ),
             ]),
@@ -2723,7 +2739,7 @@ fn reconcile(queue: &Queue, run: &Run, attempt: &str, ruling: &str) -> Q<()> {
         (
             "step",
             text(&format!(
-                "reconcile {attempt}: valid review with incomplete usage; reservation stands"
+                "reconcile {attempt}: valid review with incomplete usage; its charge stands"
             )),
         ),
         ("usd", int(0)),
@@ -2739,7 +2755,7 @@ fn reconcile(queue: &Queue, run: &Run, attempt: &str, ruling: &str) -> Q<()> {
         vec![
             ("reconciled", text(attempt)),
             ("run", text(&run.id)),
-            ("reservation_kept_usd", Value::Float(reservation)),
+            ("charge_kept_usd", Value::Float(charged)),
             ("deviation", text(&name)),
         ],
     )

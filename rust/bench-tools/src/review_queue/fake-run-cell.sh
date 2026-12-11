@@ -34,9 +34,11 @@ file() {
   fi
   mkdir -p "$run/attempts/$1"
   usage="{\"priced_total_usd\": $3}"
-  if [ -n "${4:-}" ]; then
-    usage="{\"priced_total_usd\": null, \"metering_status\": \"incomplete\", \"cost_bounds_usd\": {\"low\": $4}}"
-  fi
+  case ${4:-} in
+  '') ;;
+  priced:*) usage="{\"priced_total_usd\": ${4#priced:}, \"metering_status\": \"bounded\"}" ;;
+  *) usage="{\"priced_total_usd\": null, \"metering_status\": \"incomplete\", \"cost_bounds_usd\": {\"low\": $4}}" ;;
+  esac
   printf '{"cell": %s, "disposition": "%s", "predecessor": %s, "usage": %s}' \
     "$(cat "$work/$1/cell.txt")" "$2" "$(cat "$work/$1/predecessor.txt")" "$usage" > "$run/attempts/$1/attempt.json"
   printf '%s\n' "$1" >> "$root/filed.log"

@@ -236,7 +236,9 @@ impl Fixture {
         let record = read_json(&attempt.join("attempt.json")).expect("record");
         let id = attempt.file_name().expect("a name").to_string_lossy();
         let charges = fs::read_to_string(attempt.join("../../charges.jsonl")).unwrap_or_default();
-        if get(get(&record, "usage"), "metering_status").py_str() == "incomplete"
+        let metering = get(get(&record, "usage"), "metering_status");
+        if metering.truthy()
+            && metering.py_str() != "complete"
             && !charges.contains(&format!("\"reconciles\": \"{id}\""))
         {
             return Err(prune_workspace::Failure::Refused(
@@ -942,7 +944,7 @@ fn incomplete_usage_stops_the_queue_by_default_and_keep_and_continue_reconciles_
     .expect("deviation");
     assert_eq!(get(&deviation, "ruling").py_str(), RULING);
     assert_eq!(
-        get(get(&deviation, "accounting"), "reservation_kept_usd").py_str(),
+        get(get(&deviation, "accounting"), "charge_kept_usd").py_str(),
         "5.0"
     );
     let reconciled = fs::read_to_string(fx.run_dir(RUN_A).join("attempts/att-001/attempt.json"))
@@ -964,6 +966,43 @@ fn incomplete_usage_stops_the_queue_by_default_and_keep_and_continue_reconciles_
         get(spent, "attempts").py_str(),
         "12.0",
         "each run's att-001 counts at its 5.0 reservation, each att-002 at 1.0"
+    );
+}
+
+#[test]
+fn keep_and_continue_keeps_a_priced_upper_bound_the_filing_recorded() {
+    let fx = fake();
+    let mut spec = fx.spec();
+    put(
+        &mut spec,
+        "incomplete_usage_policy",
+        text("keep-and-continue"),
+    );
+    put(&mut spec, "incomplete_usage_ruling", text(RULING));
+    fx.write_queue(&spec);
+    fx.touch("metering", "priced:2.5");
+    assert_eq!(fx.run(None), 0, "{:?}", fx.events());
+    assert_eq!(fx.launched().len(), 4);
+    let deviation = read_json(
+        &fx.run_dir(RUN_A)
+            .join("deviations/incomplete-usage-reconcile.att-001.v1.json"),
+    )
+    .expect("deviation");
+    let accounting = get(&deviation, "accounting");
+    assert_eq!(get(accounting, "charge_kept_usd").py_str(), "2.5");
+    assert_eq!(get(accounting, "reservation_usd").py_str(), "5.0");
+    let report = fx.with(&no_wait, |effects| {
+        report(
+            &Queue::open(&fx.queue, effects).expect("queue"),
+            START,
+            effects,
+        )
+        .expect("report")
+    });
+    assert_eq!(
+        get(get(get(&report, "spend_usd"), "claude"), "attempts").py_str(),
+        "5.5",
+        "the bounded 2.5 and three reviews at 1.0"
     );
 }
 
