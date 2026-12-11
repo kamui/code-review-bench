@@ -1773,8 +1773,8 @@ fn a_changed_authorization_during_sign_in_prevents_reservation() {
     }
     assert_eq!(bench.run(), Ok(2));
     assert!(reason(&bench).contains("authorization changed before reservation"));
-    assert!(bench.reservations().is_empty());
-    assert!(bench.dispatched().is_empty());
+    assert_eq!(bench.reservations(), [] as [PathBuf; 0]);
+    assert_eq!(bench.dispatched(), [] as [String; 0]);
 }
 
 #[test]
@@ -1788,6 +1788,6 @@ fn a_short_sign_in_wait_stops_at_the_deadline_even_if_renewed() {
     }
     assert_eq!(bench.run(), Ok(4));
     assert_eq!(bench.fake.now() - now, 60.0);
-    assert!(bench.reservations().is_empty());
-    assert!(bench.dispatched().is_empty());
+    assert_eq!(bench.reservations(), [] as [PathBuf; 0]);
+    assert_eq!(bench.dispatched(), [] as [String; 0]);
 }
