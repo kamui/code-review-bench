@@ -1620,11 +1620,10 @@ fn truncated_child_repaired_from_its_receipt_files_the_receipt_output_and_where_
     );
 }
 
-#[test]
-fn unfinished_request_the_session_totals_pin_files_their_output_and_where_it_came_from() {
-    let f = Fixture::new("session-repaired");
+fn session_repair_attempt(f: &Fixture, request: Option<&str>) -> PathBuf {
     let attempt = f.attempt("att-001", Harness::Claude, Some(0));
     let unfinished = Reply {
+        request,
         stop_reason: None,
         output: 20,
         ..Reply::default()
@@ -1645,6 +1644,24 @@ fn unfinished_request_the_session_totals_pin_files_their_output_and_where_it_cam
         &attempt.join("home/.claude/projects/p/s1.jsonl"),
         session_totals(2),
     );
+    attempt
+}
+
+#[test]
+fn an_unnamed_request_cannot_be_completed_from_session_totals() {
+    let f = Fixture::new("session-unnamed");
+    let attempt = session_repair_attempt(&f, None);
+    let missing_output_cost = (50.0 - 20.0) * 10.0 / 1e6;
+    assert_unknown_total(
+        &f.filed(&attempt, Harness::Claude),
+        Some(2.0 * captured() - missing_output_cost),
+    );
+}
+
+#[test]
+fn unfinished_request_the_session_totals_pin_files_their_output_and_where_it_came_from() {
+    let f = Fixture::new("session-repaired");
+    let attempt = session_repair_attempt(&f, Some("r1"));
     assert_complete(&f.filed(&attempt, Harness::Claude), 2.0 * captured());
     let rows: Vec<String> = f
         .requests(&attempt)

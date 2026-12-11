@@ -15,10 +15,10 @@
 //! request's last line; its parent's completion receipt then holds that request's usage. The receipt replaces the
 //! partial output count only when it is the agent's sole completed receipt for one request, its input counts and text
 //! match the final request, and the transcript records nothing after that request. The client can also skip the last
-//! line of a request in the middle of a transcript, and no receipt covers that request. When a model has exactly one
-//! unfinished request left, its input, cache-write and cache-read sums equal the session's, and the session records
-//! more output, the extra output tokens are that request's. The repaired sums are then checked against the last
-//! `cost-state` record of each session, per model and token category.
+//! line of a request in the middle of a transcript, and no receipt covers that request. Only one session may supply
+//! totals for this repair, and the model's sole unfinished request needs an ID so filing can identify its row.
+//! If the model's input and cache counts match, that request gets the session's extra output.
+//! The meter checks the repaired sums against each session's last `cost-state` record by model and token category.
 //!
 //! A context compaction is a billed request the client counts in the session totals but writes to no transcript, so
 //! the sums of a session with a `compact_boundary` record fall short of its totals and stay incomplete.
@@ -744,7 +744,7 @@ struct Repair {
 /// An unfinished request whose output the session totals determine.
 struct SessionRepair {
     transcript: Vec<u8>,
-    request: Option<String>,
+    request: String,
     model: String,
     from: u64,
     to: u64,
@@ -817,7 +817,9 @@ fn reconcile(transcripts: &mut [Transcript], records: &Records) -> Result<Comple
         }
     }
     let totals = session_totals(records)?;
-    if let Some(totals) = &totals {
+    if records.sessions.len() == 1
+        && let Some(totals) = &totals
+    {
         found.session_repairs = repair_from_session(transcripts, totals)?;
     }
     let mut metered = BTreeMap::new();
@@ -976,10 +978,13 @@ fn repair_from_session(
         let (Some((path, request)), None) = (unfinished.next(), unfinished.next()) else {
             continue;
         };
+        let Some(id) = &request.id else {
+            continue;
+        };
         let to = checked_sum(request.output, session[3] - ours[3])?;
         repairs.push(SessionRepair {
             transcript: path.clone(),
-            request: request.id.clone(),
+            request: id.clone(),
             model: model.clone(),
             from: request.output,
             to,
@@ -1136,7 +1141,7 @@ impl Completeness {
                     .map(|repair| {
                         object(vec![
                             ("transcript", path(&repair.transcript)),
-                            ("request", request(&repair.request)),
+                            ("request", Value::Str(repair.request.clone())),
                             ("model", Value::Str(repair.model.clone())),
                             ("output_from", int(repair.from)),
                             ("output_to", int(repair.to)),

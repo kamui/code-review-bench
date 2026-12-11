@@ -181,8 +181,12 @@ fn receipt(input: u64, output: u64, text: &str) -> String {
 }
 
 fn session(input: u64, output: u64) -> String {
+    session_with_reads("s", input, output, 0)
+}
+
+fn session_with_reads(id: &str, input: u64, output: u64, read: u64) -> String {
     format!(
-        r#"{{"type":"cost-state","sessionId":"s","modelUsage":{{"m":{{"inputTokens":{input},"outputTokens":{output},"cacheReadInputTokens":0,"cacheCreationInputTokens":0}}}}}}"#
+        r#"{{"type":"cost-state","sessionId":"{id}","modelUsage":{{"m":{{"inputTokens":{input},"outputTokens":{output},"cacheReadInputTokens":{read},"cacheCreationInputTokens":0}}}}}}"#
     )
 }
 
@@ -326,6 +330,38 @@ fn the_session_totals_complete_a_sole_unfinished_request_in_the_middle_of_a_tran
     assert_eq!(session_repairs(&data), [("r1".to_string(), 3, 16)]);
     assert_eq!(int(at(&data, &["total", "output"])), 20);
     assert_eq!(int(at(&data, &["total", "turns"])), 2);
+}
+
+#[test]
+fn pooled_sessions_cannot_complete_another_sessions_unfinished_request() {
+    for cache in [0, 10] {
+        let case = Case::new("pooled-sessions");
+        let a = case.write(
+            "a.jsonl",
+            &[
+                assistant("r1", 10, 3, None, "a"),
+                priced_request("r2", "m", 5, cache, 4),
+                session(15, 7),
+            ],
+        );
+        let b = case.write(
+            "b.jsonl",
+            &[
+                assistant("r3", 5, 4, Some("end_turn"), "c"),
+                session_with_reads("other", 5, 17, cache),
+            ],
+        );
+        let data = meter(&[a, b], &[]);
+        assert!(!complete(&data));
+        assert_eq!(session_repairs(&data), []);
+        assert_eq!(int(at(&data, &["total", "output"])), 11);
+        let unfinished = at(&data, &["completeness", "unfinalized"])
+            .as_array()
+            .unwrap();
+        assert_eq!(at(&unfinished[0], &["request"]).as_str(), Some("r1"));
+        let gaps = at(&data, &["completeness", "gaps"]).as_array().unwrap();
+        assert_eq!(int(at(&gaps[0], &["gap"])), 13);
+    }
 }
 
 #[test]
