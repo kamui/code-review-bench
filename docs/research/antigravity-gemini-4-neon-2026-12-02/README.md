@@ -90,7 +90,7 @@ Reference comparison from `2026-11-20-thermo-nuclear-review-claude-fable-5-2` (4
 
 ## Quota stop raised, 2026-12-11
 
-The v1 queue (`queue.thermo-neon.v1.json`) stopped launching at 04:46 UTC on 2026-12-09, with weekly Gemini usage at 43% and 26 of the 48 reviews valid. One review used about 1.5 points of the weekly window. On 2026-12-11 the owner allowed the run to use all of that week's Gemini quota, so `queue.thermo-neon.v2.json` (queue `2026-12-11-antigravity-neon-thermo-v2`) runs the remaining cells with `quota_stop_percent` at 97, which leaves room for the last review to finish. The frozen run, its caps and its 5-hour stop are unchanged; only the queue file and its `queue_id` differ.
+The v1 queue (`queue.thermo-neon.v1.json`) stopped launching at 13:39 UTC on 2026-12-08, after att-028 finished, with weekly Gemini usage at 43% and 26 of the 48 reviews valid. One review used about 1.5 points of the weekly window. On 2026-12-11 the owner allowed the run to use all of that week's Gemini quota, so `queue.thermo-neon.v2.json` (queue `2026-12-11-antigravity-neon-thermo-v2`) runs the remaining cells with `quota_stop_percent` at 97, which leaves room for the last review to finish. The frozen run, its caps and its 5-hour stop are unchanged; only the queue file and its `queue_id` differ.
 
 The `att-002` diagnosis (`deviations/turn-exit.att-002.v1.json`) attributes the stop to the end of the coordinator's turn. A later test showed that processes started the same way outlive the turn, so that cause is not established. The controller, run-cell and reviewer ended together at 04:19 UTC on 2026-12-07 for a reason not found in the logs that remain; the container did not restart then. The diagnosis's cause, `harness-stop`, and its replacement stand.
 
