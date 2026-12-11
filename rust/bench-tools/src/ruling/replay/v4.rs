@@ -198,11 +198,9 @@ fn describe(bar: &Bar) -> String {
 }
 
 fn percent(part: u64, whole: u64) -> String {
-    if whole == 0 {
-        "-".into()
-    } else {
-        format!("{}%", part * 100 / whole)
-    }
+    (part * 100)
+        .checked_div(whole)
+        .map_or_else(|| "-".into(), |share| format!("{share}%"))
 }
 
 /// `replay(pairs, policy)`: every decided pair counted under its decision type's version 4 gates.
