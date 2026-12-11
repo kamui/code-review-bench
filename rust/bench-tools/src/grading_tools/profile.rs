@@ -12,7 +12,7 @@ const FAMILIES: [&str; 11] = [
     "go", "python", "node", "mocha", "tsc", "flow", "vitest", "esbuild", "zsh", "cargo", "biome",
 ];
 
-fn strings<'v>(settings: &'v Value, key: &str) -> T<Vec<&'v str>> {
+pub(super) fn strings<'v>(settings: &'v Value, key: &str) -> T<Vec<&'v str>> {
     match get(settings, key) {
         None => Ok(Vec::new()),
         Some(Value::Array(values)) => values

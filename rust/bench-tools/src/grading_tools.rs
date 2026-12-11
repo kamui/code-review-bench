@@ -174,6 +174,7 @@ fn resolve_mounted(path: &Path, seen: &Path, source: &Path) -> Option<PathBuf> {
     let mut pending = parts(path);
     let mut current = PathBuf::from("/");
     let mut links = 0;
+    let mut clone_link = false;
     while let Some(part) = pending.pop() {
         if part == ".." {
             current.pop();
@@ -183,6 +184,7 @@ fn resolve_mounted(path: &Path, seen: &Path, source: &Path) -> Option<PathBuf> {
         match fs::read_link(host(&next)) {
             Ok(_) if links == 40 => return None,
             Ok(target) => {
+                clone_link |= next.starts_with(seen);
                 links += 1;
                 if target.is_absolute() {
                     current = PathBuf::from("/");
@@ -192,7 +194,7 @@ fn resolve_mounted(path: &Path, seen: &Path, source: &Path) -> Option<PathBuf> {
             Err(_) => current = next,
         }
     }
-    Some(current)
+    (!clone_link || current.starts_with(seen)).then_some(current)
 }
 
 /// `work/cwd/value` with its links resolved as the sandbox sees it, when it falls under one of the readable names.
@@ -436,6 +438,13 @@ pub fn sandbox(
         let path = work.join(name);
         if let (Some(source), "clone") = (&shared, name) {
             command.extend(["--ro-bind".into(), text_of(source), text_of(&path)]);
+        } else if let (Some(source), "clone-cache") = (&shared, name)
+            && get(&tools.policy, "preflight").is_some_and(Value::truthy)
+        {
+            let cache = source.with_file_name("clone-cache");
+            if cache.is_dir() {
+                command.extend(["--ro-bind".into(), text_of(&cache), text_of(&path)]);
+            }
         } else if path.exists() {
             let bind = if WRITABLE.contains(&name) {
                 "--bind"
@@ -546,14 +555,46 @@ pub fn smoke(tools: &Tools) -> T<Vec<String>> {
     let Some(Value::Object(commands)) = get(&tools.policy, "commands") else {
         return Ok(Vec::new());
     };
-    let programs: BTreeSet<[&str; 2]> = commands
+    let mut programs: BTreeSet<[&str; 2]> = commands
         .iter()
-        .filter_map(|(family, _)| smoke_argv(family))
+        .filter_map(|(family, settings)| match family.as_str() {
+            "go" if get(settings, "private").is_some_and(Value::truthy) => None,
+            _ => smoke_argv(family),
+        })
         .collect();
+    let prepared = shared_clone(&tools.policy).is_some();
+    if prepared {
+        for (family, settings) in commands.iter() {
+            let program = match family.as_str() {
+                "go" if get(settings, "private").is_some_and(Value::truthy) => {
+                    ["../clone-cache/toolchain/bin/go", "version"]
+                }
+                "python" => ["../clone-cache/venv/bin/python", "--version"],
+                "cargo" => ["../clone-cache/toolchain-extra/rust/bin/cargo", "--version"],
+                "biome" => [
+                    "../clone-cache/toolchain-extra/biome/node_modules/@biomejs/cli-linux-x64/biome",
+                    "--version",
+                ],
+                "flow" => ["./node_modules/.bin/flow", "version"],
+                "vitest" => ["./node_modules/.bin/vitest", "--version"],
+                "esbuild" => ["./node_modules/.bin/esbuild", "--version"],
+                "mocha" | "tsc" => {
+                    let executables = profile::strings(settings, "executables")?;
+                    if !executables.is_empty() {
+                        programs.extend(executables.into_iter().map(|path| [path, "--version"]));
+                        continue;
+                    }
+                    ["./node_modules/.bin/mocha", "--version"]
+                }
+                _ => continue,
+            };
+            programs.insert(program);
+        }
+    }
     let mut started = Vec::new();
     for argv in programs {
         let shown = argv.join(" ");
-        if argv[0] != "zsh" && (tools.host.which)(argv[0]).is_none() {
+        if matches!(argv[0], "node" | "go") && (tools.host.which)(argv[0]).is_none() {
             return denied(format!(
                 "{} is not on PATH, so this task's commands cannot run",
                 argv[0]
@@ -561,9 +602,17 @@ pub fn smoke(tools: &Tools) -> T<Vec<String>> {
         }
         let argv = argv.map(str::to_string);
         let env = [("GOTOOLCHAIN".to_string(), "local".to_string())];
-        let output = sandboxed(&sandbox(tools, &argv, ".", &env, None)?, 30).map_err(|_| {
-            Refusal::Denied(format!("`{shown}` did not finish in the grading sandbox"))
-        })?;
+        let output = sandboxed(
+            &sandbox(
+                tools,
+                &argv,
+                if prepared { "clone" } else { "." },
+                &env,
+                None,
+            )?,
+            10,
+        )
+        .map_err(|_| Refusal::Denied(format!("`{shown}` did not finish in the grading sandbox")))?;
         if output.code != 0 {
             return denied(format!(
                 "`{shown}` exited {} in the grading sandbox: {}",

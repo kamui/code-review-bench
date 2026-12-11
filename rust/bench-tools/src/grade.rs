@@ -67,6 +67,7 @@ pub struct Options {
     pub key: Vec<u8>,
     pub inventory: Option<Vec<u8>>,
     pub claim_evidence: Option<Vec<u8>>,
+    pub smoke_toolchains: bool,
     pub cache_root: Option<Vec<u8>>,
     pub cache_replacements: Option<Vec<u8>>,
     /// A provisioner script run with python3; this executable's `provision` when absent.
@@ -1754,7 +1755,21 @@ fn preflight_target(
             return inconsistent("pinned dependency archive missing or changed");
         }
     }
-    toolchain_smoke(command_policy)?;
+    if options.smoke_toolchains {
+        let mut policy = command_policy.clone();
+        if options.provision.is_none() {
+            let shared = ensure_base(runner, options, directory, target, &mut policy)?;
+            if let Value::Object(fields) = &mut policy {
+                fields.insert("preflight".into(), Value::Bool(true));
+                if let Some(runtime) =
+                    crate::grading_tools::python_runtime(shared.clone.parent().unwrap())
+                {
+                    fields.insert("python_runtime".into(), runtime);
+                }
+            }
+        }
+        toolchain_smoke(&policy)?;
+    }
     Ok(format!(
         "preflight passed: {target_id}, {reviews} saved reviews, {families} causal families, inputs {}\n",
         &fingerprint[..fingerprint.len().min(12)]
@@ -1895,21 +1910,7 @@ fn share_clone(
     work: &PyPath,
     command_policy: &mut Value,
 ) -> R<()> {
-    let cache_root = options
-        .cache_root
-        .as_ref()
-        .map_or_else(crate::provision::default_cache_root, |root| {
-            PyPath::new(root).to_path_buf()
-        });
-    let recipe = base::recipe(target, command_policy);
-    let shared = base::ensure(&cache_root, &recipe, |clone| {
-        let out = std::os::unix::ffi::OsStrExt::as_bytes(clone.as_os_str());
-        match provision_into(runner, options, directory, out, command_policy)? {
-            Ok(printed) => pyjson::loads(&printed, pyjson::Duplicates::KeepLast)
-                .map_err(|error| Failure::Input(format!("provisioner record: {error}"))),
-            Err(lines) => Err(Failure::Input(lines.join("\n"))),
-        }
-    })?;
+    let shared = ensure_base(runner, options, directory, target, command_policy)?;
     make_directory(&work.join(b"clone"), false)?;
     let base = shared.clone.parent().unwrap_or(Path::new("/"));
     for name in ["clone-cache", "clone-work"] {
@@ -1941,6 +1942,31 @@ fn share_clone(
             ));
         }
     }
+    Ok(())
+}
+
+fn ensure_base(
+    runner: &Runner,
+    options: &Options,
+    directory: &PyPath,
+    target: &Value,
+    command_policy: &mut Value,
+) -> R<base::Base> {
+    let cache_root = options
+        .cache_root
+        .as_ref()
+        .map_or_else(crate::provision::default_cache_root, |root| {
+            PyPath::new(root).to_path_buf()
+        });
+    let recipe = base::recipe(target, command_policy);
+    let shared = base::ensure(&cache_root, &recipe, |clone| {
+        let out = std::os::unix::ffi::OsStrExt::as_bytes(clone.as_os_str());
+        match provision_into(runner, options, directory, out, command_policy)? {
+            Ok(printed) => pyjson::loads(&printed, pyjson::Duplicates::KeepLast)
+                .map_err(|error| Failure::Input(format!("provisioner record: {error}"))),
+            Err(lines) => Err(Failure::Input(lines.join("\n"))),
+        }
+    })?;
     if let Value::Object(policy) = command_policy {
         policy.insert(
             "shared_clone".into(),
@@ -1951,11 +1977,11 @@ fn share_clone(
                         shared.clone.as_os_str(),
                     )),
                 ),
-                ("receipt_sha256", Value::Str(shared.receipt_sha256)),
+                ("receipt_sha256", Value::Str(shared.receipt_sha256.clone())),
             ]),
         );
     }
-    Ok(())
+    Ok(shared)
 }
 
 /// The key, created only when the path is unused and readable by its owner alone.
@@ -2003,8 +2029,10 @@ pub fn preflight_inputs(
             "{run} has no selected batch in the current inventory"
         ));
     }
+    let mut seen = std::collections::BTreeSet::new();
     for target in &targets {
         let mut each = options.clone();
+        each.smoke_toolchains &= seen.insert(target);
         each.target = target.clone();
         each.work = PyPath::new(work_root)
             .join(target.as_bytes())
@@ -2474,7 +2502,7 @@ mod tests {
             format!(
                 "#!/bin/sh\nwhile [ \"$1\" != --out ]; do shift; done\nout=$2\necho build >> {builds}\n\
                  mkdir -p \"$out\" \"$out-cache/mod\" && echo dep > \"$out-cache/mod/dep\" && cd \"$out\" \\\n\
-                 && git init -q . && git -c user.name=t -c user.email=t@e commit -q --allow-empty -m base \\\n\
+                 && git init -q . && GIT_AUTHOR_DATE='1000000000 +0000' GIT_COMMITTER_DATE='1000000000 +0000' git -c user.name=t -c user.email=t@e commit -q --allow-empty -m base \\\n\
                  && echo '{{\"failures\": []}}'\n",
                 builds = scratch.join("builds").display()
             ),
@@ -2498,7 +2526,7 @@ mod tests {
             ..Options::default()
         };
         let target = pyjson::loads(
-            r#"{"id": "t-1", "head": "abc", "provisioning": {"allowance": "Run tests."}}"#,
+            r#"{"id": "t-1", "head": "2c250a4cb102616a863cfbf61e12b4c1ed797904", "provisioning": {"allowance": "Run tests."}}"#,
             pyjson::Duplicates::KeepLast,
         )
         .unwrap();

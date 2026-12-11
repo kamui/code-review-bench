@@ -1210,7 +1210,7 @@ impl Prepared {
     }
 }
 
-/// [`prepare_locked`] under the cache root's lock, which serializes preparations.
+/// Serialize the disk check and allocation so each preparation sees the space taken by the last.
 fn prepare(
     target: &Target,
     cache_root: &Path,
@@ -1233,19 +1233,6 @@ fn prepare(
         })?;
     let _lock = nix::fcntl::Flock::lock(file, nix::fcntl::FlockArg::LockExclusive)
         .map_err(|(_, error)| format!("cannot lock {}: {error}", path.display()))?;
-    prepare_locked(target, cache_root, out, base, extra, supplement)
-}
-
-/// Check the free space, clone (checking out the base branch for `base`), restore the cache archive into
-/// `<out>-cache` and run the post-clone steps, then the `extra` ones.
-fn prepare_locked(
-    target: &Target,
-    cache_root: &Path,
-    out: &Path,
-    base: bool,
-    extra: &[String],
-    supplement: Option<&Supplement>,
-) -> P<Prepared> {
     let mut config = Cache::of(target)?;
     config.post_clone.extend_from_slice(extra);
     let supplement_bytes = supplement.map(Supplement::size).transpose()?.unwrap_or(0);
@@ -1306,6 +1293,9 @@ fn prepare_locked(
             ("exit_code", Value::Int("0".to_string())),
             ("duration_seconds", Value::Float(duration)),
         ]));
+    }
+    if out.starts_with(cache_root.join("grading-bases")) {
+        drop(_lock);
     }
     if !config.post_clone.is_empty() {
         let sandbox = substitutions.sandbox(&config, Network::Off)?;

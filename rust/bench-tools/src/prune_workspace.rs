@@ -954,6 +954,14 @@ fn check_grading(arguments: &Grading<'_>) -> R<Checked> {
         None => None,
     };
     if let Some(policy) = &shared {
+        if to_verify("clone", &present, journal.as_ref())
+            && std::fs::read_dir(work.join(b"clone").to_path_buf())
+                .map_err(|error| failed(error.to_string()))?
+                .next()
+                .is_some()
+        {
+            return refuse("the shared clone mount point is not empty");
+        }
         if let Some(problem) = crate::grade::base::pinned_problem(policy) {
             return refuse(problem);
         }
@@ -2119,7 +2127,8 @@ mod tests {
         ));
         let recipe = crate::grade::base::recipe(&target, &json("{}"));
         let base = crate::grade::base::ensure(cache_root, &recipe, |clone| {
-            commit_fixture(clone);
+            fs::rename(graded.work.join("clone"), clone).unwrap();
+            fs::create_dir(graded.work.join("clone")).unwrap();
             Ok(json("{}"))
         })
         .unwrap();

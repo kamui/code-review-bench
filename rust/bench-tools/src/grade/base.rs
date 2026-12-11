@@ -73,6 +73,11 @@ pub fn recipe(target: &Value, command_policy: &Value) -> Value {
         ("contract", text(CONTRACT)),
         ("target", field(target, "id").clone()),
         ("head", field(target, "head").clone()),
+        ("base_sha", field(target, "base_sha").clone()),
+        (
+            "local_base_branch",
+            field(target, "local_base_branch").clone(),
+        ),
         ("merge_base", field(target, "merge_base").clone()),
         (
             "diff_manifest_sha256",
@@ -132,6 +137,9 @@ fn git(clone: &Path, arguments: &[&str]) -> Result<String, String> {
 /// Why the base's clone no longer matches its receipt: another revision or tree, or a changed checkout.
 pub fn problem(clone: &Path, receipt: &Value) -> Option<String> {
     let check = || -> Result<Option<String>, String> {
+        if !field(receipt, "head").py_eq(field(field(receipt, "recipe"), "head")) {
+            return Ok(Some("its HEAD differs from the target revision".into()));
+        }
         if Some(git(clone, &["rev-parse", "HEAD"])?.as_str()) != field(receipt, "head").as_str() {
             return Ok(Some("its HEAD is not the head its receipt records".into()));
         }
@@ -160,8 +168,16 @@ fn read_receipt(path: &Path) -> R<(Vec<u8>, Value)> {
 /// The problem with the shared clone a command policy names, against the receipt SHA-256 it pins.
 pub fn pinned_problem(command_policy: &Value) -> Option<String> {
     let shared = field(command_policy, "shared_clone");
-    let source = PathBuf::from(field(shared, "source").as_str()?);
-    let receipt_path = source.parent()?.join(RECEIPT);
+    if matches!(shared, Value::Null) {
+        return None;
+    }
+    let Some(source) = field(shared, "source").as_str().map(PathBuf::from) else {
+        return Some("invalid shared clone source".into());
+    };
+    if source.file_name() != Some("clone".as_ref()) || !source.is_absolute() {
+        return Some("invalid shared clone source".into());
+    }
+    let receipt_path = source.with_file_name(RECEIPT);
     let Ok((raw, receipt)) = read_receipt(&receipt_path) else {
         return Some("the shared clone's receipt is unreadable".into());
     };
@@ -175,7 +191,7 @@ pub fn pinned_problem(command_policy: &Value) -> Option<String> {
 /// lock per base lets other targets' bases build meanwhile; a base whose receipt is missing is an interrupted
 /// build and is built again, but one that fails verification is refused rather than replaced.
 pub fn ensure(cache_root: &Path, recipe: &Value, build: impl FnOnce(&Path) -> R<Value>) -> R<Base> {
-    let store = cache_root.join("grading-bases");
+    let store = crate::review_isolation::resolve(cache_root).join("grading-bases");
     std::fs::create_dir_all(&store)
         .map_err(|error| input(format!("cannot create {}: {error}", store.display())))?;
     let name = name(recipe)?;

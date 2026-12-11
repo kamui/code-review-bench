@@ -1423,7 +1423,9 @@ pub fn preflight(
     client_preflight(runner, grader)?;
     probe_with(runner, &grader.model, grader.probe_cache.as_deref())?;
     let mut checked = Vec::new();
-    preflight_inputs(options, targets, work_root, key_root, runner, &mut checked)
+    let mut options = options.clone();
+    options.smoke_toolchains = true;
+    preflight_inputs(&options, targets, work_root, key_root, runner, &mut checked)
         .inspect_err(|_| printed.extend(&checked))?;
     let lines: Vec<&[u8]> = checked.split_inclusive(|byte| *byte == b'\n').collect();
     let Some((summary, lines)) = lines.split_last() else {

@@ -24,7 +24,7 @@ impl Drop for Scratch {
 fn target(archive: &str) -> Value {
     pyjson::loads(
         &format!(
-            r#"{{"id": "t-base-1", "head": "1111111111111111111111111111111111111111",
+            r#"{{"id": "t-base-1", "head": "2c250a4cb102616a863cfbf61e12b4c1ed797904",
                 "merge_base": "2222222222222222222222222222222222222222", "diff_manifest_sha256": "cc",
                 "provisioning": {{"dependency_identity": [{{"name": "cache archive (x)", "sha256": "{archive}"}}],
                 "platform": "measured at some time"}}}}"#
@@ -54,7 +54,7 @@ fn build<'a>(count: &'a Cell<usize>) -> impl FnOnce(&Path) -> R<Value> + 'a {
         std::fs::create_dir_all(clone).unwrap();
         sh(
             clone,
-            "git init -q . && git -c user.name=t -c user.email=t@e commit -q --allow-empty -m base \
+            "git init -q . && GIT_AUTHOR_DATE='1000000000 +0000' GIT_COMMITTER_DATE='1000000000 +0000' git -c user.name=t -c user.email=t@e commit -q --allow-empty -m base \
              && printf 'node_modules\\n' > .git/info/exclude && mkdir node_modules \
              && echo dep > node_modules/dep.js",
         );
@@ -76,7 +76,7 @@ fn a_base_is_built_once_and_every_later_batch_reuses_it() {
     let name = first.clone.parent().unwrap().file_name().unwrap();
     assert!(
         name.to_string_lossy()
-            .starts_with("t-base-1.1111111111111111111111111111111111111111.")
+            .starts_with("t-base-1.2c250a4cb102616a863cfbf61e12b4c1ed797904.")
     );
     let other = ensure(&scratch.0, &recipe(&target("bb"), &policy()), build(&count)).unwrap();
     assert_eq!(count.get(), 2, "another cache archive is another base");
