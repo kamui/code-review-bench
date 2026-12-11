@@ -1871,6 +1871,10 @@ impl<'e> Controller<'e> {
             Some(budget) => args.extend(["--max-budget-usd".into(), budget.cents().into()]),
         }
         args.extend(["--timeout".into(), self.grader.timeout.to_string().into()]);
+        args.extend([
+            "--probe-cache".into(),
+            self.directory.join("client-probe").into(),
+        ]);
         Ok(args)
     }
 

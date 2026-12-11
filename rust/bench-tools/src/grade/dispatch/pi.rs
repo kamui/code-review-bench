@@ -176,7 +176,13 @@ pub(super) fn dispatch(runner: &Runner, options: &Dispatch) -> R<Outcome> {
     if !shown_package.is_empty() {
         return inconsistent(shown_package.join("\n"));
     }
-    let mut enforcement = enforcement(runner, &work, &options.key, model)?;
+    let mut enforcement = enforcement(
+        runner,
+        &work,
+        &options.key,
+        model,
+        options.probe_cache.as_deref(),
+    )?;
     let rate = rate_for(runner, model)?.unwrap_or(Value::Null);
     let session_id = clean_context::uuid4().map_err(input)?;
     let held = hold(runner)?;

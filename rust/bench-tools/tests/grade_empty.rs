@@ -1,7 +1,10 @@
 //! `bench-tools grade prepare-empty` and `map-empty` on the `grading/pending` fixture root: a batch whose selected
 //! reviews are all admitted, parsed and empty is filed with no grader and no clone, and any other batch is refused.
 
-#[allow(dead_code)]
+#[allow(
+    dead_code,
+    reason = "this test uses the fixture builder and none of the corpus helpers"
+)]
 #[path = "support/grading_fixture.rs"]
 mod grading_fixture;
 #[path = "support/runtime_store.rs"]
@@ -37,7 +40,7 @@ fn get<'v>(value: &'v Value, path: &[&str]) -> &'v Value {
     path.iter().fold(value, |value, key| {
         value
             .as_object()
-            .and_then(|object| object.get(*key))
+            .and_then(|object| object.get(key))
             .unwrap_or_else(|| panic!("no {key}"))
     })
 }

@@ -58,6 +58,8 @@ pub struct Dispatch {
     /// The run directory whose `charges.jsonl` gets the charge, with its step label.
     pub charge: Option<(PathBuf, String)>,
     pub timeout: u64,
+    /// A directory of client probe receipts that dispatches with the same client, bench-tools and model reuse.
+    pub probe_cache: Option<PathBuf>,
 }
 
 fn inconsistent<T>(message: impl Into<String>) -> R<T> {
@@ -305,8 +307,144 @@ fn client_probe(runner: &Runner, model: &str) -> R<Value> {
     probed.or_else(|_| inconsistent(PROBE_FAILED))
 }
 
+/// How long a cached client probe receipt stands in for a fresh probe.
+const PROBE_CACHE_SECONDS: u64 = 12 * 3600;
+
+/// What a client probe depends on: the client executable, the running bench-tools, the model and, for Codex, the
+/// grading catalog it reads.
+fn probe_identity(runner: &Runner, model: &str) -> R<Value> {
+    let name = match Kind::of(model) {
+        Kind::Claude => "claude",
+        Kind::Codex => "codex",
+        Kind::Pi => client::pi::NAME,
+    };
+    let Some(executable) = review_isolation::which(name) else {
+        return inconsistent(PROBE_FAILED);
+    };
+    let file_digest =
+        |path: &Path| -> R<Value> { Ok(Value::Str(sha256::hex_digest(&read_bytes(path)?))) };
+    let mut identity = vec![
+        (
+            "client_sha256",
+            file_digest(&review_isolation::resolve(&executable))?,
+        ),
+        ("bench_tools_sha256", file_digest(&runner.executable)?),
+        ("model", text(model)),
+    ];
+    if Kind::of(model) == Kind::Codex {
+        identity.push((
+            "catalog_sha256",
+            file_digest(&runner.checkout.to_path_buf().join(client::CATALOG))?,
+        ));
+    }
+    Ok(object(identity))
+}
+
+fn epoch_seconds() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs())
+}
+
+/// The receipt `probe` gives, reused from `cache` when a receipt there has the same `identity` and was probed less
+/// than `PROBE_CACHE_SECONDS` before `at`. The receipt carries `cache`: the identity, when it was probed, how long
+/// that probe took and whether this dispatch reused it. One dispatch probes at a time, so the others reuse its receipt.
+fn cached_probe(
+    cache: &Path,
+    identity: &Value,
+    at: u64,
+    probe: impl FnOnce() -> R<Value>,
+) -> R<Value> {
+    std::fs::create_dir_all(cache).map_err(|error| input(shown(&error, cache)))?;
+    let lock_path = cache.join("probe.lock");
+    let lock = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&lock_path)
+        .map_err(|error| input(shown(&error, &lock_path)))?;
+    let _held = nix::fcntl::Flock::lock(lock, nix::fcntl::FlockArg::LockExclusive)
+        .map_err(|(_, error)| input(format!("cannot lock {}: {error}", lock_path.display())))?;
+    let path = cache.join(format!(
+        "{}.json",
+        sha256::hex_digest(json(identity).as_bytes())
+    ));
+    let saved = std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|text| pyjson::loads(&text, pyjson::Duplicates::Refuse).ok());
+    let fresh = saved.as_ref().is_some_and(|saved| {
+        let probed = get(saved, "probed_at_epoch").and_then(|at| at.py_str().parse::<u64>().ok());
+        get(saved, "identity").map(json) == Some(json(identity))
+            && probed.is_some_and(|probed| probed <= at && at - probed < PROBE_CACHE_SECONDS)
+            && get(saved, "receipt").is_some_and(|receipt| receipt.as_object().is_some())
+    });
+    let (mut receipt, entry, reused) = match saved {
+        Some(saved) if fresh => {
+            let receipt = get(&saved, "receipt").cloned().expect("checked fresh");
+            (receipt, saved, true)
+        }
+        _ => {
+            let started = Instant::now();
+            let receipt = probe()?;
+            let entry = object(vec![
+                ("identity", identity.clone()),
+                ("probed_at_epoch", Value::Int(at.to_string())),
+                ("probed_at", Value::Str(now())),
+                (
+                    "probe_seconds",
+                    Value::Float(started.elapsed().as_secs_f64()),
+                ),
+                ("receipt", receipt.clone()),
+            ]);
+            let partial = path.with_extension("json.partial");
+            write_file(&partial, format!("{}\n", indented(&entry)))?;
+            std::fs::rename(&partial, &path).map_err(|error| input(shown(&error, &path)))?;
+            (receipt, entry, false)
+        }
+    };
+    let mut pinned = object(vec![("reused", Value::Bool(reused))]);
+    for field in ["identity", "probed_at", "probe_seconds"] {
+        insert(
+            &mut pinned,
+            field,
+            get(&entry, field).cloned().unwrap_or(Value::Null),
+        );
+    }
+    if reused {
+        eprintln!(
+            "client probe reused from {}; saved {} seconds",
+            get(&entry, "probed_at")
+                .map(Value::py_str)
+                .unwrap_or_default(),
+            get(&entry, "probe_seconds")
+                .map(Value::py_str)
+                .unwrap_or_default()
+        );
+    }
+    insert(&mut receipt, "cache", pinned);
+    Ok(receipt)
+}
+
+/// The client probe, from `cache` when one is given.
+fn probe_with(runner: &Runner, model: &str, cache: Option<&Path>) -> R<Value> {
+    match cache {
+        None => client_probe(runner, model),
+        Some(cache) => cached_probe(
+            cache,
+            &probe_identity(runner, model)?,
+            epoch_seconds(),
+            || client_probe(runner, model),
+        ),
+    }
+}
+
 /// The sandbox probe and the client probe, as the session's enforcement record.
-fn enforcement(runner: &Runner, work: &Path, key_path: &Path, model: &str) -> R<Value> {
+fn enforcement(
+    runner: &Runner,
+    work: &Path,
+    key_path: &Path,
+    model: &str,
+    cache: Option<&Path>,
+) -> R<Value> {
     let tools = Tools {
         work: work.to_path_buf(),
         policy: Value::Object(Object::default()),
@@ -321,7 +459,7 @@ fn enforcement(runner: &Runner, work: &Path, key_path: &Path, model: &str) -> R<
             return Err(input("the grading sandbox could not be probed".to_string()));
         }
     };
-    let probe = client_probe(runner, model)?;
+    let probe = probe_with(runner, model, cache)?;
     insert(&mut enforcement, "client_probe", probe);
     Ok(enforcement)
 }
@@ -735,7 +873,13 @@ fn dispatch_claude(runner: &Runner, options: &Dispatch) -> R<Outcome> {
     let key = checked_batch(runner, &work, &options.key)?;
     let mut cli_version = client_preflight(runner, &options.client)?;
     check_effort(runner, &options.client, &options.effort)?;
-    let mut enforcement = enforcement(runner, &work, &options.key, &options.client.model)?;
+    let mut enforcement = enforcement(
+        runner,
+        &work,
+        &options.key,
+        &options.client.model,
+        options.probe_cache.as_deref(),
+    )?;
     let rate = rate_for(runner, &options.client.model)?;
     let user_home = client::user_home();
     let home = work.join("home");
@@ -1138,7 +1282,13 @@ fn dispatch_codex(runner: &Runner, options: &Dispatch) -> R<Outcome> {
     let key = checked_batch(runner, &work, &options.key)?;
     let version = client_preflight(runner, &options.client)?;
     check_effort(runner, &options.client, &options.effort)?;
-    let mut enforcement = enforcement(runner, &work, &options.key, &options.client.model)?;
+    let mut enforcement = enforcement(
+        runner,
+        &work,
+        &options.key,
+        &options.client.model,
+        options.probe_cache.as_deref(),
+    )?;
     let dispatched_at = now();
     insert(&mut enforcement, "native_tools", text("mcp-metadata-only"));
     let mut helpers = client::RESOURCE_TOOLS.to_vec();
@@ -1284,9 +1434,86 @@ pub fn preflight(
 
 #[cfg(test)]
 mod tests {
-    use super::{Ended, poll};
+    use super::{Ended, PROBE_CACHE_SECONDS, cached_probe, get, poll};
+    use crate::current_grading::Failure;
+    use crate::pyjson::{self, Duplicates, Value};
     use nix::sys::signal::Signal;
     use std::cell::Cell;
+
+    fn parse(text: &str) -> Value {
+        pyjson::loads(text, Duplicates::KeepLast).unwrap()
+    }
+
+    fn identity(client: &str) -> Value {
+        parse(&format!(
+            r#"{{"client_sha256": "{client}", "bench_tools_sha256": "b", "model": "m"}}"#
+        ))
+    }
+
+    fn reused(receipt: &Value) -> bool {
+        matches!(
+            get(get(receipt, "cache").unwrap(), "reused"),
+            Some(Value::Bool(true))
+        )
+    }
+
+    #[test]
+    fn a_probe_receipt_is_reused_until_it_expires_or_what_it_probed_changes() {
+        let cache = std::env::temp_dir().join(format!("probe-cache-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&cache);
+        let probes = Cell::new(0);
+        let probe = || {
+            probes.set(probes.get() + 1);
+            Ok(parse(&format!(
+                r#"{{"client": "claude", "run": {}}}"#,
+                probes.get()
+            )))
+        };
+        let first = cached_probe(&cache, &identity("a"), 1000, probe).unwrap();
+        assert!(!reused(&first));
+        let again = cached_probe(&cache, &identity("a"), 1001, probe).unwrap();
+        assert!(reused(&again));
+        assert_eq!(get(&again, "run").map(Value::py_str).as_deref(), Some("1"));
+        assert_eq!(
+            get(get(&again, "cache").unwrap(), "identity").map(Value::py_str),
+            Some(identity("a").py_str())
+        );
+        assert_eq!(probes.get(), 1);
+
+        let changed = cached_probe(&cache, &identity("other"), 1002, probe).unwrap();
+        assert!(!reused(&changed));
+        assert_eq!(probes.get(), 2);
+
+        let expired =
+            cached_probe(&cache, &identity("a"), 1000 + PROBE_CACHE_SECONDS, probe).unwrap();
+        assert!(!reused(&expired));
+        assert_eq!(
+            get(&expired, "run").map(Value::py_str).as_deref(),
+            Some("3")
+        );
+        let earlier = cached_probe(&cache, &identity("a"), 999, probe).unwrap();
+        assert!(!reused(&earlier), "a receipt from the future is not reused");
+        assert_eq!(probes.get(), 4);
+        let _ = std::fs::remove_dir_all(&cache);
+    }
+
+    #[test]
+    fn a_failed_probe_leaves_nothing_to_reuse() {
+        let cache = std::env::temp_dir().join(format!("probe-failed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&cache);
+        let failed = cached_probe(&cache, &identity("a"), 1000, || {
+            Err(Failure::Inconsistent(b"probe failed".to_vec()))
+        });
+        assert!(failed.is_err());
+        let probed = Cell::new(false);
+        let receipt = cached_probe(&cache, &identity("a"), 1001, || {
+            probed.set(true);
+            Ok(parse(r#"{"client": "claude"}"#))
+        })
+        .unwrap();
+        assert!(probed.get() && !reused(&receipt));
+        let _ = std::fs::remove_dir_all(&cache);
+    }
 
     #[test]
     fn a_client_that_exits_just_before_a_stop_signal_counts_as_finished() {

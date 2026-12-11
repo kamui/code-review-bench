@@ -4,7 +4,7 @@
 
 use crate::child;
 use crate::pyjson::{self, Dumps, Duplicates, Object, Value};
-use crate::{pyfs, pytext};
+use crate::{grading_validation, pyfs, pytext};
 use regex::Regex;
 use std::collections::BTreeSet;
 use std::fs;
@@ -964,11 +964,24 @@ impl Tools<'_> {
                 ];
                 let command = sandbox(self, &argv, ".", &[], Some(bench_tools))?;
                 let output = sandboxed(&command, 30)?;
-                Ok(object(vec![
+                let mut result = vec![
                     ("exit_code", Value::Int(output.code.to_string())),
                     ("violations", Value::Str(output.stdout)),
                     ("error", Value::Str(output.stderr)),
-                ]))
+                ];
+                let verdicts = text_of(&work.join("verdicts.json"));
+                if output.code != 0
+                    && let Ok(verdicts) = grading_validation::read_verdicts(verdicts.as_bytes())
+                {
+                    let hints = grading_validation::duplicate_group_hints(&verdicts);
+                    if !hints.is_empty() {
+                        result.push((
+                            "hints",
+                            Value::Array(hints.into_iter().map(Value::Str).collect()),
+                        ));
+                    }
+                }
+                Ok(object(result))
             }
             _ => denied("unknown tool"),
         }

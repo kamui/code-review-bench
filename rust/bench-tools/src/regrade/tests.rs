@@ -671,6 +671,13 @@ fn maps_every_batch_within_its_reservation() {
         );
     }
     assert!(!dispatch.contains(&"--allow-unbounded".to_string()));
+    let cache = bench.directory.join("client-probe");
+    assert!(
+        dispatch
+            .windows(2)
+            .any(|found| found[0] == "--probe-cache" && Path::new(&found[1]) == cache),
+        "the queue's probe cache in {dispatch:?}"
+    );
     assert_eq!(bench.fake.calls("map").len(), 3);
 }
 
@@ -1558,8 +1565,8 @@ fn a_review_not_admitted_or_parsed_or_with_items_goes_to_a_grader() {
     });
     assert_eq!(bench.run(), Ok(0));
     assert_eq!(bench.dispatched(), ["t1", "t2", "t3"]);
-    assert!(bench.fake.calls("prepare-empty").is_empty());
-    assert!(bench.fake.calls("map-empty").is_empty());
+    assert_eq!(bench.fake.calls("prepare-empty").len(), 0);
+    assert_eq!(bench.fake.calls("map-empty").len(), 0);
 }
 
 #[test]
@@ -1573,8 +1580,8 @@ fn a_failed_empty_mapping_stops_the_queue() {
         bench.rows(),
         states(&[("t1", "mapping-failed"), ("t2", "pending")])
     );
-    assert!(bench.dispatched().is_empty());
-    assert!(bench.reservations().is_empty());
+    assert_eq!(bench.dispatched(), Vec::<String>::new());
+    assert_eq!(bench.reservations(), Vec::<PathBuf>::new());
 }
 
 #[test]
