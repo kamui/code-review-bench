@@ -1926,7 +1926,7 @@ fn spend(queue: &Queue, runs: &[Run]) -> Q<Vec<(String, Spent)>> {
         row.in_flight_reserved =
             usage::round_to(row.in_flight_reserved + spent.in_flight_reserved, 4);
         for (attempt, record) in &run.filed {
-            if matches!(get(get(record, "usage"), "priced_total_usd"), Value::Null) {
+            if matches!(run_cell::cap_charge(record), Value::Null) {
                 row.unknown_attempts += 1;
                 row.unknown_reserved =
                     usage::round_to(row.unknown_reserved + run.reserved(attempt)?, 4);

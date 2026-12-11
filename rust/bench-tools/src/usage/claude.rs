@@ -184,6 +184,13 @@ fn meter(options: &Options) -> Result<Outcome, String> {
                 "agent_span_sum_seconds".into(),
                 Value::Float(round_to(total.wall_seconds, 3)),
             );
+            let mut evidence = completeness.fields();
+            if let Some(bound) = completeness.compaction_bound(&usages, &priced) {
+                evidence.insert(
+                    "compaction_upper_usd".into(),
+                    Value::Float(round_to(bound, 6)),
+                );
+            }
             if per_model {
                 let parts: Vec<(&Usage, &Prices)> = usages.iter().zip(priced).collect();
                 add_summed_costs(&mut entry, &parts);
@@ -212,7 +219,7 @@ fn meter(options: &Options) -> Result<Outcome, String> {
                 );
             }
             data.insert("total".into(), Value::Object(entry));
-            data.insert("completeness".into(), Value::Object(completeness.fields()));
+            data.insert("completeness".into(), Value::Object(evidence));
             let options = pyjson::Dumps {
                 indent: Some(2),
                 ..pyjson::Dumps::default()
@@ -770,6 +777,7 @@ struct Completeness {
     session_repairs: Vec<SessionRepair>,
     refusals: Vec<(Vec<u8>, String, String)>,
     gaps: Vec<Gap>,
+    compaction_shortfalls: BTreeMap<String, Usage>,
     compactions: Vec<String>,
     problems: Vec<String>,
 }
@@ -823,9 +831,8 @@ fn reconcile(transcripts: &mut [Transcript], records: &Records) -> Result<Comple
         }
     }
     let totals = session_totals(records)?;
-    if records.session_ids.len() == 1
-        && let Some(totals) = &totals
-    {
+    let single_session = records.session_ids.len() == 1;
+    if single_session && let Some(totals) = &totals {
         found.session_repairs = repair_from_session(transcripts, totals)?;
     }
     let mut metered = BTreeMap::new();
@@ -875,6 +882,37 @@ fn reconcile(transcripts: &mut [Transcript], records: &Records) -> Result<Comple
         }
     }
     if !found.gaps.is_empty() && !records.compactions.is_empty() {
+        if single_session
+            && found.unfinalized.is_empty()
+            && transcripts
+                .iter()
+                .flat_map(|transcript| &transcript.requests)
+                .all(|request| request.id.is_some())
+            && totals.unknown.is_empty()
+            && found
+                .gaps
+                .iter()
+                .all(|gap| gap.session > gap.metered && metered.contains_key(&gap.model))
+        {
+            for (model, session) in totals.sums {
+                let Some(ours) = metered.get(&model) else {
+                    continue;
+                };
+                let [input, cache_write, cache_read, output] =
+                    std::array::from_fn(|i| session[i] - ours[i]);
+                found.compaction_shortfalls.insert(
+                    model,
+                    Usage {
+                        input,
+                        cache_write,
+                        cache_write_1h: cache_write,
+                        cache_read,
+                        output,
+                        ..Usage::default()
+                    },
+                );
+            }
+        }
         found.compactions.clone_from(&records.compactions);
         found.problems.push(format!(
             "the session compacted its context {} time(s), and the client writes no request for a compaction",
@@ -1089,6 +1127,24 @@ fn repair<'a>(
 }
 
 impl Completeness {
+    fn compaction_bound(&self, usages: &[Usage], prices: &[&Prices]) -> Option<f64> {
+        if self.compaction_shortfalls.is_empty() {
+            return None;
+        }
+        let mut high = 0.0;
+        for (usage, price) in usages.iter().zip(prices) {
+            high += usage.cost_summary(price, usage.output).high;
+        }
+        for (model, missing) in &self.compaction_shortfalls {
+            let index = usages
+                .iter()
+                .position(|usage| usage.models.contains(model))?;
+            let price = prices[index];
+            high += missing.cost(price, missing.output, price.write_1h_mult);
+        }
+        Some(high)
+    }
+
     fn fields(&self) -> Object {
         let path = |path: &Vec<u8>| Value::os_text(path);
         let request = |id: &Option<String>| id.clone().map_or(Value::Null, Value::Str);

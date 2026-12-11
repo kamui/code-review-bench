@@ -2042,6 +2042,68 @@ fn partial_parent_stream_prices_only_a_minimum() {
 }
 
 #[test]
+fn only_valid_compaction_alone_gets_a_bounded_estimate() {
+    let f = Fixture::new("compaction");
+    for (case, totals, stop, exit) in [
+        ("bounded", session_totals(2), Some("end_turn"), 0),
+        ("empty-id", session_totals(2), Some("end_turn"), 0),
+        (
+            "other-session",
+            format!("{{\"sessionId\":\"other\"}}\n{}", session_totals(2)),
+            Some("end_turn"),
+            0,
+        ),
+        ("unfinished", session_totals(2), None, 0),
+        ("truncated", session_totals(2), Some("tool_use"), 0),
+        (
+            "negative",
+            session_totals(2).replace("20,", "9,"),
+            Some("end_turn"),
+            0,
+        ),
+        (
+            "missing",
+            session_totals(2).replace("inputTokens", "absent"),
+            Some("end_turn"),
+            0,
+        ),
+        ("stopped", session_totals(2), Some("end_turn"), 1),
+    ] {
+        let attempt = f.attempt(&f.next_id(), Harness::Claude, Some(exit));
+        let project = attempt.join("home/.claude/projects/p");
+        write(
+            &project.join("s1.jsonl"),
+            format!(
+                "{}{}",
+                lines(&[r#"{"type":"system","subtype":"compact_boundary"}"#.to_string()]),
+                totals
+            ),
+        );
+        write(
+            &project.join("s1/subagents/agent-a1.jsonl"),
+            claude_transcript(stop, if case == "empty-id" { "" } else { "r1" }),
+        );
+        let record = f.filed(&attempt, Harness::Claude);
+        if case == "bounded" {
+            assert_eq!(text(field(&record, "usage.metering_status")), "incomplete");
+            assert_eq!(
+                text(field(&record, "usage.cost_bounds_usd.estimate")),
+                "claude-compaction"
+            );
+            assert_amount(field(&record, "usage.priced_total_usd"), None, &record);
+            assert_amount(
+                field(&record, "usage.cost_bounds_usd.high"),
+                Some(0.00209),
+                &record,
+            );
+            assert_eq!(f.requests(&attempt).len(), 1);
+        } else {
+            assert_unknown_total(&record, Some(captured()));
+        }
+    }
+}
+
+#[test]
 fn requests_the_session_totals_do_not_account_for_leave_the_total_unknown() {
     let f = Fixture::new("session-totals");
     for (totals, note) in [

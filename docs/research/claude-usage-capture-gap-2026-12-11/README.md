@@ -29,7 +29,7 @@ Fable 5.2 runs in a 200,000-token context window and Fable 5.1 in a 1,000,000-to
 - The compaction request's usage is in no saved file. The root transcript, the subagent transcripts, `stdout.jsonl` and `home/.claude.json` hold no per-request count for it. In `stdout.jsonl`, the `status: compacting` events and the `compact_boundary` event carry no usage. (read, attempt `att-002`)
 - Priced at the client's own list prices, the missing requests cost $0.45 to $1.13 per attempt, 3.6% to 8.0% of the client's total. Over all 13 compaction attempts in both Fable 5.2 runs, that is $9.30 of $182.19, or 5.1%. (run)
 
-The meter reads only local files, and the counts for these requests are not in them. Its sums cannot reach the session totals, so these attempts stay incomplete. Releasing their reservations needs an owner ruling; see #576.
+The meter reads only local files, and the counts for these requests are not in them. Its sums cannot reach the session totals, so these attempts stay incomplete. The [owner's ruling](../../evidence-storage.md#claude-compaction-estimate) allows new runs to charge a bounded estimate for these gaps.
 
 ### One unfinished request, recovered from the session totals
 

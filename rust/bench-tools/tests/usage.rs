@@ -427,6 +427,10 @@ fn a_compaction_the_transcripts_do_not_record_keeps_the_sums_incomplete_and_is_n
     let data = meter(std::slice::from_ref(&root), &[]);
     assert!(!complete(&data));
     assert_eq!(session_repairs(&data), []);
+    assert_eq!(
+        cost(at(&data, &["completeness", "compaction_upper_usd"])),
+        0.25775
+    );
     let compactions = at(&data, &["completeness", "compactions"])
         .as_array()
         .unwrap();
