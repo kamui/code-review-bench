@@ -2591,6 +2591,14 @@ fn assess(queue: &Queue, launcher: &Launcher, act: bool, effects: &Effects<'_>) 
     })
 }
 
+fn launch_standing(failed: Vec<Failed>) -> (Vec<Failed>, Vec<String>, Stopped) {
+    let (limited, other): (Vec<_>, Vec<_>) = failed
+        .into_iter()
+        .partition(|row| row.verdict == Verdict::ModelLimit);
+    let (waits, stopped) = standing(&other);
+    (limited, waits, stopped)
+}
+
 /// Split the failures into the reasons the queue waits and the arms that stopped, by run.
 fn standing(failed: &[Failed]) -> (Vec<String>, Stopped) {
     let mut waits = Vec::new();
@@ -2874,11 +2882,7 @@ fn run_queue(session: &mut Session<'_, '_>, count: Option<u64>) -> Q<u8> {
     while count.is_none_or(|count| launched < count) {
         session.launcher = verify(queue, &queue.runs()?, true, effects)?;
         let assessed = assess(queue, &session.launcher, true, effects)?;
-        let (limited, failed): (Vec<Failed>, Vec<Failed>) = assessed
-            .failed
-            .into_iter()
-            .partition(|row| row.verdict == Verdict::ModelLimit);
-        let (waits, stopped) = standing(&failed);
+        let (limited, waits, stopped) = launch_standing(assessed.failed);
         if !assessed.blocked.is_empty() || !waits.is_empty() {
             return Err(Failure::Blocked([assessed.blocked, waits].concat()));
         }
@@ -3214,7 +3218,7 @@ fn check(queue: &Queue, effects: &Effects<'_>) -> Q<Outcome> {
     let _lock = serial(queue)?;
     let launcher = verify(queue, &queue.runs()?, false, effects)?;
     let assessed = assess(queue, &launcher, false, effects)?;
-    let (waits, stopped) = standing(&assessed.failed);
+    let (limited, waits, stopped) = launch_standing(assessed.failed);
     let mut blocked = [assessed.blocked, waits].concat();
     if blocked.is_empty() {
         for run in &assessed.runs {
@@ -3241,13 +3245,23 @@ fn check(queue: &Queue, effects: &Effects<'_>) -> Q<Outcome> {
             .map_err(Failure::Input)?;
     let mut limits = Object::default();
     for run in &assessed.runs {
-        if let Some(key) = next_cell(run, &stopped)? {
-            let model = model_of(run, &get(&run_cell::parse_key(&key)?, "arm").py_str())?;
+        let mut check_arm = |key: String, arm: &str| -> Q<()> {
+            let model = model_of(run, arm)?;
             if let Some(why) =
                 subscription_meters::model_limit_stop(&usage, queue.quota_stop, &model)
             {
-                limits.insert(run.id.clone(), text(&why));
+                limits.insert(key, text(&why));
             }
+            Ok(())
+        };
+        for row in limited.iter().filter(|row| row.run == run.id) {
+            check_arm(format!("{}/{}", run.id, row.attempt), &row.arm)?;
+        }
+        if let Some(key) = next_cell(run, &stopped)? {
+            check_arm(
+                run.id.clone(),
+                &get(&run_cell::parse_key(&key)?, "arm").py_str(),
+            )?;
         }
     }
     let printed = object(vec![

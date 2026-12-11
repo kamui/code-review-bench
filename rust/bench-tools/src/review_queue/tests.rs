@@ -619,8 +619,18 @@ fn a_review_the_model_limit_refused_stops_the_queue_and_is_replaced_once_the_lim
             .py_str()
             .starts_with("run-a/att-001: the plan's Fable limit (weekly_scoped) reads 96%")
     );
+    let limited = fx.check();
+    assert!(
+        get(get(&limited, "model_limit_stops"), "run-a/att-001")
+            .py_str()
+            .contains("reads 96%")
+    );
     *fx.meters.borrow_mut() = Ok(fable_meters(10.0));
     fx.clock.set(START + 7202.0);
+    let clear = fx.check();
+    assert!(matches!(get(&clear, "ready"), Value::Bool(true)));
+    assert_eq!(get(&clear, "blocked").py_str(), "[]");
+    assert_eq!(get(&clear, "model_limit_stops").py_str(), "{}");
     assert_eq!(fx.run(None), 0, "{:?}", fx.events());
     assert_eq!(fx.launched().len(), 5);
     assert_eq!(fx.launched()[4], "run-a replace att-001");
