@@ -17,8 +17,8 @@
 //! match the final request, and the transcript records nothing after that request. The client can also skip the last
 //! line of a request in the middle of a transcript, and no receipt covers that request. When a model has exactly one
 //! unfinished request left, its input, cache-write and cache-read sums equal the session's, and the session records
-//! more output, the extra output tokens are that request's. The repaired sums are then checked against the last `cost-state` record of each
-//! session, per model and token category.
+//! more output, the extra output tokens are that request's. The repaired sums are then checked against the last
+//! `cost-state` record of each session, per model and token category.
 //!
 //! A context compaction is a billed request the client counts in the session totals but writes to no transcript, so
 //! the sums of a session with a `compact_boundary` record fall short of its totals and stay incomplete.
