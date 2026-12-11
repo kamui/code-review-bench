@@ -603,30 +603,31 @@ fn a_review_the_model_limit_refused_stops_the_queue_and_is_replaced_once_the_lim
     );
     *fx.meters.borrow_mut() = Ok(fable_meters(96.0));
     fx.clock.set(START + 3601.0);
-    assert_eq!(fx.run(None), 0);
-    assert_eq!(
-        fx.launched().len(),
-        1,
-        "no replacement starts while the limit is at the stop"
-    );
-    assert!(
-        get(&fx.events().pop().expect("an event"), "stopped")
-            .py_str()
-            .starts_with("the plan's Fable limit (weekly_scoped) reads 96%")
-    );
-    *fx.meters.borrow_mut() = Ok(fable_meters(10.0));
-    fx.clock.set(START + 7202.0);
     assert_eq!(fx.run(None), 0, "{:?}", fx.events());
     assert_eq!(
         fx.launched(),
         [
             "run-a t1/arm-a/1",
-            "run-a replace att-001",
-            "run-b t1/arm-c/1",
             "run-a t1/arm-b/1",
+            "run-b t1/arm-c/1",
             "run-b t1/arm-c/2"
-        ]
+        ],
+        "cells on other models go on while the limited attempt waits"
     );
+    assert!(
+        get(&fx.events().pop().expect("an event"), "stopped")
+            .py_str()
+            .starts_with("run-a/att-001: the plan's Fable limit (weekly_scoped) reads 96%")
+    );
+    *fx.meters.borrow_mut() = Ok(fable_meters(10.0));
+    fx.clock.set(START + 7202.0);
+    assert_eq!(fx.run(None), 0, "{:?}", fx.events());
+    assert_eq!(fx.launched().len(), 5);
+    assert_eq!(fx.launched()[4], "run-a replace att-001");
+    assert!(matches!(
+        get(&fx.events().pop().expect("an event"), "completed"),
+        Value::Bool(true)
+    ));
     let digest = sha256_file(&fx.work(RUN_A).join("att-001/stdout.jsonl")).expect("hash");
     let replacement = fx
         .lines("calls.log")

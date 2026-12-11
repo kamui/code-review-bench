@@ -2147,7 +2147,9 @@ impl Verdict {
 fn verdict(run: &Run, attempt: &str) -> Q<(Verdict, String)> {
     let record = &run.filed[attempt];
     let Some(found) = diagnosis(run, attempt)? else {
-        if model_limit_refusal(run, attempt)?.is_some() {
+        if disposition(record).starts_with("stopped")
+            && model_limit_refusal(run, attempt)?.is_some()
+        {
             return Ok((
                 Verdict::ModelLimit,
                 format!(
@@ -2790,8 +2792,7 @@ fn after_launch(queue: &Queue, run: &Run, attempt: &str, filed: &Value, what: &s
     if is_valid(filed) {
         return Ok(true);
     }
-    let after = Run::open(&run.dir, &run.work)?;
-    if model_limit_refusal(&after, attempt)?.is_some() {
+    if disposition(filed).starts_with("stopped") && model_limit_refusal(run, attempt)?.is_some() {
         emit(
             queue,
             vec![(
@@ -2882,35 +2883,13 @@ fn run_queue(session: &mut Session<'_, '_>, count: Option<u64>) -> Q<u8> {
             return Err(Failure::Blocked([assessed.blocked, waits].concat()));
         }
         let runs = assessed.runs;
-        if let Some(row) = limited.first() {
-            if let Some(stop) = session.quota()? {
-                emit(queue, vec![("stopped", text(&stop))])?;
-                return Ok(0);
-            }
-            let run = runs
-                .iter()
-                .find(|run| run.id == row.run)
-                .ok_or_else(|| Failure::Input(format!("{} is not in the queue", row.run)))?;
-            if let Some(stop) = session.model_limit(run, &row.arm)? {
-                emit(queue, vec![("stopped", text(&stop))])?;
-                return Ok(0);
-            }
-            fits(queue, &runs, run, &row.arm)?;
-            let arguments = replacement(session, run, &row.attempt, Verdict::ModelLimit)?;
-            let (attempt, filed) = launch(session, run, "replace", &arguments)?;
-            launched += 1;
-            if !after_launch(queue, run, &attempt, &filed, "the replacement")? {
-                return Ok(0);
-            }
-            continue;
-        }
         let mut pending = Vec::new();
         for run in &runs {
             if let Some(key) = next_cell(run, &stopped)? {
                 pending.push((run, key));
             }
         }
-        if pending.is_empty() {
+        if limited.is_empty() && pending.is_empty() {
             let status = runs
                 .iter()
                 .map(|run| run_cell::status(run).map_err(Failure::from))
@@ -2929,8 +2908,30 @@ fn run_queue(session: &mut Session<'_, '_>, count: Option<u64>) -> Q<u8> {
             emit(queue, vec![("stopped", text(&stop))])?;
             return Ok(0);
         }
-        let mut open = Vec::new();
         let mut limits = Vec::new();
+        let mut due = None;
+        for row in &limited {
+            let run = runs
+                .iter()
+                .find(|run| run.id == row.run)
+                .ok_or_else(|| Failure::Input(format!("{} is not in the queue", row.run)))?;
+            match session.model_limit(run, &row.arm)? {
+                Some(stop) => limits.push(format!("{}/{}: {stop}", run.id, row.attempt)),
+                None if due.is_none() => due = Some((run, row)),
+                None => {}
+            }
+        }
+        if let Some((run, row)) = due {
+            fits(queue, &runs, run, &row.arm)?;
+            let arguments = replacement(session, run, &row.attempt, Verdict::ModelLimit)?;
+            let (attempt, filed) = launch(session, run, "replace", &arguments)?;
+            launched += 1;
+            if !after_launch(queue, run, &attempt, &filed, "the replacement")? {
+                return Ok(0);
+            }
+            continue;
+        }
+        let mut open = Vec::new();
         for (run, key) in pending {
             let arm = get(&run_cell::parse_key(&key)?, "arm").py_str();
             match session.model_limit(run, &arm)? {
