@@ -446,3 +446,265 @@ fn the_rendered_replay_has_each_type_row_and_the_closing_sentence() {
         "{text}"
     );
 }
+
+const POLICY_V4: &str = "bench/grading/delegation.v4.json";
+const ASK_V4: &str = r#"["cannot-tell", "relied-on", "reviews-saved-ruling"]"#;
+const PANEL: &str =
+    r#"{"blind_answers": 2, "recommender_confidence": "any", "panel": {"excludes": []}}"#;
+
+/// A version 4 policy that keeps every decision type with the owner except credit and candidates, which take
+/// `recovery` and `candidate`.
+fn policy_v4(recovery: &str, candidate: &str, always_ask: &str) -> String {
+    format!(
+        r#"{{"version": 4, "status": "draft", "receipt": null, "adoption_scope": null, "written": "before-question",
+            "always_ask": {always_ask},
+            "entry": {{"sampled": {{"decisions": 15, "pull_requests": 4, "agreement_percent": 90}},
+                "in_full": {{"decisions": 10, "pull_requests": 3, "agreement_percent": 80}}}},
+            "digest": {{"in_full": ["panel", "new-problem"], "unanimous_sample": "1-in-5"}},
+            "circuit_breaker": {{"vetoes_per_digest": 2}},
+            "decision_types": {{"pre-existing-admission": "owner", "pre-existing-raise": "owner",
+                "pre-existing-grouping": "owner", "candidate": {candidate}, "recovery": {recovery},
+                "grouping": "owner", "band": "owner", "control": "owner", "reconciliation": "owner"}}}}"#
+    )
+}
+
+fn replay_v4(root: &Path, text: &str) -> Result<replay::v4::Replay, String> {
+    std::fs::write(root.join(POLICY_V4), text).unwrap();
+    let repo = Repo::new(root.as_os_str().as_encoded_bytes());
+    let source = PyPath::new(root.join(POLICY_V4).as_os_str().as_encoded_bytes());
+    let policy =
+        bench_tools::delegation::v4::policy(&repo, &source).map_err(|raised| raised.traceback())?;
+    let pairs = summary::records(&repo).unwrap();
+    Ok(replay::v4::replay(&repo, &pairs, policy, POLICY_V4).unwrap())
+}
+
+fn replayed_v4(root: &Path, text: &str) -> Result<Value, String> {
+    replay_v4(root, text).map(|replay| replay.to_value())
+}
+
+fn member(value: &Value, key: &str) -> String {
+    pyjson::dumps(
+        value.as_object().unwrap().get(key).unwrap(),
+        &Dumps::default(),
+    )
+}
+
+/// Apply `change` to the second blind assessor's answer only.
+fn second_assessor(text: &str, change: impl Fn(&str) -> String) -> String {
+    let cut = text.find(r#"{"by": "assessor-2""#).unwrap();
+    format!("{}{}", &text[..cut], change(&text[cut..]))
+}
+
+fn does_not_recover(text: &str) -> String {
+    text.replace(
+        r#""outcome": "recovers""#,
+        r#""outcome": "does-not-recover""#,
+    )
+    .replace(
+        r#""facts": {"says_what": "yes", "identifies_cause": "yes"}"#,
+        r#""facts": {"says_what": "no", "identifies_cause": "no"}"#,
+    )
+}
+
+fn new_problem(text: &str) -> String {
+    text.replace(
+        r#""decision_type": "recovery""#,
+        r#""decision_type": "candidate""#,
+    )
+    .replace(r#""outcome": "recovers""#, r#""outcome": "problem""#)
+    .replace(FACTS, "")
+    .replace(
+        r#""dossier": null"#,
+        r#""dossier": "docs/research/earned-2026-01-01""#,
+    )
+}
+
+#[test]
+fn v4_unanimous_answers_settle_in_the_sampled_tier_and_meet_its_bar() {
+    let root = root("v4-unanimous");
+    let replayed = replayed_v4(&root.0, &policy_v4(PANEL, r#""owner""#, ASK_V4)).unwrap();
+    let credit = row(&replayed, "recovery");
+    assert!(
+        credit.contains(concat!(
+            r#""unanimous": {"passed": 15, "stands": 15, "pull_requests": ["t-1", "t-2", "t-3", "t-4"], "#,
+            r#""entry_bar_met": true"#
+        )) && credit.contains(r#""panel": {"passed": 0,"#),
+        "{credit}"
+    );
+    assert_eq!(
+        member(&replayed, "rounds"),
+        concat!(
+            r#"[{"round": "earned", "unanimous": 15, "unanimous_sampled": 3, "panel": 0, "#,
+            r#""new_problems": 0, "owner": 0, "vetoes": {}, "circuit_breaker": []}]"#
+        )
+    );
+}
+
+/// When one blind answer dissents, the panel majority settles the decision unless the type has no panel or the
+/// panel cannot settle that outcome.
+#[test]
+fn v4_a_panel_majority_settles_a_dissent_only_where_the_policy_gives_one() {
+    let root = root("v4-panel");
+    rewrite(
+        &root.0,
+        1,
+        |text| second_assessor(text, does_not_recover),
+        keep,
+    );
+
+    let panel = row(
+        &replayed_v4(&root.0, &policy_v4(PANEL, r#""owner""#, ASK_V4)).unwrap(),
+        "recovery",
+    );
+    assert!(
+        panel.contains(r#""unanimous": {"passed": 14,"#)
+            && panel.contains(r#""panel": {"passed": 1, "stands": 1, "pull_requests": ["t-1"], "entry_bar_met": false"#),
+        "{panel}"
+    );
+
+    let excluded = PANEL.replace(r#""excludes": []"#, r#""excludes": ["recovers"]"#);
+    let held = row(
+        &replayed_v4(&root.0, &policy_v4(&excluded, r#""owner""#, ASK_V4)).unwrap(),
+        "recovery",
+    );
+    assert!(
+        held.contains(r#""panel": {"passed": 0,"#)
+            && held.contains(r#""agreed_and_held": 1, "owner": [{"reason": "an outcome a panel cannot settle", "decisions": 1}]"#),
+        "{held}"
+    );
+
+    let none = row(
+        &replayed_v4(&root.0, &policy_v4(AGREED, r#""owner""#, ASK_V4)).unwrap(),
+        "recovery",
+    );
+    assert!(
+        none.contains(r#""agreed_and_held": 0, "owner": [{"reason": "no answer the gate accepts", "decisions": 1}]"#),
+        "{none}"
+    );
+}
+
+/// A new problem meets the bar of a tier read in full, apart from the type's other outcomes, and goes to the owner
+/// while `always_ask` keeps `problem`.
+#[test]
+fn v4_new_problems_are_counted_apart_and_held_while_always_ask_keeps_problem() {
+    let root = root("v4-problem");
+    let groups: Vec<String> = (1..=15)
+        .map(|n| {
+            let before = json(&std::fs::read_to_string(rulings(&root.0, n).0).unwrap());
+            let group = member(&before, "group");
+            format!(
+                r#"{{"kind": "candidate", "group": {group}, "recommendation": "outside-scope"}}"#
+            )
+        })
+        .collect();
+    std::fs::write(
+        root.0.join("docs/research/earned-2026-01-01/summary.json"),
+        format!("[{}]", groups.join(", ")),
+    )
+    .unwrap();
+    for n in 1..=15 {
+        rewrite(&root.0, n, new_problem, new_problem);
+    }
+
+    let opened = row(
+        &replayed_v4(&root.0, &policy_v4(r#""owner""#, PANEL, ASK_V4)).unwrap(),
+        "candidate",
+    );
+    assert!(
+        opened.contains(r#""unanimous": {"passed": 0,"#)
+            && opened.contains(r#""new_problems": {"passed": 15, "stands": 15, "pull_requests": ["t-1", "t-2", "t-3", "t-4"], "entry_bar_met": true"#),
+        "{opened}"
+    );
+
+    let kept = row(
+        &replayed_v4(
+            &root.0,
+            &policy_v4(
+                r#""owner""#,
+                PANEL,
+                r#"["cannot-tell", "relied-on", "problem", "reviews-saved-ruling"]"#,
+            ),
+        )
+        .unwrap(),
+        "candidate",
+    );
+    assert!(
+        kept.contains(r#""new_problems": {"passed": 0,"#)
+            && kept.contains(
+                r#""owner": [{"reason": "an outcome reserved to the owner", "decisions": 15}]"#
+            ),
+        "{kept}"
+    );
+}
+
+/// Each settlement the owner decided otherwise is a veto in its round's digest, and the breaker trips at the
+/// policy's count.
+#[test]
+fn v4_two_vetoes_of_one_type_in_a_round_trip_the_circuit_breaker() {
+    let root = root("v4-breaker");
+    for n in [2, 3] {
+        rewrite(&root.0, n, keep, |text| {
+            does_not_recover(text).replace(r#""miss": null"#, MISS)
+        });
+    }
+    let replay = replay_v4(&root.0, &policy_v4(PANEL, r#""owner""#, ASK_V4)).unwrap();
+    let replayed = replay.to_value();
+    assert!(
+        member(&replayed, "rounds")
+            .contains(r#""vetoes": {"recovery": 2}, "circuit_breaker": ["recovery"]"#),
+        "{}",
+        member(&replayed, "rounds")
+    );
+    assert!(
+        row(&replayed, "recovery").contains(r#""unanimous": {"passed": 15, "stands": 13,"#),
+        "{}",
+        row(&replayed, "recovery")
+    );
+    let text = replay.render();
+    assert!(
+        text.contains("| earned | 15 | 3 | 0 | 0 | 0 | recovery 2 | recovery |"),
+        "{text}"
+    );
+}
+
+#[test]
+fn v4_a_policy_the_replay_would_not_apply_as_written_is_refused() {
+    let root = root("v4-refused");
+    let refusal = |text: &str| replayed_v4(&root.0, text).unwrap_err();
+    let policy = policy_v4(PANEL, r#""owner""#, ASK_V4);
+    assert_eq!(
+        refusal(&policy.replace(r#""version": 4"#, r#""version": 3"#)),
+        "ValueError: unsupported replay policy: the version 4 replay reads version 4"
+    );
+    assert_eq!(
+        refusal(&policy.replace(r#""status": "draft""#, r#""status": "draft", "levels": []"#)),
+        "ValueError: unsupported replay policy: `levels` is a term the replay does not know"
+    );
+    assert_eq!(
+        refusal(&policy_v4(
+            PANEL,
+            r#""owner""#,
+            r#"["cannot-tell", "relied-on"]"#
+        )),
+        "ValueError: unsupported replay policy: `always_ask` must keep cannot-tell, relied-on and reviews-saved-ruling"
+    );
+    assert_eq!(
+        refusal(&policy.replace(
+            r#""band": "owner""#,
+            r#""band": {"blind_answers": 1, "recommender_confidence": "any", "panel": {"excludes": []}}"#
+        )),
+        "ValueError: unsupported replay policy: `band` has a panel, and its records hold 1 blind answers, not 2"
+    );
+    assert_eq!(
+        refusal(&policy.replace(r#""1-in-5""#, r#""every""#)),
+        "ValueError: unsupported replay policy: `digest.unanimous_sample` must read 1-in-N"
+    );
+}
+
+#[test]
+fn the_shipped_v4_draft_parses() {
+    let root = repository();
+    let repo = Repo::new(root.as_os_str().as_encoded_bytes());
+    let source = PyPath::new(root.join(POLICY_V4).as_os_str().as_encoded_bytes());
+    assert!(bench_tools::delegation::v4::policy(&repo, &source).is_ok());
+}
