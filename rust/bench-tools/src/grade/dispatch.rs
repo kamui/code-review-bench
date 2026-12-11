@@ -42,6 +42,7 @@ mod pi;
 
 /// The grader client a dispatch or preflight checks.
 pub struct Client {
+    pub probe_cache: Option<PathBuf>,
     pub model: String,
     pub expected_cli_version: String,
     /// Authorizes a client that has no per-session dollar limit (Codex or Pi).
@@ -58,8 +59,6 @@ pub struct Dispatch {
     /// The run directory whose `charges.jsonl` gets the charge, with its step label.
     pub charge: Option<(PathBuf, String)>,
     pub timeout: u64,
-    /// A directory of client probe receipts that dispatches with the same client, bench-tools and model reuse.
-    pub probe_cache: Option<PathBuf>,
 }
 
 fn inconsistent<T>(message: impl Into<String>) -> R<T> {
@@ -375,7 +374,23 @@ fn cached_probe(
         let probed = get(saved, "probed_at_epoch").and_then(|at| at.py_str().parse::<u64>().ok());
         get(saved, "identity").map(json) == Some(json(identity))
             && probed.is_some_and(|probed| probed <= at && at - probed < PROBE_CACHE_SECONDS)
-            && get(saved, "receipt").is_some_and(|receipt| receipt.as_object().is_some())
+            && get(saved, "probed_at")
+                .and_then(Value::as_str)
+                .is_some_and(|time| !time.is_empty())
+            && matches!(get(saved, "probe_seconds"), Some(Value::Float(seconds)) if *seconds >= 0.0)
+            && get(saved, "receipt").is_some_and(|receipt| {
+                [
+                    "all_tools_completed",
+                    "ambient_markers_absent",
+                    "inspection_completed",
+                ]
+                .iter()
+                .all(|key| matches!(get(receipt, key), Some(Value::Bool(true))))
+                    && matches!(get(receipt, "paid_calls"), Some(Value::Int(n)) if n == "0")
+                    && get(receipt, "tools")
+                        .and_then(Value::as_array)
+                        .is_some_and(|tools| !tools.is_empty())
+            })
     });
     let (mut receipt, entry, reused) = match saved {
         Some(saved) if fresh => {
@@ -878,7 +893,7 @@ fn dispatch_claude(runner: &Runner, options: &Dispatch) -> R<Outcome> {
         &work,
         &options.key,
         &options.client.model,
-        options.probe_cache.as_deref(),
+        options.client.probe_cache.as_deref(),
     )?;
     let rate = rate_for(runner, &options.client.model)?;
     let user_home = client::user_home();
@@ -1287,7 +1302,7 @@ fn dispatch_codex(runner: &Runner, options: &Dispatch) -> R<Outcome> {
         &work,
         &options.key,
         &options.client.model,
-        options.probe_cache.as_deref(),
+        options.client.probe_cache.as_deref(),
     )?;
     let dispatched_at = now();
     insert(&mut enforcement, "native_tools", text("mcp-metadata-only"));
@@ -1403,7 +1418,7 @@ pub fn preflight(
     printed: &mut Vec<u8>,
 ) -> R<()> {
     client_preflight(runner, grader)?;
-    client_probe(runner, &grader.model)?;
+    probe_with(runner, &grader.model, grader.probe_cache.as_deref())?;
     let mut checked = Vec::new();
     preflight_inputs(options, targets, work_root, key_root, runner, &mut checked)
         .inspect_err(|_| printed.extend(&checked))?;
@@ -1465,7 +1480,7 @@ mod tests {
         let probe = || {
             probes.set(probes.get() + 1);
             Ok(parse(&format!(
-                r#"{{"client": "claude", "run": {}}}"#,
+                r#"{{"tools":["validate"],"inspection_completed":true,"all_tools_completed":true,"ambient_markers_absent":true,"paid_calls":0,"run":{}}}"#,
                 probes.get()
             )))
         };
@@ -1494,6 +1509,15 @@ mod tests {
         let earlier = cached_probe(&cache, &identity("a"), 999, probe).unwrap();
         assert!(!reused(&earlier), "a receipt from the future is not reused");
         assert_eq!(probes.get(), 4);
+        for changed in [
+            r#"{"client_sha256":"a","bench_tools_sha256":"new","model":"m"}"#,
+            r#"{"client_sha256":"a","bench_tools_sha256":"b","model":"other"}"#,
+        ] {
+            assert!(!reused(
+                &cached_probe(&cache, &parse(changed), 1000, probe).unwrap()
+            ));
+        }
+        assert_eq!(probes.get(), 6);
         let _ = std::fs::remove_dir_all(&cache);
     }
 

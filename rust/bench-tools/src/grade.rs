@@ -318,6 +318,18 @@ pub const DETERMINISTIC_EMPTY: &str = "deterministic-empty";
 
 const EMPTY_REMEDIES: &str = "The review has no items, so it proposes no remedy.";
 
+pub(crate) fn clean_parse(doc: &Value) -> bool {
+    let Some(fields) = doc.as_object() else {
+        return false;
+    };
+    matches!(
+        fields.get("parse_status").and_then(Value::as_str),
+        Some("parsed" | "empty")
+    ) && fields
+        .get("parse_notes")
+        .is_none_or(|notes| matches!(notes, Value::Array(values) if values.is_empty()))
+}
+
 /// Why `attempts` is not a batch whose verdicts follow without a grader: each selected saved review must be
 /// admitted, parsed or empty with no unparsed region, and hold no items. Empty when the batch qualifies.
 pub fn not_empty(attempts: &[(String, Value)], docs: &[(String, Value)]) -> R<Vec<String>> {
@@ -335,7 +347,7 @@ pub fn not_empty(attempts: &[(String, Value)], docs: &[(String, Value)]) -> R<Ve
             problems.push(format!("{name}: no readable normalized review"));
             continue;
         };
-        if !pyvalue::one_of(pyvalue::get(doc, "parse_status")?, &["parsed", "empty"]) {
+        if !clean_parse(doc) {
             problems.push(format!("{name}: the review did not parse cleanly"));
         }
         let items = items_of(doc).len();

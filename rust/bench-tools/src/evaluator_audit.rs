@@ -447,7 +447,7 @@ fn coverage(units: &[Value], field: &str) -> R<Value> {
     mapping(Map(counted), |count| Ok(int(count)))
 }
 
-fn sample_of(plan: &Value, units: &Map<Value>) -> R<Object> {
+fn sample_of(plan: &Value, units: &Map<Value>, excluded: usize) -> R<Object> {
     let mut populations: Map<Vec<Value>> = Map::default();
     for stratum in each(at(plan, "strata")?)?.iter() {
         let name = at(stratum, "id")?;
@@ -498,6 +498,12 @@ fn sample_of(plan: &Value, units: &Map<Value>) -> R<Object> {
         object(vec![("tasks", tasks), ("configurations", configurations)]),
     );
     found.insert("batches".to_string(), Value::Array(listed));
+    if excluded > 0 {
+        found.insert(
+            "deterministic_empty_units_excluded".to_string(),
+            int(excluded),
+        );
+    }
     Ok(found)
 }
 
@@ -558,12 +564,12 @@ fn drawn_sample(root: &Root, current: &[u8]) -> R<(PyPath, Value)> {
     }
     let audits = current_grading::read_json(&root.local(current)?.join(b"audits.json"))?;
     let plan = at(&audits, "plan")?;
-    let (units, _) = units_of(
+    let (units, excluded) = units_of(
         &current_grading::inventory(root)?,
         at(&current_grading::read_json(&grades)?, "batches")?,
         at(&sample, "tasks")?,
     )?;
-    for (field, value) in sample_of(plan, &units)?.iter() {
+    for (field, value) in sample_of(plan, &units, excluded)?.iter() {
         if !pyvalue::get(&sample, field)?.py_eq(value) {
             return Err(Failure::Inconsistent(
                 b"sample.json is not the draw that the pinned grades, the task facts it pins, the declared sizes and \
@@ -1298,7 +1304,7 @@ fn draw(root: &Root, current: &[u8]) -> R<Done> {
     let out = audit_dir(root, current)?;
     let tasks = task_facts(&documents)?;
     let (units, excluded) = units_of(&selected, at(documents.get("grade"), "batches")?, &tasks)?;
-    let sample = sample_of(plan, &units)?;
+    let sample = sample_of(plan, &units, excluded)?;
     let mut record = Object::default();
     record.insert("contract".to_string(), text("evaluator-audit-sample/v2"));
     record.insert("drawn_at".to_string(), now());
@@ -1323,12 +1329,6 @@ fn draw(root: &Root, current: &[u8]) -> R<Done> {
     record.insert("tasks".to_string(), tasks);
     for (key, value) in sample.iter() {
         record.insert(key.clone(), value.clone());
-    }
-    if excluded > 0 {
-        record.insert(
-            "deterministic_empty_units_excluded".to_string(),
-            Value::Int(excluded.to_string()),
-        );
     }
     let record = Value::Object(record);
     save_new(&out.join(b"sample.json"), &record)?;
@@ -3189,6 +3189,18 @@ mod tests {
         let identifiers: Vec<String> = units.0.iter().map(|(id, _)| id.py_str()).collect();
         assert_eq!(identifiers, ["r1/a1#f1", "r1/a1#f2"]);
         assert_eq!(excluded, 1);
+        let plan = parse(
+            r#"{"seed":"test","strata":[{"id":"missed","unit":"family-review"}],"sample":{"sizes":[{"stratum":"missed","size":"all"}]}}"#,
+        );
+        let sample = sample_of(&plan, &units, excluded).unwrap();
+        assert_eq!(
+            sample
+                .get("deterministic_empty_units_excluded")
+                .unwrap()
+                .py_str(),
+            "1"
+        );
+        assert_eq!(sample.get("units").unwrap().as_array().unwrap().len(), 2);
     }
 
     #[test]

@@ -979,6 +979,7 @@ struct Controller<'e> {
     /// Rows whose latest attempt `grade prepare` is preparing, and rows whose latest attempt has its key.
     preparing: BTreeSet<usize>,
     prepared: HashSet<usize>,
+    deterministic: HashSet<usize>,
     /// Mapped or blocked attempts waiting for their archive, and the number being archived.
     unarchived: VecDeque<(usize, PathBuf)>,
     archiving: usize,
@@ -1164,6 +1165,7 @@ impl<'e> Controller<'e> {
             queue: VecDeque::new(),
             preparing: BTreeSet::new(),
             prepared: HashSet::new(),
+            deterministic: HashSet::new(),
             unarchived: VecDeque::new(),
             archiving: 0,
             retries_per_batch,
@@ -1451,21 +1453,26 @@ impl<'e> Controller<'e> {
             .map_or(&[], Vec::as_slice)
     }
 
-    /// Whether the row's batch is filed without a grader: every planned review is admitted, parsed and empty.
-    fn empty(&self, index: usize) -> bool {
+    fn eligible_for_empty(&self, index: usize) -> bool {
         let reviews = self.reviews(index);
-        !reviews.is_empty()
-            && reviews.iter().all(|review| {
-                optional(review, "items").map(Value::py_str).as_deref() == Some("0")
-                    && matches!(
-                        optional(review, "parseStatus").and_then(Value::as_str),
-                        Some("parsed" | "empty")
-                    )
-                    && optional(review, "admission")
-                        .and_then(|admission| optional(admission, "state"))
-                        .and_then(Value::as_str)
-                        == Some("admitted")
-            })
+        !reviews.is_empty() && reviews.iter().all(|review| {
+            if !matches!(optional(review, "items"), Some(Value::Int(n)) if n == "0")
+                || !matches!(optional(review, "parseStatus").and_then(Value::as_str), Some("parsed" | "empty"))
+                || optional(review, "admission")
+                    .and_then(|admission| optional(admission, "state"))
+                    .and_then(Value::as_str) != Some("admitted")
+            {
+                return false;
+            }
+            optional(review, "review")
+                .and_then(|pin| optional(pin, "path"))
+                .and_then(Value::as_str)
+                .and_then(|path| read_json(&self.root.join(path)).ok())
+                .is_some_and(|doc| {
+                    crate::grade::clean_parse(&doc)
+                        && matches!(optional(&doc, "items"), Some(Value::Array(items)) if items.is_empty())
+                })
+        })
     }
 
     fn check_inputs(&self, index: usize) -> R<()> {
@@ -1751,6 +1758,9 @@ impl<'e> Controller<'e> {
         let mut runs: Vec<(String, Vec<String>)> = Vec::new();
         for index in self.queue.clone() {
             self.check_inputs(index)?;
+            if self.deterministic.contains(&index) {
+                continue;
+            }
             let (run, target) = self.batch(index);
             match runs.iter_mut().find(|(name, _)| *name == run) {
                 Some((_, targets)) => targets.push(target),
@@ -1775,6 +1785,8 @@ impl<'e> Controller<'e> {
                 self.grader.model.clone().into(),
                 "--expected-cli-version".into(),
                 self.cli_version.clone().into(),
+                "--probe-cache".into(),
+                self.directory.join("client-probe").into(),
             ];
             args.extend(self.context.iter().cloned());
             for target in targets {
@@ -1894,7 +1906,7 @@ impl<'e> Controller<'e> {
             self.prepared.insert(index);
             return Ok(None);
         }
-        let step = if self.empty(index) {
+        let step = if self.deterministic.contains(&index) {
             "prepare-empty"
         } else {
             "prepare"
@@ -2134,7 +2146,19 @@ impl<'e> Controller<'e> {
         if self.queue.is_empty() || self.stopped.is_some() || self.limited(limit, 0) {
             return Ok(());
         }
-        let quoted = self.quote(self.queue[0]);
+        for &index in &self.queue {
+            if self.eligible_for_empty(index) {
+                self.deterministic.insert(index);
+            }
+        }
+        let Some(&first_paid) = self
+            .queue
+            .iter()
+            .find(|index| !self.deterministic.contains(*index))
+        else {
+            return Ok(());
+        };
+        let quoted = self.quote(first_paid);
         let funded = match quoted {
             Ok(quote) => self.fundable(quote.budget, quote.settled),
             Err(error) => Err(error),
@@ -2183,7 +2207,7 @@ impl<'e> Controller<'e> {
             {
                 break;
             }
-            if self.empty(index) {
+            if self.deterministic.contains(&index) {
                 self.queue.pop_front();
                 self.prepared.remove(&index);
                 let outcome = self.file_empty(index);

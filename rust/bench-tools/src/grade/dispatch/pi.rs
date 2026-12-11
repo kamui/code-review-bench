@@ -181,7 +181,7 @@ pub(super) fn dispatch(runner: &Runner, options: &Dispatch) -> R<Outcome> {
         &work,
         &options.key,
         model,
-        options.probe_cache.as_deref(),
+        options.client.probe_cache.as_deref(),
     )?;
     let rate = rate_for(runner, model)?.unwrap_or(Value::Null);
     let session_id = clean_context::uuid4().map_err(input)?;

@@ -1550,6 +1550,9 @@ struct GradeSources {
 
 #[derive(Args)]
 struct GradeClient {
+    /// Reuse client probe receipts in this directory for up to 12 hours.
+    #[arg(long, allow_negative_numbers = true)]
+    probe_cache: Option<PathBuf>,
     #[arg(long, required = true, allow_negative_numbers = true)]
     model: String,
     #[arg(long, required = true, allow_negative_numbers = true)]
@@ -1563,6 +1566,7 @@ impl GradeClient {
     fn into_client(self) -> grade::dispatch::Client {
         grade::dispatch::Client {
             model: self.model,
+            probe_cache: self.probe_cache,
             expected_cli_version: self.expected_cli_version,
             allow_unbounded: self.allow_unbounded,
         }
@@ -1673,10 +1677,6 @@ enum GradeCommand {
         step: Option<String>,
         #[arg(long, default_value_t = 5400, allow_negative_numbers = true)]
         timeout: u64,
-        /// Reuse a client probe receipt from this directory for 12 hours while the client, bench-tools and model
-        /// are unchanged.
-        #[arg(long, allow_negative_numbers = true)]
-        probe_cache: Option<PathBuf>,
     },
     /// Check a prepared workspace against its key.
     #[command(infer_long_args = true)]
@@ -6122,7 +6122,6 @@ fn run_grade(command: GradeCommand) -> Result<ExitCode, ExitCode> {
                 run,
                 step,
                 timeout,
-                probe_cache,
             } => grade::dispatch::dispatch(
                 &runner,
                 &grade::dispatch::Dispatch {
@@ -6133,7 +6132,6 @@ fn run_grade(command: GradeCommand) -> Result<ExitCode, ExitCode> {
                     max_budget_usd,
                     charge: run.zip(step),
                     timeout,
-                    probe_cache,
                 },
             ),
             GradeCommand::CheckPrepared {

@@ -136,13 +136,14 @@ pub fn read_verdicts(work: &PyPath) -> R<(Vec<u8>, Value, Vec<String>)> {
 
 /// `bench-tools grade validate`.
 pub fn validate(work: &[u8]) -> R<Vec<u8>> {
-    let (_, _, problems) = read_verdicts(&PyPath::new(work))?;
+    let (_, verdicts, mut problems) = read_verdicts(&PyPath::new(work))?;
     if problems.is_empty() {
         return Ok(
             b"verdicts.json satisfies the blinded output contract; no judgment was checked\n"
                 .to_vec(),
         );
     }
+    problems.extend(grading_validation::duplicate_group_hints(&verdicts));
     inconsistent(problems.join("\n"))
 }
 

@@ -269,7 +269,11 @@ impl Effects for Fake {
             .collect();
         self.calls.lock().unwrap().push(args.clone());
         assert_eq!(args[0], "grade");
-        let step = args[1].clone();
+        let step = if args[1] == "map-empty" {
+            "map".to_string()
+        } else {
+            args[1].clone()
+        };
         {
             let mut steps = self.steps.lock().unwrap();
             let mut overlapped = self.overlapped.lock().unwrap();
@@ -406,7 +410,15 @@ impl Bench {
         let mut order = Vec::new();
         let mut rows = Vec::new();
         for target in targets {
-            write(&root.join(format!("reviews/{target}.md")), target);
+            let notes = if *target == "residual" {
+                r#"["unparsed text"]"#
+            } else {
+                "[]"
+            };
+            write(
+                &root.join(format!("reviews/{target}.md")),
+                &format!(r#"{{"parse_status":"empty","items":[],"parse_notes":{notes}}}"#),
+            );
             write(&root.join(format!("records/{target}.json")), "{}");
             reviews.push(format!(
                 r#"{{"run": "{RUN}", "target": "{target}", "items": 10, "review": {}, "record": {}}}"#,
@@ -672,6 +684,11 @@ fn maps_every_batch_within_its_reservation() {
     }
     assert!(!dispatch.contains(&"--allow-unbounded".to_string()));
     let cache = bench.directory.join("client-probe");
+    assert!(
+        preflight[0]
+            .windows(2)
+            .any(|pair| pair[0] == "--probe-cache" && Path::new(&pair[1]) == cache)
+    );
     assert!(
         dispatch
             .windows(2)
@@ -1530,6 +1547,7 @@ fn an_empty_batch_is_mapped_with_no_reservation_or_session() {
         states(&[("t1", "mapped"), ("t2", "mapped"), ("t3", "mapped")])
     );
     assert_eq!(bench.dispatched(), ["t3"]);
+    assert_eq!(bench.fake.peaks.lock().unwrap()["map"], 1);
     assert_eq!(bench.fake.calls("prepare-empty").len(), 2);
     assert_eq!(bench.fake.calls("prepare").len(), 1);
     assert_eq!(bench.fake.calls("map-empty").len(), 2);
@@ -1553,20 +1571,34 @@ fn an_empty_batch_is_mapped_with_no_reservation_or_session() {
 
 #[test]
 fn a_review_not_admitted_or_parsed_or_with_items_goes_to_a_grader() {
-    let bench = Bench::with(&["t1", "t2", "t3"], CLAUDE, |plan| {
+    let bench = Bench::with(&["t1", "t2", "t3", "residual"], CLAUDE, |plan| {
         reviewed(
             plan,
             &[
                 ("t1", "0", "empty", "excluded"),
                 ("t2", "0", "unresolved", "admitted"),
                 ("t3", "1", "parsed", "admitted"),
+                ("residual", "0", "empty", "admitted"),
             ],
         );
     });
     assert_eq!(bench.run(), Ok(0));
-    assert_eq!(bench.dispatched(), ["t1", "t2", "t3"]);
+    assert_eq!(bench.dispatched(), ["t1", "t2", "t3", "residual"]);
     assert_eq!(bench.fake.calls("prepare-empty").len(), 0);
     assert_eq!(bench.fake.calls("map-empty").len(), 0);
+}
+
+#[test]
+fn an_empty_queue_needs_no_client_probe_or_quota() {
+    let bench = Bench::with(&["t1"], CLAUDE, |plan| {
+        reviewed(plan, &[("t1", "0", "empty", "admitted")]);
+    });
+    bench.script().usage = Err("no stored sign-in".into());
+    assert_eq!(bench.run(), Ok(0));
+    assert!(bench.fake.calls("preflight").is_empty());
+    assert_eq!(bench.fake.calls("map-empty").len(), 1);
+    assert_eq!(bench.run(), Ok(0));
+    assert_eq!(bench.fake.calls("map-empty").len(), 1);
 }
 
 #[test]
