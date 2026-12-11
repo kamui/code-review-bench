@@ -24,8 +24,8 @@ impl Drop for Scratch {
 fn target(archive: &str) -> Value {
     pyjson::loads(
         &format!(
-            r#"{{"id": "t-base-1", "head": "2c250a4cb102616a863cfbf61e12b4c1ed797904",
-                "merge_base": "2222222222222222222222222222222222222222", "diff_manifest_sha256": "cc",
+            r#"{{"id": "t-base-1", "head": "fede4c3b4cfbd9a7c8033532181758f85b5b467a",
+                "local_base_branch": "main", "merge_base": "2c250a4cb102616a863cfbf61e12b4c1ed797904", "diff_manifest_sha256": "cc",
                 "provisioning": {{"dependency_identity": [{{"name": "cache archive (x)", "sha256": "{archive}"}}],
                 "platform": "measured at some time"}}}}"#
         ),
@@ -54,7 +54,9 @@ fn build<'a>(count: &'a Cell<usize>) -> impl FnOnce(&Path) -> R<Value> + 'a {
         std::fs::create_dir_all(clone).unwrap();
         sh(
             clone,
-            "git init -q . && GIT_AUTHOR_DATE='1000000000 +0000' GIT_COMMITTER_DATE='1000000000 +0000' git -c user.name=t -c user.email=t@e commit -q --allow-empty -m base \
+            "git init -q -b main . && export GIT_AUTHOR_DATE='1000000000 +0000' GIT_COMMITTER_DATE='1000000000 +0000' && git -c user.name=t -c user.email=t@e commit -q --allow-empty -m base \
+             && git checkout -qb review-head && echo pr > change && git add change \
+             && git -c user.name=t -c user.email=t@e commit -qm head \
              && printf 'node_modules\\n' > .git/info/exclude && mkdir node_modules \
              && echo dep > node_modules/dep.js",
         );
@@ -76,7 +78,7 @@ fn a_base_is_built_once_and_every_later_batch_reuses_it() {
     let name = first.clone.parent().unwrap().file_name().unwrap();
     assert!(
         name.to_string_lossy()
-            .starts_with("t-base-1.2c250a4cb102616a863cfbf61e12b4c1ed797904.")
+            .starts_with("t-base-1.fede4c3b4cfbd9a7c8033532181758f85b5b467a.")
     );
     let other = ensure(&scratch.0, &recipe(&target("bb"), &policy()), build(&count)).unwrap();
     assert_eq!(count.get(), 2, "another cache archive is another base");
@@ -173,4 +175,60 @@ fn a_command_policy_pinning_a_shared_clone_reports_a_changed_receipt_or_checkout
         Some("the shared clone changed: its working tree changed")
     );
     assert_eq!(pinned_problem(&object(Vec::new())), None);
+}
+
+fn refuse_drift(label: &str, change: &str) {
+    let scratch = Scratch::new(label);
+    let wanted = recipe(&target("aa"), &policy());
+    let count = Cell::new(0);
+    let base = ensure(&scratch.0, &wanted, build(&count)).unwrap();
+    let pinned = object(vec![(
+        "shared_clone",
+        object(vec![
+            ("source", text(&base.clone.to_string_lossy())),
+            ("receipt_sha256", text(&base.receipt_sha256)),
+        ]),
+    )]);
+    sh(&base.clone, change);
+    assert_eq!(
+        git(
+            &base.clone,
+            &["status", "--porcelain", "--untracked-files=all"]
+        )
+        .unwrap(),
+        ""
+    );
+    assert!(
+        ensure(&scratch.0, &wanted, build(&count)).is_err(),
+        "{change}"
+    );
+    assert!(pinned_problem(&pinned).is_some(), "{change}");
+    assert_eq!(count.get(), 1);
+}
+
+#[test]
+fn refuses_a_moved_base_that_empties_the_diff() {
+    refuse_drift(
+        "base-ref",
+        "git branch -f main HEAD && git diff --quiet main..review-head",
+    );
+}
+
+#[test]
+fn refuses_a_moved_review_head_with_unchanged_checkout() {
+    refuse_drift(
+        "head-ref",
+        "git checkout -q --detach && git branch -f review-head main",
+    );
+}
+
+#[test]
+fn refuses_changed_ignored_dependencies() {
+    refuse_drift("ignored", "echo bad > node_modules/dep.js");
+    refuse_drift("deleted", "rm node_modules/dep.js");
+}
+
+#[test]
+fn refuses_changed_restored_cache() {
+    refuse_drift("cache", "echo bad > ../clone-cache/dep.js");
 }

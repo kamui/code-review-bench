@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 pub const RECEIPT: &str = "base-receipt.json";
-const CONTRACT: &str = "grading-base/v1";
+const CONTRACT: &str = "grading-base/v2";
 
 /// A verified base: its clone and the SHA-256 of its receipt.
 pub struct Base {
@@ -134,14 +134,87 @@ fn git(clone: &Path, arguments: &[&str]) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&done.stdout).trim().to_string())
 }
 
+fn outputs_sha256(clone: &Path) -> Result<String, String> {
+    use std::io::{self, Read};
+    use std::os::unix::fs::MetadataExt;
+
+    fn visit(
+        path: &Path,
+        clone: &Path,
+        hash: &mut sha256::Sha256,
+        buffer: &mut [u8],
+    ) -> io::Result<()> {
+        let meta = std::fs::symlink_metadata(path)?;
+        hash.update(path.as_os_str().as_bytes());
+        hash.update(b"\0");
+        hash.update(&meta.mode().to_be_bytes());
+        if meta.is_dir() {
+            let mut entries = std::fs::read_dir(path)?.collect::<io::Result<Vec<_>>>()?;
+            entries.sort_by_key(std::fs::DirEntry::file_name);
+            for entry in entries {
+                if path != clone || entry.file_name() != ".git" {
+                    visit(&entry.path(), clone, hash, buffer)?;
+                }
+            }
+        } else if meta.is_symlink() {
+            hash.update(std::fs::read_link(path)?.as_os_str().as_bytes());
+            hash.update(b"\0");
+        } else if meta.is_file() {
+            let mut file = std::fs::File::open(path)?;
+            let mut content = sha256::Sha256::new();
+            loop {
+                let n = file.read(buffer)?;
+                if n == 0 {
+                    break;
+                }
+                content.update(&buffer[..n]);
+            }
+            hash.update(&content.finalize());
+        } else {
+            return Err(io::Error::other(format!(
+                "unsupported file {}",
+                path.display()
+            )));
+        }
+        Ok(())
+    }
+
+    let mut hash = sha256::Sha256::new();
+    let mut buffer = vec![0; 65536];
+    for path in [
+        clone.to_owned(),
+        clone.with_file_name("clone-cache"),
+        clone.with_file_name("clone-work"),
+    ] {
+        match std::fs::symlink_metadata(&path) {
+            Ok(meta) if meta.is_dir() => visit(&path, clone, &mut hash, &mut buffer)
+                .map_err(|error| format!("cannot hash {}: {error}", path.display()))?,
+            Err(error) if error.kind() == io::ErrorKind::NotFound && path != clone => continue,
+            _ => return Err(format!("expected a directory at {}", path.display())),
+        }
+    }
+    Ok(sha256::hex(&hash.finalize()))
+}
+
 /// Why the base's clone no longer matches its receipt: another revision or tree, or a changed checkout.
-pub fn problem(clone: &Path, receipt: &Value) -> Option<String> {
+fn checkout_problem(clone: &Path, receipt: &Value) -> Option<String> {
     let check = || -> Result<Option<String>, String> {
         if !field(receipt, "head").py_eq(field(field(receipt, "recipe"), "head")) {
             return Ok(Some("its HEAD differs from the target revision".into()));
         }
         if Some(git(clone, &["rev-parse", "HEAD"])?.as_str()) != field(receipt, "head").as_str() {
             return Ok(Some("its HEAD is not the head its receipt records".into()));
+        }
+        let recipe = field(receipt, "recipe");
+        let branch = field(recipe, "local_base_branch")
+            .as_str()
+            .ok_or("missing local base branch")?;
+        for (name, pin) in [(branch, "merge_base"), ("review-head", "head")] {
+            let reference = format!("refs/heads/{name}");
+            let actual = git(clone, &["show-ref", "--verify", "--hash", &reference])?;
+            if Some(actual.as_str()) != field(recipe, pin).as_str() {
+                return Ok(Some(format!("{reference} differs from the target {pin}")));
+            }
         }
         if Some(git(clone, &["rev-parse", "HEAD^{tree}"])?.as_str())
             != field(receipt, "tree_id").as_str()
@@ -154,6 +227,14 @@ pub fn problem(clone: &Path, receipt: &Value) -> Option<String> {
         Ok(None)
     };
     check().unwrap_or_else(Some)
+}
+
+fn problem(clone: &Path, receipt: &Value) -> Option<String> {
+    checkout_problem(clone, receipt).or_else(|| match outputs_sha256(clone) {
+        Ok(hash) if Some(hash.as_str()) == field(receipt, "outputs_sha256").as_str() => None,
+        Ok(_) => Some("its post-clone outputs or cache changed".into()),
+        Err(error) => Some(error),
+    })
 }
 
 fn read_receipt(path: &Path) -> R<(Vec<u8>, Value)> {
@@ -242,10 +323,14 @@ pub fn ensure(cache_root: &Path, recipe: &Value, build: impl FnOnce(&Path) -> R<
         ("recipe", recipe.clone()),
         ("head", text(&revision(&["rev-parse", "HEAD"])?)),
         ("tree_id", text(&revision(&["rev-parse", "HEAD^{tree}"])?)),
+        (
+            "outputs_sha256",
+            text(&outputs_sha256(&clone).map_err(refused)?),
+        ),
         ("provisioning", provisioning),
         ("created_at", text(&crate::normalize_review::utc_now())),
     ]);
-    if let Some(problem) = problem(&clone, &receipt) {
+    if let Some(problem) = checkout_problem(&clone, &receipt) {
         return Err(refused(problem));
     }
     let raw = format!(

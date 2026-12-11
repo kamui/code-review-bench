@@ -2143,15 +2143,15 @@ pub fn check_prepared(
     {
         problems.push("evidence packets changed after preparation".to_string());
     }
-    if !dispatching {
-        return Ok(problems);
-    }
     if let Ok(raw) = std::fs::read(work.join(b"command-policy.json").to_path_buf())
         && let Ok(policy) =
             pyjson::loads(&String::from_utf8_lossy(&raw), pyjson::Duplicates::KeepLast)
         && let Some(problem) = base::pinned_problem(&policy)
     {
         problems.push(problem);
+    }
+    if !dispatching {
+        return Ok(problems);
     }
     let deviation = pyvalue::get_or(key, "runner_deviation", &empty)?;
     if let Some(pinned) = pinned_sha(pyvalue::get(deviation, "execution_policy_sha256")?)
@@ -2502,7 +2502,7 @@ mod tests {
             format!(
                 "#!/bin/sh\nwhile [ \"$1\" != --out ]; do shift; done\nout=$2\necho build >> {builds}\n\
                  mkdir -p \"$out\" \"$out-cache/mod\" && echo dep > \"$out-cache/mod/dep\" && cd \"$out\" \\\n\
-                 && git init -q . && GIT_AUTHOR_DATE='1000000000 +0000' GIT_COMMITTER_DATE='1000000000 +0000' git -c user.name=t -c user.email=t@e commit -q --allow-empty -m base \\\n\
+                 && git init -q -b main . && GIT_AUTHOR_DATE='1000000000 +0000' GIT_COMMITTER_DATE='1000000000 +0000' git -c user.name=t -c user.email=t@e commit -q --allow-empty -m base && git branch review-head \\\n\
                  && echo '{{\"failures\": []}}'\n",
                 builds = scratch.join("builds").display()
             ),
@@ -2526,7 +2526,7 @@ mod tests {
             ..Options::default()
         };
         let target = pyjson::loads(
-            r#"{"id": "t-1", "head": "2c250a4cb102616a863cfbf61e12b4c1ed797904", "provisioning": {"allowance": "Run tests."}}"#,
+            r#"{"id": "t-1", "local_base_branch": "main", "merge_base": "2c250a4cb102616a863cfbf61e12b4c1ed797904", "head": "2c250a4cb102616a863cfbf61e12b4c1ed797904", "provisioning": {"allowance": "Run tests."}}"#,
             pyjson::Duplicates::KeepLast,
         )
         .unwrap();
