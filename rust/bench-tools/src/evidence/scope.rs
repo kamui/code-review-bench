@@ -53,6 +53,14 @@ fn consumer_paths(root: &PyPath, scope: Scope) -> Result<HashSet<String>> {
     }
     let import = root.join(b"bench/import-manifest.json");
     if matches!(scope, Scope::Verify) {
+        let mut calibration = HashSet::new();
+        for path in &paths {
+            if path.starts_with("bench/grading/current/impact-cards/") && path.ends_with(".json") {
+                let card = super::confined(root, path)?;
+                collect_pins(&read(&card)?, &mut calibration);
+            }
+        }
+        paths.extend(calibration);
         if import.is_file() {
             collect_pins(&read(&import)?, &mut paths);
         }

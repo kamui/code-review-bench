@@ -720,7 +720,7 @@ fn explorer_skips_unreferenced_packages_and_prunes_after_selective_restore() {
     let document = manifest(&archive);
     let cache = root.join("cache");
     std::fs::create_dir(&cache).unwrap();
-    let run = |doc: &Value| {
+    let run = |doc: &Value, scope: &str| {
         write_manifest(&root, doc);
         let result = std::process::Command::new(env!("CARGO_BIN_EXE_bench-tools"))
             .current_dir(&root)
@@ -731,7 +731,7 @@ fn explorer_skips_unreferenced_packages_and_prunes_after_selective_restore() {
                 "--manifest",
                 "published.json",
                 "--scope",
-                "explorer",
+                scope,
                 "--offline",
                 "--prune-cache",
             ])
@@ -743,7 +743,10 @@ fn explorer_skips_unreferenced_packages_and_prunes_after_selective_restore() {
         .replace(MEMBERS[0].0, "bench/runs/r1/stdout.jsonl")
         .replace(MEMBERS[1].0, "docs/research/r1/upstream/a.json")
         .replace(MEMBERS[2].0, "docs/research/r1/upstream/b.json");
-    run(&pyjson::loads(&skipped, Duplicates::KeepLast).unwrap());
+    run(
+        &pyjson::loads(&skipped, Duplicates::KeepLast).unwrap(),
+        "explorer",
+    );
     let download = cache.join(format!("{}.tar.gz", sha256::hex_digest(&archive)));
     std::fs::write(&download, &archive).unwrap();
     let current = root.join("bench/grading/current");
@@ -757,7 +760,7 @@ fn explorer_skips_unreferenced_packages_and_prunes_after_selective_restore() {
         ),
     )
     .unwrap();
-    run(&document);
+    run(&document, "explorer");
     assert!(!download.exists());
     assert_eq!(
         std::fs::read(root.join(MEMBERS[1].0)).unwrap(),
@@ -766,5 +769,28 @@ fn explorer_skips_unreferenced_packages_and_prunes_after_selective_restore() {
     for name in [MEMBERS[0].0, MEMBERS[2].0] {
         assert!(!root.join(name).exists());
     }
+    let card = "bench/grading/current/impact-cards/example.json";
+    let evidence = format!(
+        r#"{{"evidence":[{{"path":"{}","sha256":"{}"}}]}}"#,
+        MEMBERS[2].0,
+        sha256::hex_digest(MEMBERS[2].2)
+    );
+    std::fs::create_dir(current.join("impact-cards")).unwrap();
+    std::fs::write(root.join(card), &evidence).unwrap();
+    std::fs::write(
+        current.join("adjudications.json"),
+        format!(
+            r#"{{"evidence":[{{"path":"{card}","sha256":"{}"}}]}}"#,
+            sha256::hex_digest(evidence.as_bytes())
+        ),
+    )
+    .unwrap();
+    std::fs::write(&download, &archive).unwrap();
+    run(&document, "verify");
+    assert_eq!(
+        std::fs::read(root.join(MEMBERS[2].0)).unwrap(),
+        MEMBERS[2].2
+    );
+    assert!(!root.join(MEMBERS[0].0).exists());
     std::fs::remove_dir_all(root).unwrap();
 }

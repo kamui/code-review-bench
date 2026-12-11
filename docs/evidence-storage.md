@@ -104,11 +104,11 @@ Install GitHub CLI and rustup, authenticate `gh`, then [install the Rust runtime
 | Command | What it restores |
 | --- | --- |
 | `bun run evidence:fetch:explorer` | `--scope explorer` restores files pinned by current grading and verified transcripts for selected attempts. The export checks current grading first, so it needs the upstream snapshots those records pin. |
-| `bun run evidence:fetch` | `--scope verify` restores current grading pins and import manifest inputs, including preserved copies. The verification scripts and `test:bench` use this scope. |
+| `bun run evidence:fetch` | `--scope verify` restores current grading pins, calibration evidence from impact cards and import manifest inputs, including preserved copies. The verification scripts and `test:bench` use this scope. |
 | `bun run evidence:fetch:all` | `--all` restores the entire repository payload manifest, including stdout logs and historical grading archives. |
 | `bench/tools/bench-tools evidence fetch --scope replay` | Restores grading archives under `bench/regrading/` for replay tests. |
 
-A scope searches all published manifests unless you supply `--manifest`. Use `--scope all` without a manifest only if you need every published package. With a single manifest, omit the scope to restore everything in it or repeat `--path` to select files.
+A scope searches all published manifests unless you supply `--manifest`. Use `--all` or `--scope all` without a manifest only if you need every published package. With a single manifest, omit the scope to restore everything in it or repeat `--path` to select files.
 
 ```sh
 (cd rust/bench-tools && rustup show && cargo fetch --locked)
