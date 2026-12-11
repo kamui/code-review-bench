@@ -1409,7 +1409,11 @@ pub fn prepare(
         }
     }
     if let (Some(runtime), Value::Object(policy)) = (
-        crate::grading_tools::python_runtime(&work.to_path_buf()),
+        crate::grading_tools::python_runtime(
+            &crate::grading_tools::shared_clone(&command)
+                .and_then(|source| source.parent().map(Path::to_path_buf))
+                .unwrap_or_else(|| work.to_path_buf()),
+        ),
         &mut command,
     ) {
         policy.insert("python_runtime".into(), runtime);
@@ -1877,7 +1881,13 @@ fn provision_into(
 
 /// Remove what preparation left in WORK's clone directories and report `lines` with any removal failure.
 fn discard_clone(work: &PyPath, mut lines: Vec<String>) -> Failure {
-    for name in ["clone", "clone-cache", "clone-work"] {
+    for name in [
+        "clone",
+        "clone-cache",
+        "clone-work",
+        "cache-upper",
+        "cache-ovlwork",
+    ] {
         if let Err(message) = provision::remove_tree(work.join(name.as_bytes()).as_bytes()) {
             lines.push(message);
         }
@@ -1900,8 +1910,8 @@ fn provision_clone(
     }
 }
 
-/// Mount the target's shared verified clone at WORK/clone, building it first when no base matches the recipe, and
-/// give the batch its own copy of the base's cache and work directories; the command policy records the base.
+const CACHE_UPPER_RESERVE: u64 = 64 * 1024 * 1024;
+
 fn share_clone(
     runner: &Runner,
     options: &Options,
@@ -1919,6 +1929,23 @@ fn share_clone(
             continue;
         }
         let copy = work.join(name.as_bytes()).to_path_buf();
+        if name == "clone-cache" {
+            let refusal = crate::provision::reserve_refusal(&copy, CACHE_UPPER_RESERVE)
+                .map_err(Failure::Input)?;
+            if !refusal.is_empty() {
+                return Err(discard_clone(work, refusal));
+            }
+            match crate::grading_tools::overlay::configure(&work.to_path_buf(), command_policy) {
+                Ok(true) => continue,
+                Ok(false) => (),
+                Err(error) => {
+                    return Err(discard_clone(
+                        work,
+                        vec![format!("cannot configure grading cache: {error:?}")],
+                    ));
+                }
+            }
+        }
         let refusal =
             crate::provision::reserve_refusal(&copy, crate::provision::allocated(&source))
                 .map_err(Failure::Input)?;
@@ -2513,7 +2540,7 @@ mod tests {
     }
 
     #[test]
-    fn two_batches_of_one_target_mount_one_shared_clone_and_copy_its_cache() {
+    fn two_batches_of_one_target_mount_one_shared_clone_and_isolate_its_cache() {
         let scratch = Scratch::new("shared-clone");
         let mut entropy = Replay(Vec::new());
         let runner = Runner {
@@ -2538,10 +2565,16 @@ mod tests {
             share_clone(&runner, &options, &checkout(), &target, &work, &mut policy).unwrap();
             let work = work.to_path_buf();
             assert_eq!(std::fs::read_dir(work.join("clone")).unwrap().count(), 0);
-            assert_eq!(
-                std::fs::read_to_string(work.join("clone-cache/mod/dep")).unwrap(),
-                "dep\n"
-            );
+            if crate::grading_tools::overlay::mode(&policy) == "private-copy" {
+                assert_eq!(
+                    std::fs::read_to_string(work.join("clone-cache/mod/dep")).unwrap(),
+                    "dep\n"
+                );
+            } else {
+                let _ = std::fs::remove_dir(work.join("cache-ovlwork/work"));
+                assert!(work.join("cache-upper").is_dir());
+                assert!(!work.join("clone-cache/mod/dep").exists());
+            }
             let shared = pyvalue::item(&policy, "shared_clone").unwrap();
             let source = PathBuf::from(pyvalue::item(shared, "source").unwrap().as_str().unwrap());
             assert!(source.join(".git").is_dir());
