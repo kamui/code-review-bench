@@ -430,3 +430,164 @@ fn a_command_reading_stdin_leaves_the_server_pipe_usable_and_validate_runs_the_p
         "cannot validate: unreadable or malformed JSON input\n"
     );
 }
+
+/// A shared base beside the fixture's workspace, with a git checkout at `clone`, and the policy that mounts it.
+fn shared_base(fixture: &Fixture) -> (PathBuf, Value) {
+    let source = fixture.root.join("grading-bases/t-1.head.recipe/clone");
+    fs::create_dir_all(&source).unwrap();
+    fs::write(source.join("file.txt"), "shared").unwrap();
+    git(&source, &["init", "-q"]);
+    git(&source, &["add", "file.txt"]);
+    git(
+        &source,
+        &[
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@e",
+            "commit",
+            "-qm",
+            "base",
+        ],
+    );
+    fs::create_dir_all(source.with_file_name("clone-cache")).unwrap();
+    fs::write(source.with_file_name("clone-cache/dep.js"), "dep").unwrap();
+    fs::remove_dir_all(fixture.work.join("clone")).unwrap();
+    fs::create_dir(fixture.work.join("clone")).unwrap();
+    let source = fs::canonicalize(source).unwrap();
+    let policy = pyjson::loads(
+        &format!(
+            r#"{{"once": false, "shared_clone": {{"source": "{}", "receipt_sha256": "00"}}}}"#,
+            source.display()
+        ),
+        Duplicates::KeepLast,
+    )
+    .unwrap();
+    (source, policy)
+}
+
+#[test]
+#[ignore = "needs bubblewrap and git"]
+fn a_shared_clone_is_read_through_clone_and_every_write_to_it_fails() {
+    let fixture = fixture("shared");
+    let (source, policy) = shared_base(&fixture);
+    let tools = tools(&fixture, policy, &which);
+    grading_tools::probe(&tools).unwrap();
+    let inspected = run(&tools, &["cat", "file.txt"], "clone").unwrap();
+    assert_eq!(text(&inspected, "stdout"), "shared");
+    let status = run(&tools, &["git", "status", "--porcelain"], "clone").unwrap();
+    assert_eq!(exit(&status), "0");
+    for target in [
+        fixture.work.join("clone/file.txt"),
+        fixture.work.join("clone/new.txt"),
+        source.join("file.txt"),
+        source.with_file_name("clone-cache/dep.js"),
+    ] {
+        let argv = [
+            "/bin/sh".to_string(),
+            "-c".into(),
+            "echo changed > \"$0\"".into(),
+            target.display().to_string(),
+        ];
+        let output = sandboxed(&tools, &argv, ".");
+        assert!(
+            !output.status.success(),
+            "{} was writable",
+            target.display()
+        );
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("Read-only file system"),
+            "{}: {}",
+            target.display(),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    let removal = sandboxed(
+        &tools,
+        &["/bin/rm".to_string(), "-rf".into(), "clone/.git".into()],
+        ".",
+    );
+    assert!(!removal.status.success());
+    assert_eq!(
+        fs::read_to_string(source.join("file.txt")).unwrap(),
+        "shared"
+    );
+    assert!(source.join(".git/HEAD").is_file());
+    assert_eq!(fs::read_dir(fixture.work.join("clone")).unwrap().count(), 0);
+}
+
+#[test]
+#[ignore = "needs bubblewrap and git"]
+fn two_batches_sharing_one_clone_see_the_base_and_never_each_other() {
+    let first = fixture("shared-first");
+    let (source, policy) = shared_base(&first);
+    let second = fixture("shared-second");
+    fs::remove_dir_all(second.work.join("clone")).unwrap();
+    fs::create_dir(second.work.join("clone")).unwrap();
+    let batches = [
+        tools(&first, policy.clone(), &which),
+        tools(&second, policy, &which),
+    ];
+    for (index, tools) in batches.iter().enumerate() {
+        grading_tools::probe(tools).unwrap();
+        let written = sandboxed(
+            tools,
+            &[
+                "/bin/sh".to_string(),
+                "-c".into(),
+                format!("echo {index} > clone-work/mine && cat clone/file.txt"),
+            ],
+            ".",
+        );
+        assert!(written.status.success());
+        assert_eq!(String::from_utf8_lossy(&written.stdout), "shared");
+    }
+    assert_eq!(
+        fs::read_to_string(first.work.join("clone-work/mine")).unwrap(),
+        "0\n"
+    );
+    assert_eq!(
+        fs::read_to_string(second.work.join("clone-work/mine")).unwrap(),
+        "1\n"
+    );
+    let peek = sandboxed(
+        &batches[1],
+        &[
+            "/bin/cat".to_string(),
+            first.work.join("clone-work/mine").display().to_string(),
+        ],
+        ".",
+    );
+    assert!(!peek.status.success(), "one batch read another's scratch");
+    assert!(source.join("file.txt").is_file());
+}
+
+#[test]
+#[ignore = "needs bubblewrap and node on PATH"]
+fn the_toolchain_smoke_starts_node_in_the_sandbox_and_refuses_a_broken_one() {
+    let fixture = fixture("smoke");
+    let commands = pyjson::loads(
+        r#"{"commands": {"vitest": {}, "node": {}}}"#,
+        Duplicates::KeepLast,
+    )
+    .unwrap();
+    let working = tools(&fixture, commands.clone(), &which);
+    let started = grading_tools::smoke(&working).unwrap();
+    assert_eq!(started.len(), 1);
+    assert!(started[0].starts_with("node --version: v"), "{started:?}");
+    let broken = fixture.root.join("broken");
+    fs::create_dir_all(&broken).unwrap();
+    fs::copy("/usr/bin/false", broken.join("node")).unwrap();
+    let node = broken.join("node");
+    let shim = move |name: &str| (name == "node").then(|| node.clone());
+    let refused = tools(&fixture, commands, &shim);
+    match grading_tools::smoke(&refused) {
+        Err(Refusal::Denied(message)) => {
+            assert!(
+                message.starts_with("`node --version` exited 1"),
+                "{message}"
+            );
+        }
+        other => panic!("a broken node passed the smoke: {other:?}"),
+    }
+}
