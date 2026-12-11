@@ -153,8 +153,9 @@ fn shared_paths(source: &Path) -> [PathBuf; 2] {
 }
 
 /// `path` with its links resolved as the sandbox sees it, where `seen` shows the host directory `source`: a link
-/// is read from the host directory behind it, and an absolute one names a path as the sandbox sees it.
-fn resolve_mounted(path: &Path, seen: &Path, source: &Path) -> PathBuf {
+/// is read from the host directory behind it, and an absolute one names a path as the sandbox sees it. `None`
+/// when resolving needs more than 40 links, where the kernel would fail with `ELOOP`.
+fn resolve_mounted(path: &Path, seen: &Path, source: &Path) -> Option<PathBuf> {
     let host = |view: &Path| match view.strip_prefix(seen) {
         Ok(rest) if rest.as_os_str().is_empty() => source.to_path_buf(),
         Ok(rest) => source.join(rest),
@@ -180,17 +181,18 @@ fn resolve_mounted(path: &Path, seen: &Path, source: &Path) -> PathBuf {
         }
         let next = current.join(&part);
         match fs::read_link(host(&next)) {
-            Ok(target) if links < 40 => {
+            Ok(_) if links == 40 => return None,
+            Ok(target) => {
                 links += 1;
                 if target.is_absolute() {
                     current = PathBuf::from("/");
                 }
                 pending.extend(parts(&target));
             }
-            _ => current = next,
+            Err(_) => current = next,
         }
     }
-    current
+    Some(current)
 }
 
 /// `work/cwd/value` with its links resolved as the sandbox sees it, when it falls under one of the readable names.
@@ -199,7 +201,9 @@ fn confined(tools: &Tools, value: &str, cwd: &str) -> T<PathBuf> {
     let work = &tools.work;
     let joined = work.join(cwd).join(value);
     let path = match shared_clone(&tools.policy) {
-        Some(source) => resolve_mounted(&joined, &work.join("clone"), &source),
+        Some(source) => {
+            resolve_mounted(&joined, &work.join("clone"), &source).ok_or(Refusal::Failed)?
+        }
         None => resolve(&joined),
     };
     match first_part(work, &path) {
@@ -401,7 +405,10 @@ pub fn sandbox(
             command.extend(["--ro-bind".into(), text_of(path), text_of(path)]);
         }
     }
-    for (source, seen) in &mounts {
+    let shared = shared_clone(&tools.policy);
+    let late = shared.as_deref().map(shared_paths).unwrap_or_default();
+    let (late, early): (Vec<_>, Vec<_>) = mounts.iter().partition(|(_, seen)| late.contains(seen));
+    for (source, seen) in &early {
         if source.exists() {
             command.extend(["--ro-bind".into(), text_of(source), text_of(seen)]);
         }
@@ -425,7 +432,6 @@ pub fn sandbox(
     if let Some(bench_tools) = bench_tools {
         command.extend(["--ro-bind".into(), text_of(bench_tools), VALIDATOR.into()]);
     }
-    let shared = shared_clone(&tools.policy);
     for name in READABLE {
         let path = work.join(name);
         if let (Some(source), "clone") = (&shared, name) {
@@ -438,6 +444,9 @@ pub fn sandbox(
             };
             command.extend([bind.into(), text_of(&path), text_of(&path)]);
         }
+    }
+    for (source, seen) in &late {
+        command.extend(["--ro-bind".into(), text_of(source), text_of(seen)]);
     }
     let mut search: Vec<String> = paths.iter().map(|path| text_of(path)).collect();
     search.extend(["/usr/bin".into(), "/bin".into()]);
@@ -763,7 +772,7 @@ fn revisions(tools: &Tools, argv: &[String], cwd: &str) -> T<()> {
             if let Some(path) = path {
                 confined(tools, path, "clone")?;
             }
-        } else if !tools.host_path(&work.join(cwd).join(argument)).exists() {
+        } else if !tools.exists(&work.join(cwd).join(argument)) {
             return denied("git revision is outside the pinned base/head window");
         }
     }
@@ -1031,6 +1040,15 @@ impl Tools<'_> {
             (Some(source), Ok(rest)) if rest.as_os_str().is_empty() => source,
             (Some(source), Ok(rest)) => source.join(rest),
             _ => view.to_path_buf(),
+        }
+    }
+
+    /// Whether the sandbox sees something at `view`.
+    fn exists(&self, view: &Path) -> bool {
+        match shared_clone(&self.policy) {
+            Some(source) => resolve_mounted(view, &self.work.join("clone"), &source)
+                .is_some_and(|path| self.host_path(&path).exists()),
+            None => view.exists(),
         }
     }
 
