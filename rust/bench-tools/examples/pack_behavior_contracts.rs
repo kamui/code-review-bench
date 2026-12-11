@@ -7,8 +7,21 @@ mod packed;
 #[path = "../tests/behavior_contracts/packer.rs"]
 mod packer;
 
+use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+
+fn write_new(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    std::fs::File::create_new(path)
+        .and_then(|mut file| file.write_all(bytes))
+        .map_err(|error| match error.kind() {
+            ErrorKind::AlreadyExists => format!(
+                "{} already exists. Move it aside before retrying",
+                path.display()
+            ),
+            _ => format!("{}: {error}", path.display()),
+        })
+}
 
 fn convert(plain: &Path, pack: bool) -> Result<(), String> {
     let gz = packed::packed_path(plain);
@@ -19,14 +32,14 @@ fn convert(plain: &Path, pack: bool) -> Result<(), String> {
         if packed::expand(&payload)? != text {
             return Err(format!("{}: does not read back", plain.display()));
         }
-        std::fs::write(&gz, packer::gzip(&payload)?).map_err(io)?;
+        write_new(&gz, &packer::gzip(&payload)?)?;
         if packed::read_packed(&gz).map_err(io)? != text {
             return Err(format!("{}: does not read back", gz.display()));
         }
         std::fs::remove_file(plain).map_err(io)
     } else {
         let text = packed::read_packed(&gz).map_err(io)?;
-        std::fs::write(plain, &text).map_err(io)?;
+        write_new(plain, text.as_bytes())?;
         std::fs::remove_file(&gz).map_err(io)
     }
 }
@@ -72,4 +85,24 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+#[test]
+fn collisions_preserve_both_fixtures() {
+    let dir = nix::unistd::mkdtemp(&std::env::temp_dir().join("pack-contracts-XXXXXX")).unwrap();
+    let plain = dir.join("usage.v1.json");
+    let gz = packed::packed_path(&plain);
+    std::fs::write(&plain, "{}").unwrap();
+    convert(&plain, true).unwrap();
+    let original = std::fs::read(&gz).unwrap();
+    let edited = br#"{"edited":true}"#;
+    std::fs::write(&plain, edited).unwrap();
+
+    for (pack, destination) in [(false, &plain), (true, &gz)] {
+        let error = convert(&plain, pack).unwrap_err();
+        assert!(error.contains(&format!("{} already exists", destination.display())));
+        assert_eq!(std::fs::read(&plain).unwrap(), edited);
+        assert_eq!(std::fs::read(&gz).unwrap(), original);
+    }
+    std::fs::remove_dir_all(dir).unwrap();
 }
