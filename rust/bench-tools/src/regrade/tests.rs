@@ -347,12 +347,15 @@ impl Effects for Fake {
     }
 
     fn elapsed(&self) -> f64 {
-        0.0
+        self.now() - 1_000_000.0
     }
 
     fn sleep(&self, seconds: f64) {
         *self.clock.lock().unwrap() += seconds;
         let mut script = self.script.lock().unwrap();
+        if let Some(("sleep", path, contents)) = &script.rewrite_after {
+            write(path, contents);
+        }
         if let Some((sleeps, expires)) = &mut script.renewed_after {
             *sleeps = sleeps.saturating_sub(1);
             if *sleeps == 0 {
@@ -1734,4 +1737,57 @@ fn a_disposition_other_than_a_retry_is_not_taken_for_one() {
     assert_eq!(bench.run(), Ok(1));
     assert_eq!(bench.rows(), states(&[("t1", "dispatch-failed")]));
     assert!(!bench.attempt("t1", 2).exists());
+}
+
+#[test]
+fn a_blocked_archive_is_recovered_before_the_replacement_runs() {
+    let bench = Bench::new(&["t1"], CLAUDE);
+    let archives = bench.root.join("queue/archives/r1/t1");
+    let leftover = archives.join("attempt-1/evidence.tar.gz");
+    write(&leftover, "interrupted");
+    bench.script().blocked.insert("t1".into());
+    assert_eq!(bench.run(), Ok(2));
+    bench.script().blocked.clear();
+    std::fs::create_dir_all(bench.attempt("t1", 2)).unwrap();
+    assert_eq!(bench.run(), Ok(2));
+    assert_eq!(bench.dispatched(), ["t1"]);
+    std::fs::remove_file(leftover).unwrap();
+    assert_eq!(bench.run(), Ok(0));
+    assert_eq!(bench.dispatched(), ["t1", "t1"]);
+    for number in [1, 2] {
+        let receipt = read_json(&archives.join(format!("attempt-{number}/evidence.json"))).unwrap();
+        checked(&bench.root, field(&receipt, "archive").unwrap()).unwrap();
+    }
+}
+
+#[test]
+fn a_changed_authorization_during_sign_in_prevents_reservation() {
+    let bench = Bench::new(&["t1"], &format!(r#""signInWaitSeconds": 3600, {CLAUDE}"#));
+    let now = bench.fake.now();
+    {
+        let mut script = bench.script();
+        script.expires = Some((now + 1900.0) * 1000.0);
+        script.meters_after_prepare = Some(Ok(10.0));
+        script.renewed_after = Some((1, (now + 36000.0) * 1000.0));
+        script.rewrite_after = Some(("sleep", bench.root.join("authorization.json"), "{}"));
+    }
+    assert_eq!(bench.run(), Ok(2));
+    assert!(reason(&bench).contains("authorization changed before reservation"));
+    assert!(bench.reservations().is_empty());
+    assert!(bench.dispatched().is_empty());
+}
+
+#[test]
+fn a_short_sign_in_wait_stops_at_the_deadline_even_if_renewed() {
+    let bench = Bench::new(&["t1"], &format!(r#""signInWaitSeconds": 60, {CLAUDE}"#));
+    let now = bench.fake.now();
+    {
+        let mut script = bench.script();
+        script.expires = Some((now + 60.0) * 1000.0);
+        script.renewed_after = Some((1, (now + 36000.0) * 1000.0));
+    }
+    assert_eq!(bench.run(), Ok(4));
+    assert_eq!(bench.fake.now() - now, 60.0);
+    assert!(bench.reservations().is_empty());
+    assert!(bench.dispatched().is_empty());
 }

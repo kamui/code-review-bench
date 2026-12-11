@@ -1411,29 +1411,38 @@ impl<'e> Controller<'e> {
     /// stop holds launches without stopping the queue: once no session runs, the coordinator reads the meters every
     /// five minutes until a person renews the sign-in or the wait runs out.
     fn within_quota(&mut self) -> R<bool> {
-        let mut waited = 0.0;
-        loop {
-            let Some(reason) = self.quota() else {
-                return Ok(true);
-            };
-            let waits = self.sign_in_wait.is_some_and(|limit| waited < limit)
-                && self.only_the_sign_in_stops();
-            if !waits {
-                say(&format!("Stopped at the plan's quota: {reason}"));
-                self.block(QUOTA_STOPPED, reason, 4)?;
-                return Ok(false);
+        let Some(mut reason) = self.quota() else {
+            return Ok(true);
+        };
+        let deadline = self.effects.elapsed() + self.sign_in_wait.unwrap_or_default();
+        let mut announced = false;
+        while self.only_the_sign_in_stops() {
+            let remaining = deadline - self.effects.elapsed();
+            if remaining <= 0.0 {
+                break;
             }
             if !self.active.is_empty() {
                 return Ok(false);
             }
-            if waited == 0.0 {
+            if !announced {
                 say(&format!(
                     "Waiting for a renewed Claude sign-in: {reason}; checking every 5 minutes"
                 ));
+                announced = true;
             }
-            self.effects.sleep(SIGN_IN_POLL_SECONDS);
-            waited += SIGN_IN_POLL_SECONDS;
+            self.effects.sleep(SIGN_IN_POLL_SECONDS.min(remaining));
+            if self.effects.elapsed() >= deadline {
+                break;
+            }
+            match self.quota() {
+                Some(stop) => reason = stop,
+                None if self.effects.elapsed() < deadline => return Ok(true),
+                None => break,
+            }
         }
+        say(&format!("Stopped at the plan's quota: {reason}"));
+        self.block(QUOTA_STOPPED, reason, 4)?;
+        Ok(false)
     }
 
     fn reviews(&self, index: usize) -> &[Value] {
@@ -1900,9 +1909,6 @@ impl<'e> Controller<'e> {
 
     /// Reserve and start the dispatch of a row whose latest attempt is prepared.
     fn launch(&mut self, index: usize) -> R<Launched> {
-        let (run, target) = self.batch(index);
-        self.check_inputs(index)?;
-        let attempt = self.latest_attempt(index)?;
         let Quote {
             budget,
             settled,
@@ -1918,6 +1924,12 @@ impl<'e> Controller<'e> {
         if !self.fundable(budget, settled)? {
             return Ok(Launched::Left(None));
         }
+        if !self.within_quota()? {
+            return Ok(Launched::Waits);
+        }
+        let (run, target) = self.batch(index);
+        self.check_inputs(index)?;
+        let attempt = self.latest_attempt(index)?;
         let work = resolved(&attempt.join("work"))?;
         let key = attempt.join("key.json");
         let prepared = read_json(&key)?;
@@ -1945,9 +1957,6 @@ impl<'e> Controller<'e> {
         let args = self.dispatch_arguments(&work, &key, budget)?;
         if digest(&self.authorization.path)? != self.authorization.sha256 {
             return Err("authorization changed before reservation".into());
-        }
-        if !self.within_quota()? {
-            return Ok(Launched::Waits);
         }
         let reservation: Object = [
             (
@@ -2004,15 +2013,29 @@ impl<'e> Controller<'e> {
             }
         }
         for index in 0..self.rows.len() {
+            if self.rows[index].get("evidence").is_some() {
+                continue;
+            }
+            let field = match self.row_text(index, "state").as_str() {
+                BLOCKED_CHECK => "blockedAttempt",
+                "mapped" => "workspace",
+                _ => continue,
+            };
+            let attempt = self.root.join(self.row_text(index, field));
+            self.unarchived.push_back((index, attempt));
+        }
+        if !self.unarchived.is_empty() {
+            self.run_steps(None, 0)?;
+            if self.stopped.is_some() {
+                return Ok(());
+            }
+        }
+        for index in 0..self.rows.len() {
             if self.row_text(index, "state") == "mapped"
                 || (self.row_text(index, "state") == BLOCKED_CHECK
                     && self.row_text(index, "blockedAttempt")
                         == self.relative(&self.latest_attempt(index)?)?)
             {
-                if self.rows[index].get("evidence").is_none() {
-                    let attempt = self.root.join(self.row_text(index, "workspace"));
-                    self.unarchived.push_back((index, attempt));
-                }
                 continue;
             }
             let attempt = self.latest_attempt(index)?;
@@ -2124,7 +2147,7 @@ impl<'e> Controller<'e> {
     /// Run the queue: the coordinator alone reserves, maps and writes status, while background threads prepare the
     /// next batches, run the reserved dispatches and archive mapped attempts. It returns once nothing is left in
     /// flight, so every archive has been made and checked.
-    fn drive(&mut self, limit: Option<usize>, workers: usize) -> R<u8> {
+    fn run_steps(&mut self, limit: Option<usize>, workers: usize) -> R<()> {
         let effects = self.effects;
         let (sender, events) = mpsc::channel::<Event>();
         std::thread::scope(|scope| -> R<()> {
@@ -2170,7 +2193,11 @@ impl<'e> Controller<'e> {
                     self.finish(event)?;
                 }
             }
-        })?;
+        })
+    }
+
+    fn drive(&mut self, limit: Option<usize>, workers: usize) -> R<u8> {
+        self.run_steps(limit, workers)?;
         if let Some(code) = self.stopped.as_ref().map(|stop| stop.code) {
             self.save_running()?;
             return Ok(code);
