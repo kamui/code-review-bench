@@ -4680,6 +4680,7 @@ fn run_subscription_meters(command: MetersCommand) -> Result<ExitCode, ExitCode>
                         message,
                         sign_in: false,
                         transient: false,
+                        rejected_expiry: None,
                     });
                 }
             };

@@ -264,17 +264,22 @@ impl Fixture {
                 std::thread::sleep(Duration::from_secs_f64(seconds));
             }
         };
-        let meters = |_: &[Pinned], _: &[(String, String)]| match &*self.meters.borrow() {
-            Ok(usage) => {
-                self.clock
-                    .set(self.clock.get() + self.meter_delay.replace(0.0));
-                Ok(usage.clone())
+        let meters = |_: &[Pinned], env: &[(String, String)]| {
+            self.clock
+                .set(self.clock.get() + self.meter_delay.replace(0.0));
+            match &*self.meters.borrow() {
+                Ok(usage) => Ok(usage.clone()),
+                Err((message, sign_in)) => Err(Unreadable {
+                    message: message.clone(),
+                    sign_in: *sign_in,
+                    transient: self.transient.get(),
+                    rejected_expiry: if message.starts_with("HTTP Error 401:") {
+                        subscription_meters::stored_expiry(env)
+                    } else {
+                        None
+                    },
+                }),
             }
-            Err((message, sign_in)) => Err(Unreadable {
-                message: message.clone(),
-                sign_in: *sign_in,
-                transient: self.transient.get(),
-            }),
         };
         let prune = |arguments: &prune_workspace::Attempt<'_>| self.cleanup(arguments);
         let effects = Effects {
@@ -1002,19 +1007,20 @@ fn the_launch_buffer_includes_time_spent_retrying_the_meter() {
     );
 }
 
+fn store_expiry(fx: &Fixture, expiry: f64) {
+    save(
+        &fx.base.join("home/.claude/.credentials.json"),
+        &json(&format!(
+            r#"{{"claudeAiOauth": {{"expiresAt": {}}}}}"#,
+            expiry * 1000.0
+        )),
+    );
+}
+
 #[test]
 fn an_expired_sign_in_waits_through_a_failed_poll_until_external_renewal() {
     let fx = fake();
-    let credentials = fx.base.join("home/.claude/.credentials.json");
-    let renew = |expiry: f64| {
-        save(
-            &credentials,
-            &json(&format!(
-                r#"{{"claudeAiOauth": {{"expiresAt": {}}}}}"#,
-                expiry * 1000.0
-            )),
-        )
-    };
+    let renew = |expiry| store_expiry(&fx, expiry);
     renew(START + 60.0);
     *fx.meters.borrow_mut() = Ok(claude_meters(10.0, START + 60.0));
     assert_eq!(
@@ -1032,12 +1038,29 @@ fn an_expired_sign_in_waits_through_a_failed_poll_until_external_renewal() {
     assert_eq!(waits_named(&fx, "waiting-for-signin").len(), 2);
     assert_eq!(fx.launched().len(), 4);
     let fresh = fake();
-    save(
-        &fresh.base.join("home/.claude/.credentials.json"),
-        &read_json(&credentials).expect("credentials"),
-    );
+    store_expiry(&fresh, START + 86400.0);
     *fresh.meters.borrow_mut() = Err(("HTTP Error 401: Unauthorized".into(), false));
     fresh.assert_blocked(run_waiting(&fresh, |_| panic!("unexpected wait")), "401");
+}
+
+#[test]
+fn a_sign_in_expiring_during_meter_backoff_waits_after_a_401() {
+    let fx = fake();
+    store_expiry(&fx, START + 60.0);
+    fx.meter_delay.set(120.0);
+    *fx.meters.borrow_mut() = Err(("HTTP Error 401: Unauthorized".into(), false));
+    assert_eq!(
+        run_waiting(&fx, |minute| {
+            assert!(minute <= 15);
+            if minute == 1 {
+                store_expiry(&fx, START + 86400.0);
+                *fx.meters.borrow_mut() = Ok(claude_meters(10.0, START + 86400.0));
+            }
+        }),
+        0
+    );
+    assert_eq!(waits_named(&fx, "waiting-for-signin").len(), 1);
+    assert_eq!(fx.launched().len(), 4);
 }
 
 #[test]

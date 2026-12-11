@@ -878,6 +878,7 @@ impl QuotaGate {
                 message,
                 sign_in: false,
                 transient: false,
+                rejected_expiry: None,
             })?;
         Ok((stop, subscription_meters::sign_in_expiring(&usage, moment)))
     }

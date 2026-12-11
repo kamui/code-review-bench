@@ -31,6 +31,8 @@ pub struct Unreadable {
     pub message: String,
     pub sign_in: bool,
     pub transient: bool,
+    /// Expiry in Unix seconds of the credential Claude rejected with HTTP 401.
+    pub rejected_expiry: Option<f64>,
 }
 
 fn unreadable(message: impl Into<String>) -> Unreadable {
@@ -38,6 +40,7 @@ fn unreadable(message: impl Into<String>) -> Unreadable {
         message: message.into(),
         sign_in: false,
         transient: false,
+        rejected_expiry: None,
     }
 }
 
@@ -52,6 +55,7 @@ enum Call {
         message: String,
         retry_after: Option<f64>,
     },
+    Unauthorized(String, Option<f64>),
     Failed(String),
 }
 
@@ -66,6 +70,12 @@ fn retried<T>(
         match call() {
             Ok(answer) => return Ok(answer),
             Err(Call::Failed(message)) => return Err(unreadable(message)),
+            Err(Call::Unauthorized(message, rejected_expiry)) => {
+                return Err(Unreadable {
+                    rejected_expiry,
+                    ..unreadable(message)
+                });
+            }
             Err(Call::Transient {
                 message,
                 retry_after,
@@ -75,6 +85,7 @@ fn retried<T>(
                         message: format!("{message}, after {} retries", RETRY_SECONDS.len()),
                         sign_in: false,
                         transient: true,
+                        rejected_expiry: None,
                     });
                 };
                 sleep(retry_after.map_or(*wait, |seconds| {
@@ -122,6 +133,7 @@ fn stored_sign_in(home: &std::path::Path) -> Result<Value, Unreadable> {
             message: format!("cannot read {}: {error}", path.display()),
             sign_in: true,
             transient: false,
+            rejected_expiry: None,
         })
 }
 
@@ -182,6 +194,8 @@ fn claude(pinned: &Pinned, env: &[(String, String)], usage: &mut Object) -> Resu
                             .and_then(|value| value.trim().parse::<f64>().ok())
                             .filter(|seconds| seconds.is_finite() && *seconds >= 0.0),
                     }
+                } else if status.as_u16() == 401 {
+                    Call::Unauthorized(message, expiry_seconds(get(oauth, "expiresAt")))
                 } else {
                     Call::Failed(message)
                 });
@@ -887,11 +901,17 @@ mod tests {
         );
         slept.borrow_mut().clear();
         let failed = retried::<String>(
-            || Err(Call::Failed("HTTP Error 401: Unauthorized".into())),
+            || {
+                Err(Call::Unauthorized(
+                    "HTTP Error 401: Unauthorized".into(),
+                    Some(60.0),
+                ))
+            },
             &sleep,
         )
         .unwrap_err();
         assert!(slept.borrow().is_empty() && !failed.transient);
+        assert_eq!(failed.rejected_expiry, Some(60.0));
     }
 
     #[test]

@@ -331,6 +331,7 @@ impl Effects for Fake {
                 message,
                 sign_in: false,
                 transient: false,
+                rejected_expiry: None,
             }),
         }
     }

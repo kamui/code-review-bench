@@ -1953,13 +1953,15 @@ impl<'q, 'e> Session<'q, 'e> {
                 && let Some(expiry) = subscription_meters::stored_expiry(&self.launcher.env)
                 && expiry <= moment
             {
-                self.usage = Some(object(vec![(
-                    "claude_sign_in_expires_at",
-                    Value::Float(expiry * 1000.0),
-                )]));
-                return Ok(Some("the stored Claude sign-in has expired".into()));
+                return Ok(Some(self.expired_sign_in(expiry)));
             }
             let reading = match reading(&due, &self.launcher.env, self.effects) {
+                Err(Unreadable {
+                    rejected_expiry: Some(expiry),
+                    ..
+                }) if self.wait && expiry <= (self.effects.clock)() => {
+                    return Ok(Some(self.expired_sign_in(expiry)));
+                }
                 Err(unreadable) if self.wait && unreadable.transient => {
                     return Ok(Some(format!(
                         "the subscription meters could not be read for now: {}",
@@ -1986,6 +1988,14 @@ impl<'q, 'e> Session<'q, 'e> {
         let usage = self.usage.as_ref().unwrap_or(&Value::Null);
         subscription_meters::quota_stops(usage, &self.queue.stops, (self.effects.clock)(), "review")
             .map_err(Failure::Input)
+    }
+
+    fn expired_sign_in(&mut self, expiry: f64) -> String {
+        self.usage = Some(object(vec![(
+            "claude_sign_in_expires_at",
+            Value::Float(expiry * 1000.0),
+        )]));
+        "the stored Claude sign-in has expired".into()
     }
 
     /// Stop the queue for `reason`, or, when it waits, record the wait and come back to read the meters again. A
