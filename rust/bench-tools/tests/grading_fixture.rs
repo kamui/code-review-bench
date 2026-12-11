@@ -2,6 +2,8 @@
 mod fixture_git;
 #[path = "support/grading_fixture.rs"]
 mod grading_fixture;
+#[path = "behavior_contracts/packed.rs"]
+mod packed;
 
 use bench_tools::pyjson::{self, Dumps, Duplicates, Value};
 use grading_fixture::{Variant, build, initial, setup_steps};
@@ -98,9 +100,13 @@ fn every_corpus_fixture_matches_the_builder() {
     let mut found = Vec::new();
     for entry in std::fs::read_dir(&directory).unwrap() {
         let path = entry.unwrap().path();
-        let name = path.file_name().unwrap().to_string_lossy().into_owned();
+        let file = path.file_name().unwrap().to_string_lossy().into_owned();
+        let name = file.strip_suffix(".gz").unwrap_or(&file);
         if name.ends_with(".json") && !name.contains("-decisions.") {
-            found.extend(drift(&name, &std::fs::read_to_string(&path).unwrap()));
+            found.extend(drift(
+                name,
+                &packed::read_to_string(&directory.join(name)).unwrap(),
+            ));
         }
     }
     assert!(found.is_empty(), "{found:#?}");
@@ -123,7 +129,7 @@ const GRADING_CORPORA: [&str; 9] = [
 fn every_grading_corpus_runs_on_each_unresolved_state() {
     for corpus in GRADING_CORPORA {
         let text =
-            std::fs::read_to_string(repository().join("tools/behavior_contracts").join(corpus))
+            packed::read_to_string(&repository().join("tools/behavior_contracts").join(corpus))
                 .unwrap();
         let parsed = pyjson::loads(&text, Duplicates::Refuse).unwrap();
         let named: Vec<&str> = parsed
@@ -775,8 +781,8 @@ mod tempfile_root {
 fn the_grade_prepare_corpus_checks_keys_against_the_published_key_schema() {
     let schema = "bench/schema/current-grading-key.v1.schema.json";
     let published = std::fs::read(repository().join(schema)).unwrap();
-    let text = std::fs::read_to_string(
-        repository().join("tools/behavior_contracts/grade-prepare.v1.json"),
+    let text = packed::read_to_string(
+        &repository().join("tools/behavior_contracts/grade-prepare.v1.json"),
     )
     .unwrap();
     let corpus = pyjson::loads(&text, Duplicates::Refuse).unwrap();

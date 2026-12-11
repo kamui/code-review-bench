@@ -4,6 +4,8 @@
 //! a closed round of fifteen agreed credit decisions on four pull requests that the owner decided the same, and an
 //! open round with one agreed decision. Most cases turn every record into a candidate decision on `refuted`.
 
+#[path = "behavior_contracts/packed.rs"]
+mod packed;
 use bench_tools::delegation;
 use bench_tools::pyjson::{self, Dumps, Duplicates, Object, Value};
 use bench_tools::pytext::PyPath;
@@ -135,8 +137,8 @@ impl Root {
 }
 
 fn corpus(name: &str) -> Root {
-    let corpus = std::fs::read_to_string(
-        repository().join("tools/behavior_contracts/ruling-record.v1.json"),
+    let corpus = packed::read_to_string(
+        &repository().join("tools/behavior_contracts/ruling-record.v1.json"),
     )
     .unwrap();
     let corpus = json(&corpus);

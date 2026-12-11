@@ -105,8 +105,8 @@ writes only a new sheet. The callers in `docs/adjudication-record.md`, `docs/cla
 `docs/ruling-dossier-brief.md` and `docs/ruling-preparation-evidence.md` moved, and
 `tools/test_moved_cli_callers.py` fails on a current caller of the Python command lines.
 
-[`ruling-record.v1.json`](../../tools/behavior_contracts/ruling-record.v1.json) and
-[`ruling-dossier.v1.json`](../../tools/behavior_contracts/ruling-dossier.v1.json) pin the commands. They cover the
+[`ruling-record.v1.json`](../../tools/behavior_contracts/ruling-record.v1.json.gz) and
+[`ruling-dossier.v1.json`](../../tools/behavior_contracts/ruling-dossier.v1.json.gz) pin the commands. They cover the
 `pending`, `proposed`, `approved-without-receipt`, `disputed-without-ruling` and `ruled` fixture roots, where no command
 resolves a state, and synthetic rounds under an adopted policy v2. `cargo test --test grading_fixture` fails when either
 corpus lacks one of the four unresolved variants. Route settles only an open decision type that
@@ -125,7 +125,7 @@ The decisions record each difference from the retained Python:
 - `Path.stem`, `**` inside a glob component and `is_file` under an unsearchable directory follow Python 3.14's
   pathlib.
 
-[`ruling-record-decisions.v5.json`](../../tools/behavior_contracts/ruling-record-decisions.v5.json) records a change
+[`ruling-record-decisions.v5.json`](../../tools/behavior_contracts/ruling-record-decisions.v5.json.gz) records a change
 made on purpose for [#470](https://github.com/kamui/code-review-bench/issues/470): `route` prints a decision card
 first, a short labelled top block with every other card fact under "Detail", then the picks to reconcile, then the
 case file. The 15 cases whose `route` asks expect the new question. Their
@@ -183,7 +183,7 @@ reads before it writes and `43bd77593` added later. No replay accepted, so accep
 fixture cases.
 
 No contract has an accepted replay, so each contract's verdicts map in a case of
-[`grade-map.v1.json`](../../tools/behavior_contracts/grade-map.v1.json). v2 has no archive to build a case from, and
+[`grade-map.v1.json`](../../tools/behavior_contracts/grade-map.v1.json.gz). v2 has no archive to build a case from, and
 v3's archives have no recorded outcome, so `grade-map-verdicts-v2` and, for v3, `grade-map-pending-candidate` are
 built on the fixture root. The test fails on a contract with no accepted replay and no case.
 
@@ -217,7 +217,7 @@ and exit status match the script's; any input it cannot read prints
 `cannot validate: unreadable or malformed JSON input`, exit 1. No caller moves until slice 10, and the three Python
 modules stay as the baseline until slice 11.
 
-- [`grading-validation.v1.json`](../../tools/behavior_contracts/grading-validation.v1.json) covers every message,
+- [`grading-validation.v1.json`](../../tools/behavior_contracts/grading-validation.v1.json.gz) covers every message,
   each verdict contract and safety policy, a duplicate key, non-UTF-8 and non-object input, and the fixture's
   `pending`, `proposed` and `disputed-without-ruling` variants. Its twelve decided differences are in
   [the contract reference](contracts/README.md#run-the-grading-validation-corpus). The Rust runtime workflow runs it
@@ -258,7 +258,7 @@ commands in `docs/current-grading.md`, `docs/claim-adjudication.md` and `docs/ev
 `test_grade.py` and `test_regrade.py`, which checked the retained Python `grade.py` and `regrade.py` against their
 baseline until #157 deleted them with that Python.
 
-[`current-grading.v1.json`](../../tools/behavior_contracts/current-grading.v1.json) pins the commands on the nine
+[`current-grading.v1.json`](../../tools/behavior_contracts/current-grading.v1.json.gz) pins the commands on the nine
 fixture variants and on these cases: a missing attempt record or review, an arm file changed after inventory, a
 frozen run without its Git history, an agent-settled credit whose before-record binds another family, and the
 command line. The decided differences:
@@ -299,14 +299,14 @@ until slice 11 deletes it. #157 deleted `packet_selection.py` with its last call
   baseline until slice 11 deletes it. `regrade:methodology` still runs `regrade.py`.
 - `check_manifest.py`'s command line has no caller left: `bench/README.md`, the rates workflow and
   `docs/current-grading.md` run `bench-tools check-manifest`, and `test:bench` runs
-  [`check-manifest.v1.json`](../../tools/behavior_contracts/check-manifest.v1.json) against Rust in place of
+  [`check-manifest.v1.json`](../../tools/behavior_contracts/check-manifest.v1.json.gz) against Rust in place of
   `--self-test`. The Rust runtime workflow runs the same corpus with a differential against the retained Python.
 
 `tools/test_moved_cli_callers.py` fails on a current caller of `methodology.py`, `check_manifest.py` or
 `tools/export_explorer.py`, except `test_grade.py` and `test_regrade.py`, which checked the retained Python against
 its baseline until #157 deleted them.
 
-[`methodology.v1.json`](../../tools/behavior_contracts/methodology.v1.json) pins the command on the six fixture
+[`methodology.v1.json`](../../tools/behavior_contracts/methodology.v1.json.gz) pins the command on the six fixture
 variants that plan and the two the record refuses, and on `--out` and the command line. The decided differences
 follow slice 3's:
 
@@ -317,7 +317,7 @@ follow slice 3's:
 - Python 3.14's readings: `repr` of Unicode 15.1 and 16.0 characters, and a dash-led `--root` in exponent form or
   led by a Unicode 16.0 digit, which Python 3.12's argparse refused.
 
-[`export-explorer.v1.json`](../../tools/behavior_contracts/export-explorer.v1.json) gains the whole export's cases,
+[`export-explorer.v1.json`](../../tools/behavior_contracts/export-explorer.v1.json.gz) gains the whole export's cases,
 which agree with the deleted front at the base commit except six decided in `export-explorer-decisions.v7.json`: a
 record the export refuses prints the traceback's last line instead of the traceback, keeping exit 1
 (`*-billing-receipt`, `*-missing-inventory`, `*-unicode-15-1-record`, which also quotes through Python 3.14's
@@ -355,13 +355,13 @@ Diagnostics keep the program names `claims.py` and `upstream.py`. Dossier tokens
 fails on a current caller of `claims.py`'s `check`, `inventory`, `dossier` or `evidence` command, or of
 `upstream.py`'s `collect` command. Slice 10 moved the last importer, preparation's `--claim-evidence`, to `bench-tools grade prepare`.
 
-[`claims.v1.json`](../../tools/behavior_contracts/claims.v1.json) pins the four commands on the fixture variants and
+[`claims.v1.json`](../../tools/behavior_contracts/claims.v1.json.gz) pins the four commands on the fixture variants and
 on hand-built records, with dossiers and packets compared structurally. Evidence cases state their claim outcomes
 by hand: the approved packet's sources and withheld records, and no resolved claim for a proposed decision or in the
 `pending`, `proposed` and `disputed-without-ruling` variants. An approved decision without a saved receipt or
 receipt passage is refused. Three mutants of `claims.py` in `test_behavior_contract.py`, a
 shifted quote, a withheld record that keeps its hash and a zeroed source pin, each fail `claims-evidence-approved`.
-[`upstream.v1.json`](../../tools/behavior_contracts/upstream.v1.json) adds 15 `upstream-collect-*` cases against the
+[`upstream.v1.json`](../../tools/behavior_contracts/upstream.v1.json.gz) adds 15 `upstream-collect-*` cases against the
 stub `gh`, with failed, undecodable and paged responses injected. `test_behavior_contract.py` checks that every
 recorded call is a paginated GET of the case's repository that the stub answers. The decided differences:
 
@@ -414,8 +414,8 @@ stayed in Python until slice 8 moved it. `verify:current` and the commands in
 a current caller of `calibration.py`'s `check`, `cards` or `queue`, or of `evaluator_audit.py`'s `check`, `draw`,
 `claims`, `compare` or `conclude`.
 
-[`calibration.v1.json`](../../tools/behavior_contracts/calibration.v1.json) and
-[`evaluator-audit.v1.json`](../../tools/behavior_contracts/evaluator-audit.v1.json) replay the scenarios of
+[`calibration.v1.json`](../../tools/behavior_contracts/calibration.v1.json.gz) and
+[`evaluator-audit.v1.json`](../../tools/behavior_contracts/evaluator-audit.v1.json.gz) replay the scenarios of
 `test_calibration.py` and `test_evaluator_audit.py`, the command-line forms, and fixture cases on the `pending`,
 `proposed`, `approved-without-receipt` and `disputed-without-ruling` variants. They include a whole receipt refused as
 a scope (`calibration-whole-receipt-is-not-a-scope`), a family with no card or decision reported
@@ -473,11 +473,11 @@ home, session or charge.
 [`current-grading-key.v1.schema.json`](../../bench/schema/current-grading-key.v1.schema.json) describes both
 versions. It cannot require `bench_tools` for version 2 only; `check-prepared` refuses a version 2 key without a valid pin.
 
-[`grade-prepare.v1.json`](../../tools/behavior_contracts/grade-prepare.v1.json) pins the three commands on the
+[`grade-prepare.v1.json`](../../tools/behavior_contracts/grade-prepare.v1.json.gz) pins the three commands on the
 fixture variants, with the reviews, items and families each case expects stated by hand, the compatibility rows,
-the refusals and the identity leaks. [`grade-prepare-decisions.v3.json`](../../tools/behavior_contracts/grade-prepare-decisions.v3.json),
-which carries [v2](../../tools/behavior_contracts/grade-prepare-decisions.v2.json) and
-[v1](../../tools/behavior_contracts/grade-prepare-decisions.v1.json) forward, records the decided differences:
+the refusals and the identity leaks. [`grade-prepare-decisions.v3.json`](../../tools/behavior_contracts/grade-prepare-decisions.v3.json.gz),
+which carries [v2](../../tools/behavior_contracts/grade-prepare-decisions.v2.json.gz) and
+[v1](../../tools/behavior_contracts/grade-prepare-decisions.v1.json.gz) forward, records the decided differences:
 
 - `grade-prepare-runner-identity-v2`, on the `pending`, `proposed` and `disputed-without-ruling` fixture cases: only
   `runner_deviation`, the missing `validator/tools/` and the hashes that pin them differ.
@@ -514,10 +514,10 @@ unresolved claim stays unresolved, and fix sufficiency is never copied from anot
 --receipt RECEIPT --apply` until [#159](https://github.com/kamui/code-review-bench/issues/159) moved it into
 `bench-tools prune-workspace`; a cleanup failure keeps no grades.
 
-[`grade-map.v1.json`](../../tools/behavior_contracts/grade-map.v1.json) pins the five commands on the fixture
+[`grade-map.v1.json`](../../tools/behavior_contracts/grade-map.v1.json.gz) pins the five commands on the fixture
 variants, a Python v1 key mapped in Rust and a Rust v2 key mapped in Python, the refusals, the remedy policy paths of
 `test_remedy_policy.py` for a first and a second grader, and a failed write at each step, including between the
-renames, with the remap after it. [`grade-map-decisions.v3.json`](../../tools/behavior_contracts/grade-map-decisions.v3.json)
+renames, with the remap after it. [`grade-map-decisions.v3.json`](../../tools/behavior_contracts/grade-map-decisions.v3.json.gz)
 carries v2 forward and records the decided differences:
 
 - `grade-map-runner-identity-v2`: `runner.mapping` in each receipt the mapping writes is the version 2 runner
@@ -531,7 +531,7 @@ carries v2 forward and records the decided differences:
 - Usage errors and help are clap's (`grade-map-arguments-refused`). An earlier `--help`, or its prefix `--hel`, still
   wins over a later `-h=1`, exit 0, as in Python (`grade-map-*help-before-invalid-short-help`).
 
-[`evaluator-audit-decisions.v3.json`](../../tools/behavior_contracts/evaluator-audit-decisions.v3.json) carries v2
+[`evaluator-audit-decisions.v3.json`](../../tools/behavior_contracts/evaluator-audit-decisions.v3.json.gz) carries v2
 forward and ends its `evaluator-audit-cli-second-is-not-ported` difference: `bench-tools evaluator-audit second` now
 saves the second assessment, and its help lists `--work`, `--key` and `--assessor`.
 
@@ -606,8 +606,8 @@ is not one of them; it moved to #157.
 | `regrade.archive_attempt` | `bench-tools regrade archive-attempt ATTEMPT ARCHIVE_DIR`, through `bench_tools::archive` | None until slice 10 | Retained; `regrade.py` still calls it |
 | `bench/tools/audit_log.py` | `bench-tools audit-log`, with its options and outputs | None outside the docs | Deleted with its `--self-test`, whose fixture is `audit-log-self-test` |
 
-[`regrade-reports.v1.json`](../../tools/behavior_contracts/regrade-reports.v1.json) and
-[`audit-log.v1.json`](../../tools/behavior_contracts/audit-log.v1.json) pin the commands. Each case's expected
+[`regrade-reports.v1.json`](../../tools/behavior_contracts/regrade-reports.v1.json.gz) and
+[`audit-log.v1.json`](../../tools/behavior_contracts/audit-log.v1.json.gz) pin the commands. Each case's expected
 output is the port's; every case where Python 3.12.15 or 3.14.7 printed something else carries Python's output as a
 `baseline_defect` and a decision record. The decided differences:
 
