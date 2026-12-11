@@ -626,7 +626,7 @@ impl Replay {
         }
         lines.extend([
             String::new(),
-            "Not replayed: the saved reproduction or code trace a new problem needs, the five audit calls, and pausing a type after its breaker trips. The owner made these decisions with the parties' picks visible, so agreement here is an upper bound. The replay settles nothing and grants no authority.".into(),
+            "Not replayed: the saved reproduction or code trace a new problem needs, the five audit calls, the reading in full of a tier's first round and of a stated gap or conflict, pausing a type after its circuit breaker trips, and ratification. The owner made these decisions with the parties' picks visible, so agreement here is an upper bound. The replay settles nothing and grants no authority.".into(),
         ]);
         lines.join("\n")
     }

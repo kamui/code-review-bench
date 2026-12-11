@@ -699,6 +699,35 @@ fn v4_a_policy_the_replay_would_not_apply_as_written_is_refused() {
         refusal(&policy.replace(r#""1-in-5""#, r#""every""#)),
         "ValueError: unsupported replay policy: `digest.unanimous_sample` must read 1-in-N"
     );
+    assert_eq!(
+        refusal(&policy_v4(
+            &PANEL.replace(r#""excludes": []"#, r#""excludes": ["recover"]"#),
+            r#""owner""#,
+            ASK_V4
+        )),
+        "ValueError: unsupported replay policy: `recovery` panel excludes `recover`, which is not one of its outcomes"
+    );
+    assert_eq!(
+        refusal(&policy.replace(
+            r#""in_full": ["panel", "new-problem"]"#,
+            r#""in_full": ["panel"]"#
+        )),
+        "ValueError: unsupported replay policy: `digest.in_full` must list panel and new-problem"
+    );
+    assert_eq!(
+        refusal(&policy.replace(
+            r#""agreement_percent": 90}"#,
+            r#""agreement_percent": 90, "recommender_confidence": "high"}"#
+        )),
+        "ValueError: unsupported replay policy: `entry.sampled` must hold exactly decisions, pull_requests, agreement_percent"
+    );
+    assert_eq!(
+        refusal(&policy.replace(
+            r#""vetoes_per_digest": 2}"#,
+            r#""vetoes_per_digest": 2, "standing_percent": 85}"#
+        )),
+        "ValueError: unsupported replay policy: `circuit_breaker` must hold exactly vetoes_per_digest"
+    );
 }
 
 #[test]
@@ -707,4 +736,101 @@ fn the_shipped_v4_draft_parses() {
     let repo = Repo::new(root.as_os_str().as_encoded_bytes());
     let source = PyPath::new(root.join(POLICY_V4).as_os_str().as_encoded_bytes());
     assert!(bench_tools::delegation::v4::policy(&repo, &source).is_ok());
+}
+
+fn could_not_tell(text: &str) -> String {
+    text.replace(r#""outcome": "recovers""#, r#""outcome": "cannot-tell""#)
+        .replace(
+            FACTS,
+            r#", "facts": {"says_what": "cannot-tell", "identifies_cause": "cannot-tell"}"#,
+        )
+}
+
+/// Two blind answers that agree against the recommender are a majority, and the digest names the miss by tier.
+#[test]
+fn v4_two_blind_answers_outvote_the_recommender_and_a_panel_miss_is_a_veto() {
+    let root = root("v4-outvoted");
+    rewrite(
+        &root.0,
+        1,
+        |text| recommender(text, does_not_recover),
+        |text| text.replace(r#""miss": null"#, MISS),
+    );
+    rewrite(
+        &root.0,
+        2,
+        |text| second_assessor(text, does_not_recover),
+        |text| does_not_recover(text).replace(r#""miss": null"#, MISS),
+    );
+    let replayed = replayed_v4(&root.0, &policy_v4(PANEL, r#""owner""#, ASK_V4)).unwrap();
+    assert!(
+        row(&replayed, "recovery").contains(r#""panel": {"passed": 2, "stands": 1,"#),
+        "{}",
+        row(&replayed, "recovery")
+    );
+    let differences = member(&replayed, "differences");
+    assert!(
+        differences.contains(r#""path": "docs/research/earned-2026-01-01/rulings/case-2.before.json", "round": "earned", "tier": "panel", "agreed": "recovers"#),
+        "{differences}"
+    );
+}
+
+/// A dissenting party's cannot-tell does not hold a majority; a cannot-tell that two parties give does.
+#[test]
+fn v4_only_a_settling_partys_cannot_tell_holds_a_majority() {
+    let root = root("v4-cannot-tell");
+    rewrite(
+        &root.0,
+        1,
+        |text| second_assessor(text, could_not_tell),
+        keep,
+    );
+    rewrite(
+        &root.0,
+        2,
+        |text| {
+            let cut = text.find(r#"{"by": "assessor-1""#).unwrap();
+            format!("{}{}", &text[..cut], could_not_tell(&text[cut..]))
+        },
+        keep,
+    );
+    let credit = row(
+        &replayed_v4(&root.0, &policy_v4(PANEL, r#""owner""#, ASK_V4)).unwrap(),
+        "recovery",
+    );
+    assert!(
+        credit.contains(r#""panel": {"passed": 1, "stands": 1,"#)
+            && credit.contains(concat!(
+                r#""agreed_and_held": 1, "owner": [{"reason": "an outcome reserved to the owner", "decisions": 1}, "#,
+                r#"{"reason": "could not tell a credit fact", "decisions": 1}]"#
+            )),
+        "{credit}"
+    );
+}
+
+#[test]
+fn v4_the_command_reads_a_version_4_policy() {
+    let root = root("v4-command");
+    std::fs::write(
+        root.0.join(POLICY_V4),
+        policy_v4(PANEL, r#""owner""#, ASK_V4),
+    )
+    .unwrap();
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_bench-tools"))
+        .args(["ruling", "replay", "--policy", POLICY_V4, "--root"])
+        .arg(&root.0)
+        .output()
+        .unwrap();
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        text.starts_with(&format!(
+            "Policy: {POLICY_V4}, draft\nEntry bar of a sampled tier"
+        )) && text.contains("| earned | 15 | 3 | 0 | 0 | 0 |  |  |"),
+        "{text}"
+    );
 }

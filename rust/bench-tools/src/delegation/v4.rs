@@ -8,10 +8,17 @@ use crate::pyvalue::{self, Py, get, item};
 use crate::ruling::summary::{self, Pair};
 use crate::ruling::{Repo, record};
 
-pub const POLICY: &str = "bench/grading/delegation.v4.json";
 const OWNER: &str = "owner";
 const REQUIRED_ASKS: [&str; 3] = ["cannot-tell", "relied-on", "reviews-saved-ruling"];
 const OPTIONAL_ASKS: [&str; 1] = ["problem"];
+const READ_IN_FULL: [&str; 4] = [
+    "panel",
+    "new-problem",
+    "first-round-of-tier",
+    "gap-or-conflict",
+];
+/// What the digest must list in full for the replay's read-in-full bar to be the one that applies.
+const BARRED_IN_FULL: [&str; 2] = ["panel", "new-problem"];
 const TERMS: [&str; 16] = [
     "version",
     "status",
@@ -83,7 +90,18 @@ pub struct Policy {
     pub gates: Vec<(&'static str, Option<Gates>)>,
 }
 
-fn gates(name: &str, blind: usize, rule: &Value) -> Py<Option<Gates>> {
+/// Refuses `value` unless it is an object with exactly `keys`.
+fn exactly(value: &Value, name: &str, keys: &[&str]) -> Py<()> {
+    let Value::Object(members) = value else {
+        return refused(format!("`{name}` must be an object"));
+    };
+    if members.len() != keys.len() || keys.iter().any(|key| members.get(key).is_none()) {
+        return refused(format!("`{name}` must hold exactly {}", keys.join(", ")));
+    }
+    Ok(())
+}
+
+fn gates(name: &str, outcomes: &[&str], blind: usize, rule: &Value) -> Py<Option<Gates>> {
     if pyvalue::is(rule, OWNER) {
         return Ok(None);
     }
@@ -109,6 +127,11 @@ fn gates(name: &str, blind: usize, rule: &Value) -> Py<Option<Gates>> {
                     let Value::Str(outcome) = outcome else {
                         return refused(format!("`{name}` panel excludes outcomes by name"));
                     };
+                    if !outcomes.contains(&outcome.as_str()) {
+                        return refused(format!(
+                            "`{name}` panel excludes `{outcome}`, which is not one of its outcomes"
+                        ));
+                    }
                     excludes.push(outcome);
                 }
             }
@@ -127,7 +150,12 @@ fn gates(name: &str, blind: usize, rule: &Value) -> Py<Option<Gates>> {
     Ok(Some(Gates { unanimous, panel }))
 }
 
-fn bar(entry: &Value) -> Py<Bar> {
+fn bar(entry: &Value, name: &str) -> Py<Bar> {
+    exactly(
+        entry,
+        name,
+        &["decisions", "pull_requests", "agreement_percent"],
+    )?;
     let bar = Bar {
         decisions: whole(get(entry, "decisions")?, "decisions")?,
         pull_requests: whole(get(entry, "pull_requests")?, "pull_requests")?,
@@ -139,9 +167,10 @@ fn bar(entry: &Value) -> Py<Bar> {
     Ok(bar)
 }
 
-/// The version 4 policy at `source`. A rule the replay would not apply as written is refused, so a replayed gate is
-/// never looser than the policy's text; the terms it does not replay are the digest's, the veto's and the evidence a
-/// new problem needs.
+/// The version 4 policy at `source`. A gate, bar, sample or breaker term the replay would not apply as written is
+/// refused, so a replayed gate is never looser than the policy's text. The replay applies no other term; `settlement`,
+/// `evidence`, `audit_calls_to_owner`, `on_veto`, `on_model_replacement` and the reading of a tier's first round and
+/// of a stated gap are named in its output as not replayed.
 pub fn policy(repo: &Repo, source: &PyPath) -> Py<Policy> {
     let value = repo.load(source)?;
     let Value::Object(terms) = &value else {
@@ -179,12 +208,35 @@ pub fn policy(repo: &Repo, source: &PyPath) -> Py<Policy> {
         return refused("`always_ask` must keep cannot-tell, relied-on and reviews-saved-ruling");
     }
     let entry = get(&value, "entry")?;
-    let (sampled, in_full) = (bar(get(entry, "sampled")?)?, bar(get(entry, "in_full")?)?);
-    let vetoes_per_digest = whole(
-        get(get(&value, "circuit_breaker")?, "vetoes_per_digest")?,
-        "vetoes_per_digest",
-    )?;
-    let sample = match get(get(&value, "digest")?, "unanimous_sample")? {
+    exactly(entry, "entry", &["sampled", "in_full"])?;
+    let (sampled, in_full) = (
+        bar(get(entry, "sampled")?, "entry.sampled")?,
+        bar(get(entry, "in_full")?, "entry.in_full")?,
+    );
+    let breaker = get(&value, "circuit_breaker")?;
+    exactly(breaker, "circuit_breaker", &["vetoes_per_digest"])?;
+    let vetoes_per_digest = whole(get(breaker, "vetoes_per_digest")?, "vetoes_per_digest")?;
+    let digest = get(&value, "digest")?;
+    exactly(digest, "digest", &["in_full", "unanimous_sample"])?;
+    let mut read = Vec::new();
+    for listed in pyvalue::iterate(get(digest, "in_full")?)? {
+        match listed {
+            Value::Str(listed) if READ_IN_FULL.contains(&listed.as_str()) => read.push(listed),
+            _ => {
+                return refused(format!(
+                    "`digest.in_full` names only {}",
+                    READ_IN_FULL.join(", ")
+                ));
+            }
+        }
+    }
+    if BARRED_IN_FULL
+        .iter()
+        .any(|needed| !read.iter().any(|listed| listed == needed))
+    {
+        return refused("`digest.in_full` must list panel and new-problem");
+    }
+    let sample = match get(digest, "unanimous_sample")? {
         Value::Str(text) => text
             .strip_prefix("1-in-")
             .and_then(|count| count.parse().ok())
@@ -199,11 +251,11 @@ pub fn policy(repo: &Repo, source: &PyPath) -> Py<Policy> {
         return refused("`decision_types` must name every decision type");
     };
     let mut gated = Vec::new();
-    for (name, _, blind) in record::DECISION_TYPES {
+    for (name, outcomes, blind) in record::DECISION_TYPES {
         if named.get(name).is_none() {
             return refused(format!("`decision_types` does not name `{name}`"));
         }
-        gated.push((name, gates(name, blind, get(types, name)?)?));
+        gated.push((name, gates(name, outcomes, blind, get(types, name)?)?));
     }
     if named.len() != gated.len() {
         return refused("`decision_types` names a decision type the records do not have");
