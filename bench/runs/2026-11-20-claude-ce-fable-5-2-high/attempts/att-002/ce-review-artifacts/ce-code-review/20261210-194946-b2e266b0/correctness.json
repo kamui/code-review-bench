@@ -1,0 +1,75 @@
+{
+  "reviewer": "correctness",
+  "findings": [
+    {
+      "title": "Uninferrable middleware params now erase the procedure context type",
+      "severity": "P2",
+      "file": "packages/server/src/core/internals/utils.ts",
+      "line": 23,
+      "why_it_matters": "After this change, a `.use()` whose result params cannot be inferred makes every later resolver see `ctx` as `{}`, so `ctx.user` stops compiling (`Property 'user' does not exist on type '{}'`). This happens when the middleware returns `any`, or is typed through the `ProcedureParams` constraint (e.g. `Parameters<typeof t.procedure.use>[0]`, `MiddlewareFunction<any, ProcedureParams>`): `$Params` falls back to `ProcedureParams`, whose `_ctx_out` defaults to `unknown`, and the new non-object branch returns `TWith` (`unknown`) where the base mapped type returned `TType` unchanged. The same code compiles on the base, so this is a type regression for existing users. Treating an `unknown` TWith as carrying no information restores the base result while keeping the string fix.",
+      "autofix_class": "gated_auto",
+      "owner": "downstream-resolver",
+      "requires_verification": true,
+      "suggested_fix": "Make an uninformative TWith a no-op, as it was on the base: start the type with `unknown extends TWith ? TType : TType extends object ? ...` (narrower alternative: change the object-branch fallback on lines 21-24 to `unknown extends TWith ? TType : TWith`). Assumption: after-params of `unknown`/`any` mean the middleware says nothing about ctx. Checked on a scratch copy of packages/server/src: with the prefix, the any-returning and constraint-typed middleware probes keep `ctx.user`, and `.input(z.string()).use(...)` still infers `string`. Add a type test for a `.use()` whose callback returns `any`.",
+      "confidence": 75,
+      "evidence": [
+        "packages/server/src/core/internals/utils.ts:21-23 --     : TWith extends any\n    ? // TWith is not an object but some non-never type, so fully overwrite TType\n      TWith",
+        "packages/server/src/core/procedure.ts:28 -- `TContextOut = unknown,` (default of the exported ProcedureParams, which is the constraint `$Params` falls back to in `use<$Params extends ProcedureParams>`, procedureBuilder.ts:141)",
+        "packages/server/src/core/internals/procedureBuilder.ts:38 -- `_ctx_out: Overwrite<TPrev['_ctx_out'], TNext['_ctx_out']>;` and utils.ts:70-72 `ctx: Simplify<Overwrite<TParams['_config']['$types']['ctx'], TParams['_ctx_out']>>` -> Simplify<unknown> = {}",
+        "tsc probe at head (scratch/correctness/p_ctx.ts): `initTRPC.context<{ user: string }>()`, `.use(async (opts) => { const result: any = await opts.next(); return result; }).query(({ ctx }) => ctx.user)` -> error TS2339: Property 'user' does not exist on type '{}'. Same error for a middleware annotated `Parameters<typeof t.procedure.use>[0]` and for `MiddlewareFunction<any, ProcedureParams>`.",
+        "Same probe against a scratch copy of packages/server/src with the base utils.ts (2abb2d5c): no errors. Type-level: head `Overwrite<{ user: string }, unknown>` is `unknown`; base definition gives `{ user: string }`.",
+        "Related same-branch change: head `Overwrite<{ a: 1 }, undefined>` is `undefined` (base: `{ a: 1 }`); via deprecated `unstable_concat` of a required object input with an optional object input, `_input_in` is now `{ a: string; b: string } | undefined` (base: `{ a; b } | { a }`). Neither matches the runtime, so not reported separately."
+      ],
+      "pre_existing": false
+    },
+    {
+      "title": "Object inputs after a middleware still lose optional keys",
+      "severity": "P2",
+      "file": "packages/server/src/core/internals/utils.ts",
+      "line": 15,
+      "why_it_matters": "With this PR merged, `t.procedure.input(z.object({ a: z.string().optional(), b: z.number() })).use(mw)` still infers the client input as `{ a: string | undefined; b: number }`, so callers passing `{ b: 1 }` (or `{}` for a `.default()` key) get a compile error that disappears when the middleware is removed or placed before `.input()`. It is the same defect the PR fixes for `z.string()`: `.use()` runs `Overwrite<X, X>` on the input, and the retained key-by-key branch is a non-homomorphic mapped type that drops `?`/`readonly` and rebuilds arrays, tuples, `Date` and class instances as plain structural objects (a class with a private member is no longer assignable to itself in the resolver). Behaviour is identical on the base (introduced by #4973/#4948), so this is an incomplete fix rather than a regression; keeping the previous input type whenever it already satisfies the middleware's input fixes all of these shapes including the string case.",
+      "autofix_class": "manual",
+      "owner": "downstream-resolver",
+      "requires_verification": true,
+      "suggested_fix": "In `CreateProcedureReturnInput` (packages/server/src/core/internals/procedureBuilder.ts:39-44) skip the merge when the previous input already satisfies the middleware's input: `_input_in: UnsetMarker extends TNext['_input_in'] ? TPrev['_input_in'] : [TPrev['_input_in']] extends [TNext['_input_in']] ? TPrev['_input_in'] : Overwrite<TPrev['_input_in'], TNext['_input_in']>` and the same for `_input_out`. Checked on a scratch copy of packages/server/src: optional and default keys stay optional, `z.array(z.string())` infers `string[]`, a class input stays assignable to the class, `z.string()` still infers `string`, and the standalone-middleware merge plus its 'magicNumber is required' rejection (middlewares.test.ts:255-260) still hold. Not run against the repo's vitest type tests. Assumption: fixing at the call site is preferred over making Overwrite's object branch modifier-preserving. Extend the new regression test with optional-key, default-key and array inputs followed by `.use()`.",
+      "confidence": 75,
+      "evidence": [
+        "packages/server/src/core/internals/utils.ts:15 --         [K in keyof TType | keyof TWith]: K extends keyof TWith",
+        "packages/server/src/core/internals/utils.ts:11-13 -- `export type Overwrite<TType, TWith> = TType extends object / ? TWith extends object / ? // Both TType and TWith are objects: overwrite key-by-key` (added lines; arrays, tuples, Date and class instances all satisfy `extends object`)",
+        "packages/server/src/core/internals/procedureBuilder.ts:39-41 -- `_input_in: UnsetMarker extends TNext['_input_in'] ? TPrev['_input_in'] : Overwrite<TPrev['_input_in'], TNext['_input_in']>;` (a plain `.use((opts) => opts.next())` has TNext input identical to TPrev, so this is Overwrite<X, X>)",
+        "tsc probe at head (scratch/correctness/p_opt.ts): `const o1: I['optKey'] = { b: 1 }` -> error TS2741: Property 'a' is missing in type '{ b: number; }' but required in type '{ a: string | undefined; b: number; }'; `const o2: I['defKey'] = {}` -> Property 'limit' is missing ... required in type '{ limit: number | undefined; }'. The same procedures without `.use()`, or with `.use()` before `.input()`, infer `{ a?: string | undefined; b: number }`.",
+        "tsc probe at head: `z.array(z.string())` + middleware infers input `{ [x: number]: string; [iterator]: ...; ... }` instead of `string[]` (still mutually assignable); `z.instanceof(Priv)` (class with a private field) + middleware -> error TS2741: Property 'secret' is missing in type '{ pub: number; }' but required in type 'Priv'; a discriminated union `{type:'a';x}|{type:'b';y}` gains the cross members `{type:'b';x;y}` and `{type:'a';x;y}`.",
+        "Identical results when the probes run against a scratch copy with the base utils.ts, and `Overwrite<{a?: string; b: number}, {a?: string; b: number}>` equals the base definition's result (`{ a: string | undefined; b: number }`).",
+        "provenance: fa36f73a Jussi Saurio 2023-11-02 - fix(server + client): incorrect inferred input type when using standalone middleware (#4973) introduced `Overwrite` on `_input_in` (base blame, procedureBuilder.ts:39-41); 2f55f7eb (#4948) did the same for `_input_out`."
+      ],
+      "pre_existing": false
+    },
+    {
+      "title": "`: TType` branch is unreachable; never is not preserved",
+      "severity": "P3",
+      "file": "packages/server/src/core/internals/utils.ts",
+      "line": 29,
+      "why_it_matters": "The new doc comment says TType is overwritten 'unless TWith is never', and the `: TType` fallback suggests a `never` TWith keeps TType, but `Overwrite<string, never>` and `Overwrite<{ a: 1 }, never>` both evaluate to `never`: `TWith extends any` distributes over an empty union and never reaches its false branch. Nothing breaks today (the base also produced `never`), but a maintainer relying on the comment would expect the opposite result, and the dead branch adds noise to a type that is already hard to read.",
+      "autofix_class": "advisory",
+      "owner": "human",
+      "requires_verification": false,
+      "suggested_fix": "Either drop the dead `: TType` branch and reword the comment to say a `never` TWith yields `never`, or, if preserving TType is intended, guard explicitly with a non-distributive check such as `[TWith] extends [never] ? TType : ...`.",
+      "confidence": 50,
+      "evidence": [
+        "packages/server/src/core/internals/utils.ts:26-29 --   ? TWith extends any\n    ? // Same as above: just overwrite TType with TWith\n      TWith\n    : TType",
+        "packages/server/src/core/internals/utils.ts:8-9 -- ` * Otherwise it will overwrite the entire TType with TWith,` / ` * unless TWith is never.`",
+        "tsc probe at head: `Equal<Overwrite<string, never>, never>` and `Equal<Overwrite<{ a: 1 }, never>, never>` hold; `Equal<Overwrite<string, never>, string>` fails."
+      ],
+      "pre_existing": false
+    }
+  ],
+  "residual_risks": [
+    "Both suggested fixes were type-checked only against scratch probes on a copy of packages/server/src (string, optional/default keys, array, class, ctx, standalone-middleware cases); the repository's vitest type tests (expectTypeOf) could not be run against the fix variants.",
+    "`Overwrite` is re-exported for consumers from packages/server/src/internals.ts:11, so its changed result for non-object arguments is visible outside the repo; in-repo usage was checked by text search only (middleware.ts, procedureBuilder.ts, utils.ts)."
+  ],
+  "testing_gaps": [
+    "packages/tests/server/regression/issue-5020-inference-middleware.test.ts defines `voidWithMiddleware` (line 13) but never asserts on its input or output type.",
+    "The regression test covers only `z.string()`; there is no case for an object input with optional or `.default()` keys followed by `.use()` (still mis-inferred at head), nor for array/Date inputs or optional/nullable primitives after a middleware.",
+    "No type test covers `ctx` after a `.use()` whose params are not inferred (callback returning `any`, or a middleware typed with the `ProcedureParams` constraint), the case that regresses at head."
+  ]
+}
