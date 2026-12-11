@@ -401,6 +401,47 @@ pub fn provenance_of(
     Ok((Some(Value::Object(provenance)), Vec::new()))
 }
 
+/// The provenance of a batch's deterministic empty verdicts: no session, model or charge, only the running
+/// `bench-tools` that wrote and checked them.
+fn deterministic_provenance(
+    work: &PyPath,
+    runner: &Runner,
+    assessor: Option<&[u8]>,
+) -> R<(Option<Value>, Vec<String>)> {
+    if assessor.is_some() {
+        return Ok((
+            None,
+            vec!["deterministic empty verdicts name no assessor".to_string()],
+        ));
+    }
+    if pyvalue::exists(&work.join(b"dispatch.json")) || pyvalue::exists(&work.join(b"home")) {
+        return Ok((
+            None,
+            vec![
+                "WORK holds a dispatched session; deterministic empty verdicts cannot stand in for its receipt"
+                    .to_string(),
+            ],
+        ));
+    }
+    let pin = super::runtime::pin(&runner.executable)?;
+    let provenance = object(vec![
+        ("kind", text(super::DETERMINISTIC_EMPTY)),
+        ("identity", text("bench-tools")),
+        (
+            "method",
+            text(
+                "Every selected saved review is admitted, parsed and has no items, so the verdicts follow from the contract.",
+            ),
+        ),
+        ("bench_tools_sha256", pyvalue::item(&pin, "sha256")?.clone()),
+        (
+            "completed_at",
+            Value::Str(crate::normalize_review::utc_now()),
+        ),
+    ]);
+    Ok((Some(provenance), Vec::new()))
+}
+
 /// The fields of one safety check file, or `None` when Python's parse raises `ValueError`, `KeyError` or
 /// `TypeError`.
 fn check_rows(raw: &[u8]) -> R<Option<CheckFile>> {
@@ -1231,6 +1272,8 @@ pub struct Mapping<'a> {
     pub key: &'a [u8],
     pub assessor: Option<&'a [u8]>,
     pub safety_checks: &'a [Vec<u8>],
+    /// Map the deterministic verdicts of a batch whose reviews are all admitted, parsed and empty.
+    pub deterministic_empty: bool,
 }
 
 fn documents_with(documents: &Documents, replaced: &[(&str, Value)]) -> Documents {
@@ -1342,7 +1385,11 @@ pub fn map_verdicts(runner: &Runner, options: &Mapping) -> R<MappingOutcome> {
     let target = pyvalue::item(&key, "target")?;
     let fingerprint = pyvalue::item(&key, "input_fingerprint")?;
     let (selected, documents) = unchanged_inputs(&root, options.current, &key)?;
-    let (provenance, mut problems) = provenance_of(&work, &key, options.assessor)?;
+    let (provenance, mut problems) = if options.deterministic_empty {
+        deterministic_provenance(&work, runner, options.assessor)?
+    } else {
+        provenance_of(&work, &key, options.assessor)?
+    };
     let (run_text, target_text) = (string(run)?, string(target)?);
     let checked = check_attempts(
         &root,
@@ -1352,6 +1399,9 @@ pub fn map_verdicts(runner: &Runner, options: &Mapping) -> R<MappingOutcome> {
         &[("the key".to_string(), key_counts(&key)?)],
     )?;
     problems.extend(checked.problems);
+    if options.deterministic_empty {
+        problems.extend(super::not_empty(&checked.attempts, &checked.docs)?);
+    }
     problems.extend(check_prepared(
         &runner.checkout,
         &work,
@@ -1373,7 +1423,19 @@ pub fn map_verdicts(runner: &Runner, options: &Mapping) -> R<MappingOutcome> {
         return inconsistent(problems.join("\n"));
     }
     let provenance = provenance.expect("a missing provenance comes with a problem");
-    let (raw, verdicts, problems) = read_verdicts(&work)?;
+    let (raw, verdicts, mut problems) = read_verdicts(&work)?;
+    if options.deterministic_empty {
+        let mut tokens = Vec::new();
+        for review in pyvalue::iterate(pyvalue::item(&key, "reviews")?)? {
+            tokens.push(string(pyvalue::item(&review, "token")?)?.to_string());
+        }
+        if raw != super::empty_verdicts(tokens.iter().map(String::as_str)).into_bytes() {
+            problems.push(
+                "verdicts.json is not the deterministic verdicts of the key's empty reviews"
+                    .to_string(),
+            );
+        }
+    }
     if !problems.is_empty() {
         return inconsistent(problems.join("\n"));
     }

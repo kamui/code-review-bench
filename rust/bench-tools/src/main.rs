@@ -1589,6 +1589,36 @@ enum GradeCommand {
         #[arg(long, allow_negative_numbers = true)]
         inventory: Option<OsString>,
     },
+    /// Prepare a batch whose selected saved reviews are all admitted, parsed and empty, without a clone, and write
+    /// its deterministic verdicts.
+    #[command(infer_long_args = true)]
+    PrepareEmpty {
+        #[command(flatten)]
+        sources: GradeSources,
+        /// The new or empty workspace directory.
+        #[arg(long, required = true, allow_negative_numbers = true)]
+        work: OsString,
+        /// The private key file, which must not exist.
+        #[arg(long, required = true, allow_negative_numbers = true)]
+        key: OsString,
+        /// The target whose batch is prepared.
+        #[arg(long, required = true, allow_negative_numbers = true)]
+        target: OsString,
+    },
+    /// File the deterministic verdicts `prepare-empty` wrote as the batch's current grades.
+    #[command(infer_long_args = true)]
+    MapEmpty {
+        #[arg(long, required = true, allow_negative_numbers = true)]
+        work: OsString,
+        #[arg(long, required = true, allow_negative_numbers = true)]
+        key: OsString,
+        /// The repository or fixture root holding bench/.
+        #[arg(long, default_value = ".", allow_negative_numbers = true)]
+        root: OsString,
+        /// The current record directory under the root.
+        #[arg(long, default_value = current_grading::CURRENT, allow_negative_numbers = true)]
+        current: OsString,
+    },
     /// Check every selected batch of a run offline, writing nothing.
     #[command(infer_long_args = true)]
     PreflightInputs {
@@ -5997,6 +6027,46 @@ fn run_grade(command: GradeCommand) -> Result<ExitCode, ExitCode> {
                 };
                 grade::prepare(&options, &mut runner, None, false)
             }
+            GradeCommand::PrepareEmpty {
+                sources,
+                work,
+                key,
+                target,
+            } => {
+                let options = grade::Options {
+                    target: text(&target)?,
+                    work: pytext::os_bytes(&work).to_vec(),
+                    key: pytext::os_bytes(&key).to_vec(),
+                    deterministic_empty: true,
+                    ..grade_options(sources)
+                };
+                grade::prepare(&options, &mut runner, None, false)
+            }
+            GradeCommand::MapEmpty {
+                work,
+                key,
+                root,
+                current,
+            } => {
+                let _lock = evaluator_audit::lock(pytext::os_bytes(&root))?;
+                match grade::map_verdicts(
+                    &runner,
+                    &grade::Mapping {
+                        root: pytext::os_bytes(&root),
+                        current: pytext::os_bytes(&current),
+                        work: pytext::os_bytes(&work),
+                        key: pytext::os_bytes(&key),
+                        assessor: None,
+                        safety_checks: &[],
+                        deterministic_empty: true,
+                    },
+                )? {
+                    grade::MappingOutcome::Mapped(output) => Ok(output),
+                    grade::MappingOutcome::BlockedChecks(problems) => {
+                        Err(Failure::Crash(problems.join("; ")))
+                    }
+                }
+            }
             GradeCommand::PreflightInputs {
                 sources,
                 work_root,
@@ -6108,6 +6178,7 @@ fn run_grade(command: GradeCommand) -> Result<ExitCode, ExitCode> {
                         key: pytext::os_bytes(&key),
                         assessor: assessor.as_ref().map(|path| pytext::os_bytes(path)),
                         safety_checks: &safety_checks,
+                        deterministic_empty: false,
                     },
                 )? {
                     grade::MappingOutcome::Mapped(output) => Ok(output),
