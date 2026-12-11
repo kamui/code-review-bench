@@ -698,6 +698,13 @@ impl Run {
         self.attempt_bound(&arm.py_str())
     }
 
+    /// Whether a line of `charges.jsonl` reconciles the attempt.
+    pub(crate) fn reconciled(&self, attempt: &str) -> bool {
+        self.charges
+            .iter()
+            .any(|row| pyvalue_is(get(row, "reconciles"), attempt))
+    }
+
     /// Filed attempts whose captured usage exceeds what was reserved for them, until a charge line reconciles each.
     pub(crate) fn over_reservation(&self) -> R<Vec<String>> {
         let mut over = Vec::new();
@@ -707,12 +714,8 @@ impl Run {
             if matches!(observed, Value::Null) {
                 observed = get(get(usage, "cost_bounds_usd"), "low");
             }
-            let reconciled = self
-                .charges
-                .iter()
-                .any(|row| pyvalue_is(get(row, "reconciles"), attempt));
             if !matches!(observed, Value::Null)
-                && !reconciled
+                && !self.reconciled(attempt)
                 && required_number(observed, "priced_total_usd")? > self.reserved(attempt)? + 1e-9
             {
                 over.push(attempt.clone());

@@ -311,7 +311,7 @@ in dispatch order, the pinned client executables and each client's spend ceiling
 
 ```sh
 bench/tools/bench-tools queue check --queue QUEUE.json
-bench/tools/bench-tools queue run --queue QUEUE.json [--count N] [--detach]
+bench/tools/bench-tools queue run --queue QUEUE.json [--count N] [--detach] [--wait-for-reset]
 bench/tools/bench-tools queue status --queue QUEUE.json [--snapshot]
 bench/tools/bench-tools queue recover --queue QUEUE.json
 bench/tools/bench-tools queue replace --queue QUEUE.json --run RUN_ID --attempt att-NNN
@@ -334,6 +334,19 @@ cannot replace a pinned client. A review can stop because the plan's model limit
 Claude client then records `api_error` `model_requires_usage_credits` in its `stdout.jsonl`. The
 queue treats that as a quota stop, not as a reviewer failure. It stops, and a later `run` replaces
 the attempt without a diagnosis once the model limit and the meters are under the quota stop.
+
+Optional queue fields set the stops for unattended runs. `five_hour_stop_percent`,
+`weekly_stop_percent` and `scoped_limit_stop_percent` each default to `quota_stop_percent`.
+`sign_in_buffer_minutes` defaults to 30. With `wait_on_quota: true` or `run --wait-for-reset`,
+the queue waits at a stop instead of ending. It logs a `waiting` event with the reset times, or a
+`waiting-for-signin` event, then reads the meters again every `quota_wait_minutes`, 15 by default.
+It also waits on a usage endpoint that still answers HTTP 429 or 5xx after the meter read's four
+retries. `sign_in_renewal_command` runs during a sign-in wait, and only while no attempt is in
+flight. With `incomplete_usage_policy: "keep-and-continue"` and `incomplete_usage_ruling`, the
+queue applies that ruling itself. For a valid review whose usage total is unknown and whose
+captured usage stays within the reservation, it writes the deviation and a `"usd": 0` charge line
+that reconciles the attempt. The reservation stands, and the queue goes on. The default `"stop"`
+leaves the attempt for a person.
 
 A client pin may list `companions`, the files a client installs beside its executable, such as
 Codex CLI's `codex-code-mode-host` and `../codex-path/rg`. Each entry maps a path relative to the

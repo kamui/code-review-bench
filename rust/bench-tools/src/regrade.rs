@@ -877,6 +877,7 @@ impl QuotaGate {
             .map_err(|message| Unreadable {
                 message,
                 sign_in: false,
+                transient: false,
             })?;
         Ok((stop, subscription_meters::sign_in_expiring(&usage, moment)))
     }
