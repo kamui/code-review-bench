@@ -23,7 +23,10 @@
 //! ```
 //!
 //! `work_root` (default `~/.t3/bench-runs`) and `state_dir` (default `~/.t3/bench-queues/<queue_id>`) may be set
-//! too. These optional fields change when the queue stops and what it does then:
+//! too. `{repo}` is expanded in paths and environment values, and `~` in paths. `environment` may not name a client
+//! executable, its hash, its version or its companion list. Every run uses one client.
+//!
+//! These optional fields change when the queue stops and what it does then:
 //!
 //! - `five_hour_stop_percent` and `weekly_stop_percent` set the stop for the Claude `five_hour` and `seven_day`
 //!   windows, and `scoped_limit_stop_percent` the stop for a limit the plan sets for one model. Each defaults to
@@ -41,8 +44,7 @@
 //!   that ruling to a valid attempt whose usage total is unknown and whose captured usage stays within its
 //!   reservation. The queue writes `deviations/incomplete-usage-reconcile.<attempt>.v1.json` and a 0-dollar
 //!   `charges.jsonl` line that reconciles the attempt, so the run still counts the whole reservation. It then prunes
-//!   the workspace and goes on. The default, `"stop"`, leaves the attempt for a person. `{repo}` is expanded in paths and environment values, and `~` in paths. `environment` may not name a client
-//! executable, its hash, its version or its companion list. Every run uses one client.
+//!   the workspace and goes on. The default, `"stop"`, leaves the attempt for a person.
 //!
 //! A client pin may also list `companions`, the files a client installs beside its executable, each as its path
 //! relative to the executable's directory and its SHA-256. A file the pin does not list is not checked.
