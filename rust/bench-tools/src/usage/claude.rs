@@ -14,8 +14,14 @@
 //! A request is complete once a line records its `stop_reason`. A subagent's transcript can stop before its final
 //! request's last line; its parent's completion receipt then holds that request's usage. The receipt replaces the
 //! partial output count only when it is the agent's sole completed receipt for one request, its input counts and text
-//! match the final request, and the transcript records nothing after that request. The repaired sums are then checked
-//! against the last `cost-state` record of each session, per model and token category.
+//! match the final request, and the transcript records nothing after that request. The client can also skip the last
+//! line of a request in the middle of a transcript, and no receipt covers that request. When a model has exactly one
+//! unfinished request left, its input, cache-write and cache-read sums equal the session's, and the session records
+//! more output, the extra output tokens are that request's. The repaired sums are then checked against the last `cost-state` record of each
+//! session, per model and token category.
+//!
+//! A context compaction is a billed request the client counts in the session totals but writes to no transcript, so
+//! the sums of a session with a `compact_boundary` record fall short of its totals and stay incomplete.
 
 use super::{
     Count, Outcome, checked_sum, count, general, int, round_to, thousands, timestamp_micros,
@@ -674,6 +680,8 @@ struct Records {
     receipts: HashMap<String, Vec<Receipt>>,
     /// The last session totals each session records, in first-seen order.
     sessions: Vec<(String, Object)>,
+    /// Where each `compact_boundary` record is, as `path:line`.
+    compactions: Vec<String>,
 }
 
 impl Records {
@@ -706,6 +714,11 @@ impl Records {
                         text,
                     });
             }
+            if record.get("type").and_then(Value::as_str) == Some("system")
+                && record.get("subtype").and_then(Value::as_str) == Some("compact_boundary")
+            {
+                self.compactions.push(format!("{shown}:{number}"));
+            }
             if record.get("type").and_then(Value::as_str) == Some("cost-state")
                 && let Some(session) = record.get("sessionId").and_then(Value::as_str)
                 && let Some(models) = record.get("modelUsage").and_then(Value::as_object)
@@ -728,6 +741,15 @@ struct Repair {
     to: u64,
 }
 
+/// An unfinished request whose output the session totals determine.
+struct SessionRepair {
+    transcript: Vec<u8>,
+    request: Option<String>,
+    model: String,
+    from: u64,
+    to: u64,
+}
+
 struct Gap {
     model: String,
     category: &'static str,
@@ -739,13 +761,15 @@ struct Gap {
 struct Completeness {
     unfinalized: Vec<(Vec<u8>, Option<String>, usize)>,
     repairs: Vec<Repair>,
+    session_repairs: Vec<SessionRepair>,
     refusals: Vec<(Vec<u8>, String, String)>,
     gaps: Vec<Gap>,
+    compactions: Vec<String>,
     problems: Vec<String>,
 }
 
-/// Repairs each subagent's unfinished final request from its sole matching receipt, then lists what still keeps the
-/// sums from matching the session totals.
+/// Repairs each subagent's unfinished final request from its sole matching receipt, then a model's sole unfinished
+/// request from the session totals, then lists what still keeps the sums from matching the session totals.
 fn reconcile(transcripts: &mut [Transcript], records: &Records) -> Result<Completeness, String> {
     let mut found = Completeness::default();
     for transcript in transcripts.iter_mut() {
@@ -792,7 +816,11 @@ fn reconcile(transcripts: &mut [Transcript], records: &Records) -> Result<Comple
                 .push((transcript.path.clone(), agent, reason)),
         }
     }
-    let mut metered: BTreeMap<String, [u64; 4]> = BTreeMap::new();
+    let totals = session_totals(records)?;
+    if let Some(totals) = &totals {
+        found.session_repairs = repair_from_session(transcripts, totals)?;
+    }
+    let mut metered = BTreeMap::new();
     for transcript in transcripts.iter() {
         for request in &transcript.requests {
             if !request.finalized {
@@ -808,48 +836,20 @@ fn reconcile(transcripts: &mut [Transcript], records: &Records) -> Result<Comple
                     request.last_line,
                 ));
             }
-            let sums = metered
-                .entry(request.model.clone().unwrap_or_else(|| "unknown".into()))
-                .or_default();
-            for (sum, value) in sums.iter_mut().zip([
-                request.input,
-                request.cache_write,
-                request.cache_read,
-                request.output,
-            ]) {
-                *sum = checked_sum(*sum, value)?;
-            }
         }
     }
-    if records.sessions.is_empty() {
+    add_requests(&mut metered, transcripts)?;
+    let Some(totals) = totals else {
         found
             .problems
             .push("no session totals to reconcile against".into());
         return Ok(found);
-    }
-    let mut session: BTreeMap<String, [u64; 4]> = BTreeMap::new();
-    for (id, models) in &records.sessions {
-        for (model, totals) in models.iter() {
-            let sums = session.entry(model.clone()).or_default();
-            for (sum, (_, key, _)) in sums.iter_mut().zip(REQUIRED) {
-                let value = match count(totals.as_object().and_then(|totals| totals.get(key))) {
-                    Count::Known(value) => value,
-                    Count::Absent => 0,
-                    Count::Invalid => {
-                        found
-                            .problems
-                            .push(format!("session {id} records an invalid {key} for {model}"));
-                        0
-                    }
-                };
-                *sum = checked_sum(*sum, value)?;
-            }
-        }
-    }
-    let models: BTreeSet<&String> = metered.keys().chain(session.keys()).collect();
+    };
+    found.problems.extend(totals.invalid);
+    let models: BTreeSet<&String> = metered.keys().chain(totals.sums.keys()).collect();
     for model in models {
         let ours = metered.get(model).copied().unwrap_or_default();
-        let theirs = session.get(model).copied().unwrap_or_default();
+        let theirs = totals.sums.get(model).copied().unwrap_or_default();
         for ((metered, session), (_, _, category)) in ours.into_iter().zip(theirs).zip(REQUIRED) {
             if metered != session {
                 found.problems.push(format!(
@@ -866,7 +866,128 @@ fn reconcile(transcripts: &mut [Transcript], records: &Records) -> Result<Comple
             }
         }
     }
+    if !found.gaps.is_empty() && !records.compactions.is_empty() {
+        found.compactions.clone_from(&records.compactions);
+        found.problems.push(format!(
+            "the session compacted its context {} time(s), and the client writes no request for a compaction",
+            records.compactions.len()
+        ));
+    }
     Ok(found)
+}
+
+/// The session totals per model, summed over sessions in `REQUIRED` order.
+struct SessionTotals {
+    sums: BTreeMap<String, [u64; 4]>,
+    /// Models with a total the session does not record as a count.
+    unknown: BTreeSet<String>,
+    invalid: Vec<String>,
+}
+
+fn session_totals(records: &Records) -> Result<Option<SessionTotals>, String> {
+    if records.sessions.is_empty() {
+        return Ok(None);
+    }
+    let mut totals = SessionTotals {
+        sums: BTreeMap::new(),
+        unknown: BTreeSet::new(),
+        invalid: Vec::new(),
+    };
+    for (id, models) in &records.sessions {
+        for (model, recorded) in models.iter() {
+            let sums = totals.sums.entry(model.clone()).or_default();
+            for (sum, (_, key, _)) in sums.iter_mut().zip(REQUIRED) {
+                let value = match count(recorded.as_object().and_then(|recorded| recorded.get(key)))
+                {
+                    Count::Known(value) => value,
+                    Count::Absent => {
+                        totals.unknown.insert(model.clone());
+                        0
+                    }
+                    Count::Invalid => {
+                        totals.unknown.insert(model.clone());
+                        totals
+                            .invalid
+                            .push(format!("session {id} records an invalid {key} for {model}"));
+                        0
+                    }
+                };
+                *sum = checked_sum(*sum, value)?;
+            }
+        }
+    }
+    Ok(Some(totals))
+}
+
+/// Adds every request's counts to its model's sums, in `REQUIRED` order.
+fn add_requests(
+    sums: &mut BTreeMap<String, [u64; 4]>,
+    transcripts: &[Transcript],
+) -> Result<(), String> {
+    for request in transcripts
+        .iter()
+        .flat_map(|transcript| &transcript.requests)
+    {
+        let model = sums
+            .entry(request.model.clone().unwrap_or_else(|| "unknown".into()))
+            .or_default();
+        for (sum, value) in model.iter_mut().zip([
+            request.input,
+            request.cache_write,
+            request.cache_read,
+            request.output,
+        ]) {
+            *sum = checked_sum(*sum, value)?;
+        }
+    }
+    Ok(())
+}
+
+/// Completes a model's sole unfinished request from the session totals. A request's input counts are final from its
+/// first line, so when the model's input, cache-write and cache-read sums equal the session's, no request is missing
+/// and the session's extra output belongs to the one request whose last line the client never wrote. Totals that add
+/// nothing to the transcripts' output may repeat the partial count, as Claude Code 2.1.294 did in October 2026
+/// (docs/research/builtin-output-undercount-2026-10-21), so they repair nothing.
+fn repair_from_session(
+    transcripts: &mut [Transcript],
+    totals: &SessionTotals,
+) -> Result<Vec<SessionRepair>, String> {
+    let mut metered = BTreeMap::new();
+    add_requests(&mut metered, transcripts)?;
+    let mut repairs = Vec::new();
+    for (model, session) in &totals.sums {
+        if totals.unknown.contains(model) {
+            continue;
+        }
+        let ours = metered.get(model).copied().unwrap_or_default();
+        if ours[..3] != session[..3] || session[3] <= ours[3] {
+            continue;
+        }
+        let mut unfinished = transcripts.iter_mut().flat_map(|transcript| {
+            let path = &transcript.path;
+            transcript
+                .requests
+                .iter_mut()
+                .filter(|request| {
+                    !request.finalized && request.model.as_deref() == Some(model.as_str())
+                })
+                .map(move |request| (path, request))
+        });
+        let (Some((path, request)), None) = (unfinished.next(), unfinished.next()) else {
+            continue;
+        };
+        let to = checked_sum(request.output, session[3] - ours[3])?;
+        repairs.push(SessionRepair {
+            transcript: path.clone(),
+            request: request.id.clone(),
+            model: model.clone(),
+            from: request.output,
+            to,
+        });
+        request.output = to;
+        request.finalized = true;
+    }
+    Ok(repairs)
 }
 
 /// The agent id of a subagent transcript named `agent-<id>.jsonl`.
@@ -1008,6 +1129,23 @@ impl Completeness {
             ),
         );
         data.insert(
+            "session_repairs".into(),
+            Value::Array(
+                self.session_repairs
+                    .iter()
+                    .map(|repair| {
+                        object(vec![
+                            ("transcript", path(&repair.transcript)),
+                            ("request", request(&repair.request)),
+                            ("model", Value::Str(repair.model.clone())),
+                            ("output_from", int(repair.from)),
+                            ("output_to", int(repair.to)),
+                        ])
+                    })
+                    .collect(),
+            ),
+        );
+        data.insert(
             "refusals".into(),
             Value::Array(
                 self.refusals
@@ -1038,6 +1176,10 @@ impl Completeness {
                     })
                     .collect(),
             ),
+        );
+        data.insert(
+            "compactions".into(),
+            Value::Array(self.compactions.iter().cloned().map(Value::Str).collect()),
         );
         data.insert(
             "problems".into(),

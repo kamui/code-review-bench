@@ -230,7 +230,7 @@ fn an_ambiguous_or_mismatched_receipt_repairs_nothing() {
         let case = Case::new(&format!("refuse-{index}"));
         let agent = case.write("agent-a1.jsonl", &[assistant("r1", 10, 3, None, "done")]);
         let mut lines = records;
-        lines.push(session(10, 8));
+        lines.push(session(11, 8));
         let parent = case.write("parent.jsonl", &lines);
         let data = meter(&[agent], &[parent]);
         assert_eq!(refusals(&data), [reason]);
@@ -247,7 +247,7 @@ fn a_transcript_that_continues_after_the_final_request_is_not_repaired() {
         "agent-a1.jsonl",
         &[assistant("r1", 10, 3, None, "done"), error_line.to_string()],
     );
-    let parent = case.write("parent.jsonl", &[receipt(10, 8, "done"), session(10, 8)]);
+    let parent = case.write("parent.jsonl", &[receipt(10, 8, "done"), session(11, 8)]);
     let data = meter(&[agent], &[parent]);
     assert_eq!(
         refusals(&data),
@@ -293,6 +293,116 @@ fn sums_that_differ_from_the_session_totals_are_incomplete() {
 
     let alone = meter(&[agent], &[]);
     assert_eq!(problems(&alone), ["no session totals to reconcile against"]);
+}
+
+fn session_repairs(data: &Value) -> Vec<(String, i64, i64)> {
+    at(data, &["completeness", "session_repairs"])
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|repair| {
+            (
+                at(repair, &["request"]).as_str().unwrap().to_string(),
+                int(at(repair, &["output_from"])),
+                int(at(repair, &["output_to"])),
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn the_session_totals_complete_a_sole_unfinished_request_in_the_middle_of_a_transcript() {
+    let case = Case::new("session-repair");
+    let agent = case.write(
+        "agent-a1.jsonl",
+        &[
+            assistant("r1", 10, 3, None, "a"),
+            assistant("r2", 5, 4, Some("end_turn"), "b"),
+        ],
+    );
+    let parent = case.write("parent.jsonl", &[session(15, 20)]);
+    let data = meter(&[agent], &[parent]);
+    assert!(complete(&data), "{:?}", problems(&data));
+    assert_eq!(session_repairs(&data), [("r1".to_string(), 3, 16)]);
+    assert_eq!(int(at(&data, &["total", "output"])), 20);
+    assert_eq!(int(at(&data, &["total", "turns"])), 2);
+}
+
+#[test]
+fn the_session_totals_repair_nothing_they_cannot_pin_to_one_request() {
+    let two_unfinished = [
+        assistant("r1", 10, 3, None, "a"),
+        assistant("r2", 5, 4, None, "b"),
+    ];
+    let one_unfinished = [
+        assistant("r1", 10, 3, None, "a"),
+        assistant("r2", 5, 4, Some("end_turn"), "b"),
+    ];
+    let cases = [
+        ("two-unfinished", &two_unfinished, session(15, 20)),
+        ("input-differs", &one_unfinished, session(16, 20)),
+        ("output-equal", &one_unfinished, session(15, 7)),
+        ("output-below", &one_unfinished, session(15, 6)),
+    ];
+    for (name, lines, totals) in cases {
+        let case = Case::new(name);
+        let agent = case.write("agent-a1.jsonl", lines);
+        let parent = case.write("parent.jsonl", &[totals]);
+        let data = meter(&[agent], &[parent]);
+        assert_eq!(session_repairs(&data), [], "{name}");
+        assert!(!complete(&data), "{name}");
+        assert_eq!(int(at(&data, &["total", "output"])), 7, "{name}");
+    }
+}
+
+#[test]
+fn a_compaction_the_transcripts_do_not_record_keeps_the_sums_incomplete_and_is_named() {
+    let case = Case::new("compaction");
+    let compaction = r#"{"type":"system","subtype":"compact_boundary","compactMetadata":{"trigger":"auto","preTokens":170000}}"#;
+    let root = case.write(
+        "root.jsonl",
+        &[
+            assistant("r1", 10, 3, Some("tool_use"), "a"),
+            compaction.to_string(),
+            assistant("r2", 5, 4, Some("end_turn"), "b"),
+            session(4_515, 9_407),
+        ],
+    );
+    let data = meter(std::slice::from_ref(&root), &[]);
+    assert!(!complete(&data));
+    assert_eq!(session_repairs(&data), []);
+    let compactions = at(&data, &["completeness", "compactions"])
+        .as_array()
+        .unwrap();
+    assert_eq!(compactions.len(), 1);
+    assert!(
+        compactions[0].as_str().unwrap().ends_with("root.jsonl:2"),
+        "{}",
+        compactions[0].py_repr()
+    );
+    assert_eq!(
+        problems(&data).last().map(String::as_str),
+        Some(
+            "the session compacted its context 1 time(s), and the client writes no request for a compaction"
+        )
+    );
+
+    let matched = case.write(
+        "matched.jsonl",
+        &[
+            assistant("r1", 10, 3, Some("end_turn"), "a"),
+            compaction.to_string(),
+            session(10, 3),
+        ],
+    );
+    let data = meter(&[matched], &[]);
+    assert!(complete(&data), "{:?}", problems(&data));
+    assert!(
+        at(&data, &["completeness", "compactions"])
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
 }
 
 /// One request on `model` with `input` uncached tokens, `read` cache reads and `output` output tokens.
