@@ -127,11 +127,53 @@ fn claude(pinned: &Pinned, env: &[(String, String)], usage: &mut Object) -> Resu
                 .collect(),
         ),
     );
+    usage.insert("claude_limits".into(), limits(get(&reading, "limits")));
     usage.insert(
         "claude_sign_in_expires_at".into(),
         get(oauth, "expiresAt").clone(),
     );
     Ok(())
+}
+
+/// The members of each `limits` entry that say which limit it is, how much of it is used and when it resets.
+fn limits(reading: &Value) -> Value {
+    let kept = |value: &Value, keys: &[&str]| {
+        Value::Object(
+            keys.iter()
+                .filter_map(|key| {
+                    value
+                        .as_object()
+                        .and_then(|object| object.get(key))
+                        .map(|found| (key.to_string(), found.clone()))
+                })
+                .collect(),
+        )
+    };
+    Value::Array(
+        reading
+            .as_array()
+            .unwrap_or(&[])
+            .iter()
+            .filter(|entry| entry.as_object().is_some())
+            .map(|entry| {
+                let mut out = kept(entry, &["kind", "percent", "utilization", "resets_at"]);
+                let model = get(get(entry, "scope"), "model");
+                if model.as_object().is_some()
+                    && let Value::Object(fields) = &mut out
+                {
+                    fields.insert(
+                        "scope".into(),
+                        Value::Object(
+                            [("model".to_string(), kept(model, &["id", "display_name"]))]
+                                .into_iter()
+                                .collect(),
+                        ),
+                    );
+                }
+                out
+            })
+            .collect(),
+    )
 }
 
 struct Server {
@@ -411,13 +453,16 @@ fn gemini(usage: &Value) -> Result<Option<(GeminiWindow, GeminiWindow)>, String>
     Ok(Some((window("weekly")?, window("5h")?)))
 }
 
-/// The percentages each client's usage windows report; a window that reports no finite number is left out.
-pub fn used(usage: &Value) -> Result<(Vec<f64>, Vec<f64>), String> {
-    let finite = |value: &Value| match value {
+fn finite(value: &Value) -> Option<f64> {
+    match value {
         Value::Int(digits) => digits.parse::<f64>().ok(),
         Value::Float(number) if number.is_finite() => Some(*number),
         _ => None,
-    };
+    }
+}
+
+/// The percentages each client's usage windows report; a window that reports no finite number is left out.
+pub fn used(usage: &Value) -> Result<(Vec<f64>, Vec<f64>), String> {
     let mut claude = Vec::new();
     if let Some(windows) = json_object(get(usage, "claude"), "the Claude reading")? {
         for (name, window) in windows.iter() {
@@ -495,6 +540,37 @@ pub fn sign_in_expiring(usage: &Value, moment: f64) -> bool {
         _ => None,
     };
     expires.is_some_and(|expires| expires / 1000.0 - moment < SIGN_IN_MARGIN_SECONDS)
+}
+
+/// Whether a limit scoped to the model named `name` covers the model id `model`: `Fable` covers `claude-fable-5-1`.
+fn covers(name: &str, model: &str) -> bool {
+    let name = name.trim().to_lowercase().replace([' ', '.'], "-");
+    !name.is_empty() && format!("-{}-", model.to_lowercase()).contains(&format!("-{name}-"))
+}
+
+/// The reason a limit the plan scopes to `model`, such as its weekly Fable limit, stops a launch on that model: it
+/// reports a percentage at or over `threshold`. The overall meters are `quota_stop`'s.
+pub fn model_limit_stop(usage: &Value, threshold: f64, model: &str) -> Option<String> {
+    get(usage, "claude_limits")
+        .as_array()
+        .unwrap_or(&[])
+        .iter()
+        .find_map(|entry| {
+            let scope = get(get(entry, "scope"), "model");
+            let name = ["display_name", "id"]
+                .into_iter()
+                .filter_map(|key| get(scope, key).as_str())
+                .find(|name| covers(name, model))?;
+            let percent = finite(get(entry, "percent")).or_else(|| finite(get(entry, "utilization")))?;
+            (percent >= threshold).then(|| {
+                format!(
+                    "the plan's {name} limit ({}) reads {percent}%, at or over the quota stop, so no {model} review \
+                     starts; it resets at {}",
+                    get(entry, "kind").py_str(),
+                    get(entry, "resets_at").py_str()
+                )
+            })
+        })
 }
 
 /// The reason the reading stops the queue; `work` names what must not be running when the sign-in is renewed.
@@ -585,6 +661,53 @@ mod tests {
         assert_eq!(
             at(r#"{"codex": {"ordinaryUsageAllowed": true, "rateLimits": {"secondary": {"usedPercent": 99}}}}"#).as_deref(),
             Some("ChatGPT usage reached the quota stop")
+        );
+    }
+
+    #[test]
+    fn a_limit_scoped_to_a_model_stops_only_that_model_and_keeps_only_what_says_how_much_is_used() {
+        let kept = limits(&reading(
+            r#"[{"kind": "weekly_scoped", "percent": 90, "resets_at": "2026-11-28T09:00:00Z", "account": "x",
+                 "scope": {"model": {"display_name": "Fable", "org": "y"}, "other": 1}},
+                {"kind": "weekly_all", "utilization": 40.5}, "not an entry"]"#,
+        ));
+        assert!(kept.py_eq(&reading(
+            r#"[{"kind": "weekly_scoped", "percent": 90, "resets_at": "2026-11-28T09:00:00Z",
+                 "scope": {"model": {"display_name": "Fable"}}},
+                {"kind": "weekly_all", "utilization": 40.5}]"#
+        )));
+        let usage = |limits: &Value| {
+            let mut usage = Object::default();
+            usage.insert("claude_limits".into(), limits.clone());
+            Value::Object(usage)
+        };
+        let at = |model: &str, threshold: f64| model_limit_stop(&usage(&kept), threshold, model);
+        assert_eq!(
+            at("claude-fable-5-1", 90.0).as_deref(),
+            Some(
+                "the plan's Fable limit (weekly_scoped) reads 90%, at or over the quota stop, so no claude-fable-5-1 \
+                 review starts; it resets at 2026-11-28T09:00:00Z"
+            )
+        );
+        assert_eq!(at("claude-fable-5-1", 90.1), None);
+        assert_eq!(
+            at("claude-opus-5-5", 10.0),
+            None,
+            "the overall limit has no model scope"
+        );
+        assert_eq!(at("claude-fablefish-1", 10.0), None);
+        let named = reading(
+            r#"[{"kind": "weekly_scoped", "utilization": 99.5, "scope": {"model": {"id": "Opus 5.5"}}},
+                {"kind": "weekly_scoped", "percent": null, "scope": {"model": {"display_name": "Sonnet"}}}]"#,
+        );
+        assert!(model_limit_stop(&usage(&named), 95.0, "claude-opus-5-5").is_some());
+        assert_eq!(
+            model_limit_stop(&usage(&named), 0.0, "claude-sonnet-5-5"),
+            None
+        );
+        assert_eq!(
+            model_limit_stop(&reading("{}"), 0.0, "claude-fable-5-1"),
+            None
         );
     }
 

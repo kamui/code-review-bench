@@ -67,6 +67,8 @@
 //!   usage window with a finite number for every pinned client, and be under the quota stop. For Antigravity that is
 //!   the Gemini group's weekly window; its 5-hour window stops the queue only once 90% of it is used, and either stop
 //!   names the window's reset time.
+//! - Any limit in the Claude usage reading's `limits` that the plan sets for one model alone, such as the weekly Fable
+//!   limit, must be under the quota stop before a launch on that model. Runs on other models go on.
 //! - The stored Claude sign-in must have more than half an hour left: a reviewer started on an expired one stops
 //!   before its first request, and nothing renews it while no person is signed in.
 //! - No filed attempt of any run may have used more than was reserved for it without a reconciling charge line.
@@ -81,6 +83,11 @@
 //! rejection, and like `setup-rejection` it stops the arm: the queue skips that arm's remaining cells and goes on
 //! with the others. `skill-timeout` and `reviewer-stop`, a reviewer that ended its own session without a result,
 //! are kept as the cell's result and never replaced. A valid attempt is never replaced.
+//!
+//! A failed attempt with no diagnosis stopped at the plan's model limit when its retained `stdout.jsonl` records the
+//! Claude client's `model_requires_usage_credits` error. The queue treats it as a quota stop, not a reviewer failure,
+//! and stops. Once the model limit and the meters read under the quota stop, `run` or `replace` replaces the attempt
+//! and tells `run-cell` that the harness stopped it.
 //!
 //! Process evidence. Each launch is recorded in `launches/` before it starts: the queue, the run, the command, the
 //! attempts that existed, a marker placed in the child's environment, and the host, its boot, the PID namespace and
@@ -726,6 +733,12 @@ fn client_of(run: &Run) -> Q<&'static str> {
             ))
         }
     }
+}
+
+/// The model an arm's file names, or an empty name when it names none.
+fn model_of(run: &Run, arm: &str) -> Q<String> {
+    let file = read_json(&run.arm_file(arm))?;
+    Ok(get(&file, "model").as_str().unwrap_or("").to_string())
 }
 
 // --- pins ------------------------------------------------------------------------------------
@@ -1852,6 +1865,14 @@ impl<'q, 'e> Session<'q, 'e> {
             .map_err(Failure::Input)
     }
 
+    /// The reason the plan's limit scoped to the model of `arm` stops a launch, from the reading `quota` kept.
+    fn model_limit(&self, run: &Run, arm: &str) -> Q<Option<String>> {
+        let model = model_of(run, arm)?;
+        Ok(self.usage.as_ref().and_then(|usage| {
+            subscription_meters::model_limit_stop(usage, self.queue.quota_stop, &model)
+        }))
+    }
+
     fn quota_note(&self) -> String {
         let at = self
             .usage
@@ -2083,12 +2104,31 @@ fn answered(run: &Run, attempt: &str) -> Q<bool> {
             .any(|line| !pytext::strip(line).is_empty()))
 }
 
+/// The API error the Claude client records when the plan's limit scoped to the model refuses a request.
+const MODEL_LIMIT_ERROR: &str = "model_requires_usage_credits";
+
+/// The retained `stdout.jsonl` of an attempt whose client recorded the plan's model limit refusing it.
+fn model_limit_refusal(run: &Run, attempt: &str) -> Q<Option<PathBuf>> {
+    let stdout = run.work.join(attempt).join("stdout.jsonl");
+    if !is_file(&stdout)? {
+        return Ok(None);
+    }
+    let raw = fs::read(&stdout).map_err(os_failure(&stdout))?;
+    let refused = String::from_utf8_lossy(&raw).lines().any(|line| {
+        line.contains(MODEL_LIMIT_ERROR)
+            && pyjson::loads(line, Duplicates::KeepLast)
+                .is_ok_and(|row| get(&row, "api_error").as_str() == Some(MODEL_LIMIT_ERROR))
+    });
+    Ok(refused.then_some(stdout))
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Verdict {
     Undiagnosed,
     Kept,
     StopsArm,
     Replace,
+    ModelLimit,
 }
 
 impl Verdict {
@@ -2098,6 +2138,7 @@ impl Verdict {
             Self::Kept => "kept",
             Self::StopsArm => "stops-arm",
             Self::Replace => "replace",
+            Self::ModelLimit => "model-limit",
         }
     }
 }
@@ -2106,6 +2147,15 @@ impl Verdict {
 fn verdict(run: &Run, attempt: &str) -> Q<(Verdict, String)> {
     let record = &run.filed[attempt];
     let Some(found) = diagnosis(run, attempt)? else {
+        if model_limit_refusal(run, attempt)?.is_some() {
+            return Ok((
+                Verdict::ModelLimit,
+                format!(
+                    "the client stopped at the plan's model limit ({MODEL_LIMIT_ERROR}), a quota stop; the queue \
+                     replaces it once the limit reads under the quota stop"
+                ),
+            ));
+        }
         return Ok((
             Verdict::Undiagnosed,
             format!(
@@ -2576,13 +2626,13 @@ fn stopped_value(stopped: &Stopped) -> Value {
 
 // --- launching -------------------------------------------------------------------------------
 
-/// Run one `run-cell` dispatch as a recorded child, and return the run afterwards and the filed record.
+/// Run one `run-cell` dispatch as a recorded child, and return the attempt it filed and its record.
 fn launch(
     session: &mut Session<'_, '_>,
     run: &Run,
     action: &str,
     arguments: &[String],
-) -> Q<(Run, Value)> {
+) -> Q<(String, Value)> {
     let queue = session.queue;
     let effects = session.effects;
     let directory = queue.state.join("launches");
@@ -2719,9 +2769,9 @@ fn launch(
             ("output", text(&output)),
         ],
     )?;
-    match filed {
-        Some(filed) if code == 0 => Ok((after, filed)),
-        filed => blocked(format!(
+    match (filed, attempt) {
+        (Some(filed), Some(attempt)) if code == 0 => Ok((attempt, filed)),
+        (filed, _) => blocked(format!(
             "{}: run-cell exit {code}{} ({launch_id}): {}",
             run.id,
             if filed.is_none() {
@@ -2734,6 +2784,88 @@ fn launch(
     }
 }
 
+/// What the queue does after a launch filed `attempt`: go on after a valid review, stop at the plan's model limit,
+/// or wait for a diagnosis.
+fn after_launch(queue: &Queue, run: &Run, attempt: &str, filed: &Value, what: &str) -> Q<bool> {
+    if is_valid(filed) {
+        return Ok(true);
+    }
+    let after = Run::open(&run.dir, &run.work)?;
+    if model_limit_refusal(&after, attempt)?.is_some() {
+        emit(
+            queue,
+            vec![(
+                "stopped",
+                text(&format!(
+                    "{}/{attempt}: the client stopped at the plan's model limit ({MODEL_LIMIT_ERROR}); the queue \
+                     replaces it once the limit reads under the quota stop",
+                    run.id
+                )),
+            )],
+        )?;
+        return Ok(false);
+    }
+    blocked(format!(
+        "{}: {what} filed as {}; save a diagnosis before the queue goes on",
+        run.id,
+        get(filed, "disposition").py_repr()
+    ))
+}
+
+/// The `run-cell` arguments that replace `attempt`, whose verdict is `kind`, with the reason the replacement records.
+fn replacement(
+    session: &Session<'_, '_>,
+    run: &Run,
+    attempt: &str,
+    kind: Verdict,
+) -> Q<Vec<String>> {
+    let (reason, by_harness) = if kind == Verdict::ModelLimit {
+        let Some(stdout) = model_limit_refusal(run, attempt)? else {
+            return blocked(format!(
+                "{}/{attempt}: its stdout.jsonl no longer records the model limit",
+                run.id
+            ));
+        };
+        (
+            format!(
+                "the client stopped at the plan's model limit: the retained stdout.jsonl (sha256 {}) records \
+                 api_error {MODEL_LIMIT_ERROR}",
+                sha256_file(&stdout)?
+            ),
+            true,
+        )
+    } else {
+        let Some(found) = diagnosis(run, attempt)? else {
+            return blocked(format!(
+                "{}/{attempt} has no diagnosis in deviations/",
+                run.id
+            ));
+        };
+        let saved = found.path.strip_prefix(&run.dir).unwrap_or(&found.path);
+        (
+            format!(
+                "{} (diagnosis {}, sha256 {})",
+                found.reason,
+                saved.display(),
+                sha256_file(&found.path)?
+            ),
+            replaced(&found.cause) == Some(true),
+        )
+    };
+    let mut arguments = strings(&[
+        "--replace",
+        attempt,
+        "--reason",
+        &reason,
+        "--quota",
+        &session.quota_note(),
+    ]);
+    if by_harness {
+        arguments.push("--stopped-by-harness".into());
+    }
+    Ok(arguments)
+}
+
 fn run_queue(session: &mut Session<'_, '_>, count: Option<u64>) -> Q<u8> {
     let queue = session.queue;
     let effects = session.effects;
@@ -2741,15 +2873,41 @@ fn run_queue(session: &mut Session<'_, '_>, count: Option<u64>) -> Q<u8> {
     while count.is_none_or(|count| launched < count) {
         session.launcher = verify(queue, &queue.runs()?, true, effects)?;
         let assessed = assess(queue, &session.launcher, true, effects)?;
-        let (waits, stopped) = standing(&assessed.failed);
+        let (limited, failed): (Vec<Failed>, Vec<Failed>) = assessed
+            .failed
+            .into_iter()
+            .partition(|row| row.verdict == Verdict::ModelLimit);
+        let (waits, stopped) = standing(&failed);
         if !assessed.blocked.is_empty() || !waits.is_empty() {
             return Err(Failure::Blocked([assessed.blocked, waits].concat()));
         }
         let runs = assessed.runs;
+        if let Some(row) = limited.first() {
+            if let Some(stop) = session.quota()? {
+                emit(queue, vec![("stopped", text(&stop))])?;
+                return Ok(0);
+            }
+            let run = runs
+                .iter()
+                .find(|run| run.id == row.run)
+                .ok_or_else(|| Failure::Input(format!("{} is not in the queue", row.run)))?;
+            if let Some(stop) = session.model_limit(run, &row.arm)? {
+                emit(queue, vec![("stopped", text(&stop))])?;
+                return Ok(0);
+            }
+            fits(queue, &runs, run, &row.arm)?;
+            let arguments = replacement(session, run, &row.attempt, Verdict::ModelLimit)?;
+            let (attempt, filed) = launch(session, run, "replace", &arguments)?;
+            launched += 1;
+            if !after_launch(queue, run, &attempt, &filed, "the replacement")? {
+                return Ok(0);
+            }
+            continue;
+        }
         let mut pending = Vec::new();
         for run in &runs {
-            if next_cell(run, &stopped)?.is_some() {
-                pending.push(run);
+            if let Some(key) = next_cell(run, &stopped)? {
+                pending.push((run, key));
             }
         }
         if pending.is_empty() {
@@ -2771,32 +2929,35 @@ fn run_queue(session: &mut Session<'_, '_>, count: Option<u64>) -> Q<u8> {
             emit(queue, vec![("stopped", text(&stop))])?;
             return Ok(0);
         }
+        let mut open = Vec::new();
+        let mut limits = Vec::new();
+        for (run, key) in pending {
+            let arm = get(&run_cell::parse_key(&key)?, "arm").py_str();
+            match session.model_limit(run, &arm)? {
+                Some(stop) => limits.push(format!("{}: {stop}", run.id)),
+                None => open.push((run, key, arm)),
+            }
+        }
+        if open.is_empty() {
+            emit(queue, vec![("stopped", text(&limits.join("; ")))])?;
+            return Ok(0);
+        }
         // Every run files one valid review before any run goes on to its second.
-        let run = pending
+        let (run, key, arm) = open
             .iter()
-            .find(|run| !run.filed.values().any(is_valid))
-            .unwrap_or(&pending[0]);
-        let key = next_cell(run, &stopped)?.unwrap_or_default();
-        fits(
-            queue,
-            &runs,
-            run,
-            &get(&run_cell::parse_key(&key)?, "arm").py_str(),
-        )?;
+            .find(|(run, _, _)| !run.filed.values().any(is_valid))
+            .unwrap_or(&open[0]);
+        fits(queue, &runs, run, arm)?;
         let note = session.quota_note();
-        let (_, filed) = launch(
+        let (attempt, filed) = launch(
             session,
             run,
             "next",
-            &strings(&["--cell", &key, "--quota", &note]),
+            &strings(&["--cell", key, "--quota", &note]),
         )?;
         launched += 1;
-        if !is_valid(&filed) {
-            return blocked(format!(
-                "{}: the review filed as {}; save a diagnosis before the queue goes on",
-                run.id,
-                get(&filed, "disposition").py_repr()
-            ));
+        if !after_launch(queue, run, &attempt, &filed, "the review")? {
+            return Ok(0);
         }
     }
     Ok(0)
@@ -2833,45 +2994,20 @@ fn replace(session: &mut Session<'_, '_>, run_id: &str, attempt: &str) -> Q<u8> 
         ));
     }
     let (kind, detail) = verdict(run, attempt)?;
-    if kind != Verdict::Replace {
+    if kind != Verdict::Replace && kind != Verdict::ModelLimit {
         return blocked(format!("{}/{attempt}: {detail}", run.id));
     }
-    let Some(found) = diagnosis(run, attempt)? else {
-        return blocked(format!(
-            "{}/{attempt} has no diagnosis in deviations/",
-            run.id
-        ));
-    };
+    let arm = arm_of(record);
     if let Some(stop) = session.quota()? {
         return blocked(stop);
     }
-    fits(queue, &runs, run, &arm_of(record))?;
-    let saved = found.path.strip_prefix(&run.dir).unwrap_or(&found.path);
-    let reason = format!(
-        "{} (diagnosis {}, sha256 {})",
-        found.reason,
-        saved.display(),
-        sha256_file(&found.path)?
-    );
-    let mut arguments = strings(&[
-        "--replace",
-        attempt,
-        "--reason",
-        &reason,
-        "--quota",
-        &session.quota_note(),
-    ]);
-    if replaced(&found.cause) == Some(true) {
-        arguments.push("--stopped-by-harness".into());
+    if let Some(stop) = session.model_limit(run, &arm)? {
+        return blocked(stop);
     }
-    let (_, filed) = launch(session, run, "replace", &arguments)?;
-    if !is_valid(&filed) {
-        return blocked(format!(
-            "{}: the replacement filed as {}; save a diagnosis before the queue goes on",
-            run.id,
-            get(&filed, "disposition").py_repr()
-        ));
-    }
+    fits(queue, &runs, run, &arm)?;
+    let arguments = replacement(session, run, attempt, kind)?;
+    let (replacement, filed) = launch(session, run, "replace", &arguments)?;
+    after_launch(queue, run, &replacement, &filed, "the replacement")?;
     Ok(0)
 }
 
@@ -3102,11 +3238,23 @@ fn check(queue: &Queue, effects: &Effects<'_>) -> Q<Outcome> {
     let stop =
         subscription_meters::quota_stop(&usage, queue.quota_stop, (effects.clock)(), "review")
             .map_err(Failure::Input)?;
+    let mut limits = Object::default();
+    for run in &assessed.runs {
+        if let Some(key) = next_cell(run, &stopped)? {
+            let model = model_of(run, &get(&run_cell::parse_key(&key)?, "arm").py_str())?;
+            if let Some(why) =
+                subscription_meters::model_limit_stop(&usage, queue.quota_stop, &model)
+            {
+                limits.insert(run.id.clone(), text(&why));
+            }
+        }
+    }
     let printed = object(vec![
         ("ready", Value::Bool(blocked.is_empty())),
         ("blocked", texts(&blocked)),
         ("stopped_arms", stopped_value(&stopped)),
         ("quota_stop", stop.as_deref().map_or(Value::Null, text)),
+        ("model_limit_stops", Value::Object(limits)),
         ("meters", usage),
         ("spend_usd", spend_value(&spend(queue, &assessed.runs)?)),
     ]);

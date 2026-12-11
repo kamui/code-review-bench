@@ -320,12 +320,16 @@ A changed queue is a new `queue_id`. One controller holds `<work_root>/serial.lo
 that are to run side by side each name their own `work_root`. Before each
 launch the runner files must match each run's `freeze_commit`, the client executables must match
 their pins, the subscription meters must have been read within the hour and report a usage
-window with a finite number for each pinned client, the stored Claude sign-in must have more
-than half an hour left, and the client's spend over all its runs
+window with a finite number for each pinned client, any limit that the Claude plan sets for the
+next cell's model alone, such as the weekly Fable limit, must be under the quota stop, the stored
+Claude sign-in must have more than half an hour left, and the client's spend over all its runs
 plus the next attempt's bound must fit its ceiling. That spend counts probe charges, failed
 attempts, unknown totals at their reservation and attempts in flight. An attempt of any run that
 used more than its reservation stops the whole queue until it is reconciled. `environment`
-cannot replace a pinned client.
+cannot replace a pinned client. A review can stop because the plan's model limit refused it. The
+Claude client then records `api_error` `model_requires_usage_credits` in its `stdout.jsonl`. The
+queue treats that as a quota stop, not as a reviewer failure. It stops, and a later `run` replaces
+the attempt without a diagnosis once the model limit and the meters are under the quota stop.
 
 A client pin may list `companions`, the files a client installs beside its executable, such as
 Codex CLI's `codex-code-mode-host` and `../codex-path/rg`. Each entry maps a path relative to the

@@ -45,6 +45,8 @@ review() {
   crash=$(take crash)
   if [ "$crash" = before_review ]; then exit 9; fi
   printf '{}' > "$work/$attempt/timing.json"
+  stdout=$(take stdout)
+  if [ -n "$stdout" ]; then printf '%s\n' "$stdout" > "$work/$attempt/stdout.jsonl"; fi
   if [ -e "$root/survivor" ]; then
     rm -f "$root/survivor"
     (cd "$work/$attempt" && setsid sleep 300 < /dev/null > /dev/null 2>&1 & echo $! > "$root/survivor.pid")
