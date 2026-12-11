@@ -15,10 +15,10 @@
 //! request's last line; its parent's completion receipt then holds that request's usage. The receipt replaces the
 //! partial output count only when it is the agent's sole completed receipt for one request, its input counts and text
 //! match the final request, and the transcript records nothing after that request. The client can also skip the last
-//! line of a request in the middle of a transcript, and no receipt covers that request. Only one session may supply
-//! totals for this repair, and the model's sole unfinished request needs an ID so filing can identify its row.
+//! line of a request in the middle of a transcript, and no receipt covers that request. The capture must name only one
+//! session for this repair, and the model's sole unfinished request needs an ID so filing can identify its row.
 //! If the model's input and cache counts match, that request gets the session's extra output.
-//! The meter checks the repaired sums against each session's last `cost-state` record by model and token category.
+//! The meter sums the last `cost-state` records across sessions to check totals by model and token category.
 //!
 //! A context compaction is a billed request the client counts in the session totals but writes to no transcript, so
 //! the sums of a session with a `compact_boundary` record fall short of its totals and stay incomplete.
@@ -678,6 +678,7 @@ struct Receipt {
 #[derive(Default)]
 struct Records {
     receipts: HashMap<String, Vec<Receipt>>,
+    session_ids: HashSet<String>,
     /// The last session totals each session records, in first-seen order.
     sessions: Vec<(String, Object)>,
     /// Where each `compact_boundary` record is, as `path:line`.
@@ -719,8 +720,13 @@ impl Records {
             {
                 self.compactions.push(format!("{shown}:{number}"));
             }
+            let Some(session) = record.get("sessionId").and_then(Value::as_str) else {
+                continue;
+            };
+            if !self.session_ids.contains(session) {
+                self.session_ids.insert(session.to_string());
+            }
             if record.get("type").and_then(Value::as_str) == Some("cost-state")
-                && let Some(session) = record.get("sessionId").and_then(Value::as_str)
                 && let Some(models) = record.get("modelUsage").and_then(Value::as_object)
             {
                 match self.sessions.iter_mut().find(|(known, _)| known == session) {
@@ -817,7 +823,7 @@ fn reconcile(transcripts: &mut [Transcript], records: &Records) -> Result<Comple
         }
     }
     let totals = session_totals(records)?;
-    if records.sessions.len() == 1
+    if records.session_ids.len() == 1
         && let Some(totals) = &totals
     {
         found.session_repairs = repair_from_session(transcripts, totals)?;

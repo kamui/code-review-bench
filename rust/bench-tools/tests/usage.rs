@@ -333,6 +333,26 @@ fn the_session_totals_complete_a_sole_unfinished_request_in_the_middle_of_a_tran
 }
 
 #[test]
+fn a_session_without_totals_cannot_borrow_another_sessions_output() {
+    let case = Case::new("missing-session-totals");
+    let a = case.write(
+        "a.jsonl",
+        &[assistant("r1", 10, 3, None, "a").replacen('{', r#"{"sessionId":"other","#, 1)],
+    );
+    let b = case.write(
+        "b.jsonl",
+        &[
+            assistant("r2", 5, 4, Some("end_turn"), "b"),
+            session(15, 20),
+        ],
+    );
+    let data = meter(&[a, b], &[]);
+    assert!(!complete(&data));
+    assert_eq!(session_repairs(&data), []);
+    assert_eq!(int(at(&data, &["total", "output"])), 7);
+}
+
+#[test]
 fn pooled_sessions_cannot_complete_another_sessions_unfinished_request() {
     for cache in [0, 10] {
         let case = Case::new("pooled-sessions");
