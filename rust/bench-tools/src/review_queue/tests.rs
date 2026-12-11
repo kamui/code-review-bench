@@ -529,6 +529,143 @@ fn a_claude_sign_in_about_to_expire_stops_the_queue() {
     );
 }
 
+fn set_model(fx: &Fixture, arm: &str, model: &str) {
+    save(
+        &fx.base.join(format!("bench/arms/{arm}.json")),
+        &json(&format!(
+            r#"{{"id": "{arm}", "kind": "claude-builtin", "budget_usd_per_attempt": 5.0, "model": "{model}"}}"#
+        )),
+    );
+}
+
+/// Claude meters under the stop, with the plan's weekly Fable limit at `percent`.
+fn fable_meters(percent: f64) -> Value {
+    json(&format!(
+        r#"{{"at": "2027-01-15T08:00:00Z", "claude": {{"five_hour": {{"utilization": 10}}, "seven_day": {{"utilization": 50}}}},
+        "claude_limits": [{{"kind": "weekly_all", "percent": 50}},
+                          {{"kind": "weekly_scoped", "percent": {percent}, "resets_at": "2027-01-16T09:00:00Z",
+                            "scope": {{"model": {{"display_name": "Fable"}}}}}}]}}"#
+    ))
+}
+
+#[test]
+fn a_model_limit_at_the_stop_holds_back_only_the_runs_on_that_model() {
+    let fx = fake();
+    set_model(&fx, "arm-a", "claude-fable-5-1");
+    set_model(&fx, "arm-b", "claude-fable-5-1");
+    set_model(&fx, "arm-c", "claude-opus-5-5");
+    *fx.meters.borrow_mut() = Ok(fable_meters(95.0));
+    assert_eq!(
+        get(&fx.check(), "model_limit_stops").py_str(),
+        "{'run-a': \"the plan's Fable limit (weekly_scoped) reads 95%, at or over the quota stop, so no \
+         claude-fable-5-1 review starts; it resets at 2027-01-16T09:00:00Z\"}"
+    );
+    assert_eq!(fx.run(None), 0, "{:?}", fx.events());
+    assert_eq!(fx.launched(), ["run-b t1/arm-c/1", "run-b t1/arm-c/2"]);
+    let last = fx.events().pop().expect("an event");
+    assert!(
+        get(&last, "stopped")
+            .py_str()
+            .starts_with("run-a: the plan's Fable limit (weekly_scoped) reads 95%"),
+        "{last:?}"
+    );
+    *fx.meters.borrow_mut() = Ok(fable_meters(94.0));
+    fx.clock.set(START + 3601.0);
+    assert_eq!(fx.run(None), 0, "{:?}", fx.events());
+    assert_eq!(fx.launched().len(), 4);
+}
+
+const LIMIT_REFUSAL: &str =
+    r#"{"type": "assistant", "error": "rate_limit", "api_error": "model_requires_usage_credits"}"#;
+
+#[test]
+fn a_review_the_model_limit_refused_stops_the_queue_and_is_replaced_once_the_limit_is_clear() {
+    let fx = fake();
+    set_model(&fx, "arm-a", "claude-fable-5-1");
+    *fx.meters.borrow_mut() = Ok(fable_meters(50.0));
+    fx.touch("disposition", "stopped: reviewer exit 1");
+    fx.touch("stdout", LIMIT_REFUSAL);
+    assert_eq!(fx.run(None), 0, "{:?}", fx.events());
+    assert_eq!(fx.launched(), ["run-a t1/arm-a/1"]);
+    assert!(
+        get(&fx.events().pop().expect("an event"), "stopped")
+            .py_str()
+            .starts_with("run-a/att-001: the client stopped at the plan's model limit")
+    );
+    let failures = get(
+        &get(&fx.status(), "runs").as_array().expect("runs")[0],
+        "unresolved_failures",
+    )
+    .clone();
+    assert_eq!(
+        get(&failures.as_array().expect("rows")[0], "verdict").py_str(),
+        "model-limit"
+    );
+    *fx.meters.borrow_mut() = Ok(fable_meters(96.0));
+    fx.clock.set(START + 3601.0);
+    assert_eq!(fx.run(None), 0, "{:?}", fx.events());
+    assert_eq!(
+        fx.launched(),
+        [
+            "run-a t1/arm-a/1",
+            "run-a t1/arm-b/1",
+            "run-b t1/arm-c/1",
+            "run-b t1/arm-c/2"
+        ],
+        "cells on other models go on while the limited attempt waits"
+    );
+    assert!(
+        get(&fx.events().pop().expect("an event"), "stopped")
+            .py_str()
+            .starts_with("run-a/att-001: the plan's Fable limit (weekly_scoped) reads 96%")
+    );
+    let limited = fx.check();
+    assert!(
+        get(get(&limited, "model_limit_stops"), "run-a/att-001")
+            .py_str()
+            .contains("reads 96%")
+    );
+    *fx.meters.borrow_mut() = Ok(fable_meters(10.0));
+    fx.clock.set(START + 7202.0);
+    let clear = fx.check();
+    assert!(matches!(get(&clear, "ready"), Value::Bool(true)));
+    assert_eq!(get(&clear, "blocked").py_str(), "[]");
+    assert_eq!(get(&clear, "model_limit_stops").py_str(), "{}");
+    assert_eq!(fx.run(None), 0, "{:?}", fx.events());
+    assert_eq!(fx.launched().len(), 5);
+    assert_eq!(fx.launched()[4], "run-a replace att-001");
+    assert!(matches!(
+        get(&fx.events().pop().expect("an event"), "completed"),
+        Value::Bool(true)
+    ));
+    let digest = sha256_file(&fx.work(RUN_A).join("att-001/stdout.jsonl")).expect("hash");
+    let replacement = fx
+        .lines("calls.log")
+        .into_iter()
+        .find(|line| line.contains("--replace"))
+        .expect("a replacement");
+    assert!(replacement.contains(&format!(
+        "--reason the client stopped at the plan's model limit: the retained stdout.jsonl (sha256 {digest}) records \
+         api_error model_requires_usage_credits --quota "
+    )));
+    assert!(replacement.ends_with("--stopped-by-harness"));
+}
+
+#[test]
+fn a_stop_with_no_model_limit_refusal_still_waits_for_a_diagnosis() {
+    let fx = fake();
+    fx.touch("disposition", "stopped: reviewer exit 1");
+    fx.touch(
+        "stdout",
+        r#"{"type": "assistant", "error": "rate_limit", "note": "model_requires_usage_credits"}"#,
+    );
+    fx.assert_blocked(
+        fx.run(None),
+        "run-a: the review filed as 'stopped: reviewer exit 1'; save a diagnosis before the queue goes on",
+    );
+    fx.assert_blocked(fx.run(None), "has no diagnosis in deviations/");
+}
+
 #[test]
 fn meters_that_are_silent_or_unreadable_start_no_launch() {
     let fx = fake();
