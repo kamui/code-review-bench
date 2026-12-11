@@ -2,6 +2,7 @@
 
 use crate::b64;
 use crate::json::{self, text};
+use crate::packed;
 use bench_tools::pyjson::{Object, Value};
 use bench_tools::{pytext, sha256};
 use std::collections::HashSet;
@@ -107,8 +108,9 @@ impl Corpus {
 }
 
 fn read(path: &Path) -> Result<Value, String> {
-    let raw = std::fs::read(path).map_err(|error| format!("{}: {error}", path.display()))?;
-    json::value(&raw).map_err(|error| format!("{}: {error}", path.display()))
+    let raw =
+        packed::read_to_string(path).map_err(|error| format!("{}: {error}", path.display()))?;
+    json::value(raw.as_bytes()).map_err(|error| format!("{}: {error}", path.display()))
 }
 
 pub fn load_decisions(path: &Path) -> Result<Object, String> {
@@ -117,8 +119,9 @@ pub fn load_decisions(path: &Path) -> Result<Object, String> {
     if has(&decisions, "previous") {
         let source = field(&decisions, "previous")?;
         let prior = path.with_file_name(string(source, "path")?);
-        let bytes =
-            std::fs::read(&prior).map_err(|error| format!("{}: {error}", prior.display()))?;
+        let bytes = packed::read_to_string(&prior)
+            .map_err(|error| format!("{}: {error}", prior.display()))?
+            .into_bytes();
         if sha256::hex_digest(&bytes) != string(source, "sha256")? {
             return Err("previous decisions changed".to_string());
         }

@@ -4,6 +4,8 @@
 //! reconciliations on four pull requests, and replace its open round with one before-record for each disputed unit
 //! of an audit's comparison.
 
+#[path = "behavior_contracts/packed.rs"]
+mod packed;
 use bench_tools::current_grading::Root as Current;
 use bench_tools::delegation;
 use bench_tools::evaluator_audit;
@@ -153,8 +155,8 @@ impl Root {
 
 fn corpus(name: &str) -> Root {
     let corpus = json(
-        &std::fs::read_to_string(
-            repository().join("tools/behavior_contracts/ruling-record.v1.json"),
+        &packed::read_to_string(
+            &repository().join("tools/behavior_contracts/ruling-record.v1.json"),
         )
         .unwrap(),
     );

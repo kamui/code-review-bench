@@ -5,7 +5,7 @@ use crate::compare::compare_case;
 use crate::corpus::{self, Corpus, field, has, list, string};
 use crate::execute::{self, Failure, Scratch};
 use crate::normalize::{Kind, Observed};
-use crate::{b64, history, json};
+use crate::{b64, history, json, packed};
 use bench_tools::pyjson::{Object, Value};
 use bench_tools::sha256::hex_digest;
 use std::collections::BTreeMap;
@@ -148,7 +148,9 @@ fn get(path: &Path) -> Result<Vec<u8>, Failure> {
 }
 
 fn read_json(path: &Path) -> Result<Value, Failure> {
-    Ok(json::value(&get(path)?).map_err(|error| format!("{}: {error}", path.display()))?)
+    let text =
+        packed::read_to_string(path).map_err(|error| format!("{}: {error}", path.display()))?;
+    Ok(json::value(text.as_bytes()).map_err(|error| format!("{}: {error}", path.display()))?)
 }
 
 fn write_json(path: &Path, value: &Value) -> Result<(), Failure> {
@@ -512,9 +514,11 @@ fn removed_case(_: &Scratch) -> Result<(), Failure> {
         let name = path
             .file_name()
             .and_then(|name| name.to_str())
-            .unwrap_or_default();
+            .map_or("", packed::logical);
         if name.starts_with("usage-decisions.") && name.ends_with(".json") {
-            put(&temp.0.join(name), get(&path)?)?;
+            let text = packed::read_to_string(&contracts().join(name))
+                .map_err(|error| format!("{name}: {error}"))?;
+            put(&temp.0.join(name), text)?;
         }
     }
     let mut corpus = read_json(&contracts().join("usage.v1.json"))?;

@@ -2,6 +2,8 @@
 //! cases use the closed round of the `ruling-route-settles-level-1` corpus case: fifteen credit decisions on four
 //! pull requests, each with the recommender and two blind assessors agreeing and the owner deciding the same.
 
+#[path = "behavior_contracts/packed.rs"]
+mod packed;
 use bench_tools::pyjson::{self, Dumps, Duplicates, Value};
 use bench_tools::pytext::PyPath;
 use bench_tools::ruling::{Repo, replay, summary};
@@ -48,8 +50,8 @@ impl Drop for Root {
 }
 
 fn root(name: &str) -> Root {
-    let corpus = std::fs::read_to_string(
-        repository().join("tools/behavior_contracts/ruling-record.v1.json"),
+    let corpus = packed::read_to_string(
+        &repository().join("tools/behavior_contracts/ruling-record.v1.json"),
     )
     .unwrap();
     let corpus = json(&corpus);

@@ -22,6 +22,22 @@ cargo test --locked --test behavior_contracts -- usage::
 cargo test --locked --test behavior_contracts -- --exact decision-history digest-vectors
 ```
 
+## Corpus storage
+
+Every file in `tools/behavior_contracts/` except `digest-vectors.json` is stored as `NAME.json.gz`. The runner and the Rust tests that read a corpus ask for `NAME.json`, and `tests/behavior_contracts/packed.rs` returns the exact bytes that file had before it was packed.
+
+Inside the gzip file, a string literal of 128 bytes or more that occurs more than once in the file is stored once. Each occurrence is replaced by `{"$blob":"<sha256>"}`. A file that already contains `{"$blob":"` cannot be packed. The gzip header has a zero modification time, so the same build writes the same bytes each time.
+
+To change a corpus or a decision version, unpack the directory, edit the `.json` file, and pack the directory again:
+
+```sh
+cd rust/bench-tools
+cargo run --locked --example pack_behavior_contracts -- unpack
+cargo run --locked --example pack_behavior_contracts -- pack
+```
+
+The `corpus-storage` test fails on a plain `.json` file other than `digest-vectors.json`, on a name stored both ways, and on a `.json.gz` file whose contents differ from what `pack` writes. The `decision-history` test compares the unpacked bytes of each decision version with the bytes Git published, so packing does not change a published version.
+
 The runner finds corpora and decision versions in the directory and names each test `CORPUS::CASE`. A filter that selects no test fails the run when no Rust test name could match it, for example `no-such-corpus::` or `--exact decision-histroy`. Cargo passes the same filter to every test binary, so a filter that could name a Rust test, such as `provision`, may select nothing here without failing. The runner has no
 `--implementations`, `--differential` or `--allow-known-defects`: every case runs `bench-tools`, and a
 `baseline_defect` is a saved observation that never passes a case. The loader still checks where a
@@ -81,26 +97,26 @@ independent assertions. The harness never obtains expected output from a candida
 
 ## Run the bench-tools corpora
 
-[`roster.v1.json`](../../../tools/behavior_contracts/roster.v1.json),
-[`diff-identity.v1.json`](../../../tools/behavior_contracts/diff-identity.v1.json),
-[`normalize-review.v1.json`](../../../tools/behavior_contracts/normalize-review.v1.json),
-[`normalize-thermo.v1.json`](../../../tools/behavior_contracts/normalize-thermo.v1.json),
-[`derive-packet.v1.json`](../../../tools/behavior_contracts/derive-packet.v1.json),
-[`build-packet.v1.json`](../../../tools/behavior_contracts/build-packet.v1.json),
-[`export-explorer.v1.json`](../../../tools/behavior_contracts/export-explorer.v1.json),
-[`check-manifest.v1.json`](../../../tools/behavior_contracts/check-manifest.v1.json),
-[`rates.v1.json`](../../../tools/behavior_contracts/rates.v1.json),
-[`upstream.v1.json`](../../../tools/behavior_contracts/upstream.v1.json),
-[`ruling-record.v1.json`](../../../tools/behavior_contracts/ruling-record.v1.json),
-[`ruling-dossier.v1.json`](../../../tools/behavior_contracts/ruling-dossier.v1.json),
-[`current-grading.v1.json`](../../../tools/behavior_contracts/current-grading.v1.json),
-[`claims.v1.json`](../../../tools/behavior_contracts/claims.v1.json),
-[`calibration.v1.json`](../../../tools/behavior_contracts/calibration.v1.json),
-[`evaluator-audit.v1.json`](../../../tools/behavior_contracts/evaluator-audit.v1.json),
-[`methodology.v1.json`](../../../tools/behavior_contracts/methodology.v1.json),
-[`archive.v1.json`](../../../tools/behavior_contracts/archive.v1.json),
-[`regrade-reports.v1.json`](../../../tools/behavior_contracts/regrade-reports.v1.json) and
-[`audit-log.v1.json`](../../../tools/behavior_contracts/audit-log.v1.json) pin the commands of
+[`roster.v1.json`](../../../tools/behavior_contracts/roster.v1.json.gz),
+[`diff-identity.v1.json`](../../../tools/behavior_contracts/diff-identity.v1.json.gz),
+[`normalize-review.v1.json`](../../../tools/behavior_contracts/normalize-review.v1.json.gz),
+[`normalize-thermo.v1.json`](../../../tools/behavior_contracts/normalize-thermo.v1.json.gz),
+[`derive-packet.v1.json`](../../../tools/behavior_contracts/derive-packet.v1.json.gz),
+[`build-packet.v1.json`](../../../tools/behavior_contracts/build-packet.v1.json.gz),
+[`export-explorer.v1.json`](../../../tools/behavior_contracts/export-explorer.v1.json.gz),
+[`check-manifest.v1.json`](../../../tools/behavior_contracts/check-manifest.v1.json.gz),
+[`rates.v1.json`](../../../tools/behavior_contracts/rates.v1.json.gz),
+[`upstream.v1.json`](../../../tools/behavior_contracts/upstream.v1.json.gz),
+[`ruling-record.v1.json`](../../../tools/behavior_contracts/ruling-record.v1.json.gz),
+[`ruling-dossier.v1.json`](../../../tools/behavior_contracts/ruling-dossier.v1.json.gz),
+[`current-grading.v1.json`](../../../tools/behavior_contracts/current-grading.v1.json.gz),
+[`claims.v1.json`](../../../tools/behavior_contracts/claims.v1.json.gz),
+[`calibration.v1.json`](../../../tools/behavior_contracts/calibration.v1.json.gz),
+[`evaluator-audit.v1.json`](../../../tools/behavior_contracts/evaluator-audit.v1.json.gz),
+[`methodology.v1.json`](../../../tools/behavior_contracts/methodology.v1.json.gz),
+[`archive.v1.json`](../../../tools/behavior_contracts/archive.v1.json.gz),
+[`regrade-reports.v1.json`](../../../tools/behavior_contracts/regrade-reports.v1.json.gz) and
+[`audit-log.v1.json`](../../../tools/behavior_contracts/audit-log.v1.json.gz) pin the commands of
 [`bench-tools`](../processing.md). Select a corpus with `--corpus`:
 
 ```sh
@@ -169,7 +185,7 @@ under `replay/`, so no case calls `gh` or the network. `build-packet-non-utf8-ou
 
 ## Run the grading validation corpus
 
-[`grading-validation.v1.json`](../../../tools/behavior_contracts/grading-validation.v1.json) pins
+[`grading-validation.v1.json`](../../../tools/behavior_contracts/grading-validation.v1.json.gz) pins
 `bench-tools grading validate [VERDICTS] --inputs FILE` ([#231](https://github.com/kamui/code-review-bench/issues/231)).
 Its `grading` program runs `bench-tools`. Thirteen cases carry a `baseline_defect` with the output of the deleted
 `grading_validation.py`. `dash-led-paths` pins the dash-led values both Pythons accepted. The `fixture-*` cases build on the grading
@@ -182,7 +198,7 @@ python3 tools/behavior_contract.py --corpus tools/behavior_contracts/grading-val
 
 ## Run the grade preparation corpus
 
-[`grade-prepare.v1.json`](../../../tools/behavior_contracts/grade-prepare.v1.json) pins `bench-tools grade prepare`,
+[`grade-prepare.v1.json`](../../../tools/behavior_contracts/grade-prepare.v1.json.gz) pins `bench-tools grade prepare`,
 `preflight-inputs` and `check-prepared` ([#237](https://github.com/kamui/code-review-bench/issues/237)). Its `grade`
 program runs `bench-tools`. The v1 and v2 key cases also check each key against
 [`current-grading-key.v1.schema.json`](../../../bench/schema/current-grading-key.v1.schema.json). Ten cases carry a
@@ -194,7 +210,7 @@ python3 tools/behavior_contract.py --corpus tools/behavior_contracts/grade-prepa
 
 ## Run the grade mapping corpus
 
-[`grade-map.v1.json`](../../../tools/behavior_contracts/grade-map.v1.json) pins `bench-tools grade validate`,
+[`grade-map.v1.json`](../../../tools/behavior_contracts/grade-map.v1.json.gz) pins `bench-tools grade validate`,
 `inventory`, `map` and `invalidate`, and `bench-tools evaluator-audit second`
 ([#238](https://github.com/kamui/code-review-bench/issues/238)). `grade` and `second-assessment` run `bench-tools`. A command step's
 `file_size_limit` caps every file the command and its children write at that many bytes, so a write past it fails
@@ -221,10 +237,10 @@ python3 tools/behavior_contract.py --corpus tools/behavior_contracts/grade-map.v
 
 | Corpus | Programs | Python run |
 | --- | --- | --- |
-| [`evidence-store.v1.json`](../../../tools/behavior_contracts/evidence-store.v1.json) | `evidence-store`, `evidence`, `python-resolve`, `recover-evidence`, `restore-local` | `evidence_store.py` directly; `python-resolve` called `evidence_store.resolve` as `prune_workspace.py` did, and is unavailable since #159. `evidence`, `recover-evidence` and `restore-local` run `bench-tools evidence`, `evidence recover` and `evidence restore-local` |
-| [`native-artifacts.v1.json`](../../../tools/behavior_contracts/native-artifacts.v1.json) | `native-artifacts`, `archive-transcripts`, `python-native-artifacts` | None since [#160](https://github.com/kamui/code-review-bench/issues/160): the [runner](#runner-moved) runs every case against `bench-tools` only. It maps `python-native-artifacts` to `bench-tools native-artifacts` and `archive-transcripts` to `bench-tools evidence archive-transcripts`, so the step cases that read one filing with another program run Rust on both sides. Before that, the harness ran `native_artifacts.py` through a `python-native-artifacts` driver that added `file ROOT INDEX OUT [--native-relative PATH]`, and from [#221](https://github.com/kamui/code-review-bench/issues/221) mapped both programs back to their Python drivers for the differential |
-| [`evidence-inventory.v1.json`](../../../tools/behavior_contracts/evidence-inventory.v1.json) | `evidence-inventory`, `collect-run`, `reconcile-evidence` | `evidence_inventory.py` directly. `collect-run` and `reconcile-evidence` run `bench-tools evidence collect` and `evidence reconcile` in the case directory |
-| [`import-benchmark.v1.json`](../../../tools/behavior_contracts/import-benchmark.v1.json) | `import-benchmark` | None since [#223](https://github.com/kamui/code-review-bench/issues/223) deleted `import_benchmark.py`; `bench-tools import-benchmark`. Before that, `import_benchmark.py` ran through the same kind of driver |
+| [`evidence-store.v1.json`](../../../tools/behavior_contracts/evidence-store.v1.json.gz) | `evidence-store`, `evidence`, `python-resolve`, `recover-evidence`, `restore-local` | `evidence_store.py` directly; `python-resolve` called `evidence_store.resolve` as `prune_workspace.py` did, and is unavailable since #159. `evidence`, `recover-evidence` and `restore-local` run `bench-tools evidence`, `evidence recover` and `evidence restore-local` |
+| [`native-artifacts.v1.json`](../../../tools/behavior_contracts/native-artifacts.v1.json.gz) | `native-artifacts`, `archive-transcripts`, `python-native-artifacts` | None since [#160](https://github.com/kamui/code-review-bench/issues/160): the [runner](#runner-moved) runs every case against `bench-tools` only. It maps `python-native-artifacts` to `bench-tools native-artifacts` and `archive-transcripts` to `bench-tools evidence archive-transcripts`, so the step cases that read one filing with another program run Rust on both sides. Before that, the harness ran `native_artifacts.py` through a `python-native-artifacts` driver that added `file ROOT INDEX OUT [--native-relative PATH]`, and from [#221](https://github.com/kamui/code-review-bench/issues/221) mapped both programs back to their Python drivers for the differential |
+| [`evidence-inventory.v1.json`](../../../tools/behavior_contracts/evidence-inventory.v1.json.gz) | `evidence-inventory`, `collect-run`, `reconcile-evidence` | `evidence_inventory.py` directly. `collect-run` and `reconcile-evidence` run `bench-tools evidence collect` and `evidence reconcile` in the case directory |
+| [`import-benchmark.v1.json`](../../../tools/behavior_contracts/import-benchmark.v1.json.gz) | `import-benchmark` | None since [#223](https://github.com/kamui/code-review-bench/issues/223) deleted `import_benchmark.py`; `bench-tools import-benchmark`. Before that, `import_benchmark.py` ran through the same kind of driver |
 
 ```sh
 python3 tools/behavior_contract.py --allow-known-defects --corpus tools/behavior_contracts/evidence-store.v1.json
@@ -350,7 +366,7 @@ ported. [`grading.md`](../grading.md) records the baseline they serve.
 
 ## Fixture format `behavior-contract/1`
 
-The corpus is [`usage.v1.json`](../../../tools/behavior_contracts/usage.v1.json).
+The corpus is [`usage.v1.json`](../../../tools/behavior_contracts/usage.v1.json.gz).
 It contains a format version, a relative `decisions` file, and ordered `cases`.
 Each case defines:
 

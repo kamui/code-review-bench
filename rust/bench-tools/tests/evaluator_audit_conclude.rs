@@ -2,6 +2,8 @@
 //! conclusion, so that grades corrected afterwards leave the round's comparison derivable. These cases replay the
 //! evaluator-audit corpus's two conclusion cases up to their first `conclude`.
 
+#[path = "behavior_contracts/packed.rs"]
+mod packed;
 use bench_tools::delegation::v3;
 use bench_tools::pyjson::{self, Dumps, Duplicates, Object, Value};
 use bench_tools::ruling::Repo;
@@ -194,7 +196,7 @@ impl Root {
 /// The corpus case's root after every step before its first `conclude`: drawn, second-assessed, compared, and with
 /// the case's reconciliation saved at `reconciliation.json`.
 fn round(name: &str, case: &str) -> Root {
-    let corpus = json(&std::fs::read_to_string(repository().join(CORPUS)).unwrap());
+    let corpus = json(&packed::read_to_string(&repository().join(CORPUS)).unwrap());
     let case = field(&corpus, "cases")
         .as_array()
         .unwrap()

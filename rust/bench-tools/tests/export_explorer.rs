@@ -2,6 +2,8 @@
 //! publication, `SIGINT` during publication and the `BASE_PATH` the command reads. Each root is the initial tree of
 //! one of `export-explorer.v1.json`'s whole-export cases.
 
+#[path = "behavior_contracts/packed.rs"]
+mod packed;
 use bench_tools::evidence;
 use bench_tools::export_explorer::{self, Effects, ExportFailure, Moves};
 use bench_tools::pyjson::{self, Duplicates, Value};
@@ -42,7 +44,7 @@ fn root(case: &str, label: &str) -> PathBuf {
     let corpus = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../tools/behavior_contracts/export-explorer.v1.json");
     let corpus = pyjson::loads(
-        &std::fs::read_to_string(corpus).unwrap(),
+        &packed::read_to_string(&corpus).unwrap(),
         Duplicates::Refuse,
     )
     .unwrap();

@@ -3,6 +3,8 @@
 //! take the `ruling-route-settles-level-1` corpus case, turn its closed round into fifteen agreed labels on four pull
 //! requests, and put in the open round an owner's admission (`case-1`) followed by the label (`case-2`).
 
+#[path = "behavior_contracts/packed.rs"]
+mod packed;
 use bench_tools::delegation;
 use bench_tools::pyjson::{self, Dumps, Duplicates, Object, Value};
 use bench_tools::pytext::PyPath;
@@ -148,8 +150,8 @@ impl Root {
 
 fn corpus(name: &str) -> Root {
     let corpus = json(
-        &std::fs::read_to_string(
-            repository().join("tools/behavior_contracts/ruling-record.v1.json"),
+        &packed::read_to_string(
+            &repository().join("tools/behavior_contracts/ruling-record.v1.json"),
         )
         .unwrap(),
     );

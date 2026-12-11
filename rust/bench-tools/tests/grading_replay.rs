@@ -17,6 +17,8 @@
 //! outcomes, recorded before `grade.py` lost `validate` and `map`. A verdict contract no replay accepts must name its fixture case in
 //! `FIXTURE_CASES`.
 
+#[path = "behavior_contracts/packed.rs"]
+mod packed;
 use bench_tools::archive;
 use bench_tools::pyjson::{self, Dumps, Duplicates, Object, Value};
 use bench_tools::sha256::hex_digest;
@@ -1056,7 +1058,7 @@ fn the_mapping_replays_every_restorable_archive_identically() {
     let held = field(&value, &["receipts_by_contract"])
         .and_then(Value::as_object)
         .unwrap();
-    let corpus = std::fs::read_to_string(root.join(MAP_CORPUS)).unwrap();
+    let corpus = packed::read_to_string(&root.join(MAP_CORPUS)).unwrap();
     let mut gaps = Vec::new();
     for (contract, _) in held.iter() {
         let count = counts.remove(contract).unwrap_or_default();

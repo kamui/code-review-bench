@@ -16,6 +16,8 @@ mod gh_stub;
 mod history;
 mod json;
 mod normalize;
+mod packed;
+mod packer;
 mod pattern;
 mod selfcheck;
 mod structured;
@@ -129,6 +131,7 @@ fn corpora(directory: &Path) -> Result<Vec<(String, PathBuf)>, String> {
         let Some(file) = path.file_name().and_then(|name| name.to_str()) else {
             continue;
         };
+        let file = packed::logical(file);
         let Some(stem) = file.strip_suffix(".json") else {
             continue;
         };
@@ -143,7 +146,7 @@ fn corpora(directory: &Path) -> Result<Vec<(String, PathBuf)>, String> {
             }
             _ => stem,
         };
-        found.push((name.to_string(), path));
+        found.push((name.to_string(), directory.join(file)));
     }
     found.sort();
     Ok(found)
@@ -158,6 +161,50 @@ fn case_outcome(case: &Value, corpus: &corpus::Corpus, scratch: &execute::Scratc
             Ok(differences) => Outcome::Fail(differences.join("\n")),
             Err(error) => Outcome::Fail(error),
         },
+    }
+}
+
+const PACK_COMMAND: &str = "cargo run --locked --example pack_behavior_contracts -- pack";
+
+/// Every corpus and decision file is stored once, as a `.json.gz` file in the canonical packed form.
+fn corpus_storage(directory: &Path) -> Result<(), String> {
+    let mut problems = Vec::new();
+    for entry in
+        std::fs::read_dir(directory).map_err(|error| format!("{}: {error}", directory.display()))?
+    {
+        let name = entry.map_err(|error| error.to_string())?.file_name();
+        let name = name.to_string_lossy();
+        if let Some(plain) = name.strip_suffix(".gz") {
+            let path = directory.join(&*name);
+            let read = std::fs::read(&path)
+                .map_err(|error| error.to_string())
+                .and_then(|gz| packed::payload(&gz))
+                .and_then(|payload| {
+                    let canonical = packer::pack(&packed::expand(&payload)?)? == payload;
+                    Ok(canonical)
+                });
+            if !packer::packable(plain) {
+                problems.push(format!("{name}: only .json files are stored packed"));
+            } else if directory.join(plain).exists() {
+                problems.push(format!("{plain} is stored both plain and packed"));
+            } else {
+                match read {
+                    Ok(true) => {}
+                    Ok(false) => problems.push(format!(
+                        "{name} is not in canonical packed form; unpack it, then run `{PACK_COMMAND}`"
+                    )),
+                    Err(error) => problems.push(format!("{name}: {error}")),
+                }
+            }
+        } else if packer::packable(&name) {
+            problems.push(format!("{name} is not packed; run `{PACK_COMMAND}`"));
+        }
+    }
+    if problems.is_empty() {
+        Ok(())
+    } else {
+        problems.sort();
+        Err(problems.join("\n"))
     }
 }
 
@@ -278,6 +325,13 @@ fn main() -> ExitCode {
         Test {
             name: "digest-vectors".to_string(),
             run: Box::new(|| match digest_vectors(&directory) {
+                Ok(()) => Outcome::Pass,
+                Err(error) => Outcome::Fail(error),
+            }),
+        },
+        Test {
+            name: "corpus-storage".to_string(),
+            run: Box::new(|| match corpus_storage(&directory) {
                 Ok(()) => Outcome::Pass,
                 Err(error) => Outcome::Fail(error),
             }),
