@@ -2181,8 +2181,11 @@ mod tests {
             }
             let internal = graded.work.join("cache-ovlwork/work");
             fs::create_dir(&internal).unwrap();
-            fs::set_permissions(&internal, std::os::unix::fs::PermissionsExt::from_mode(0))
-                .unwrap();
+            fs::set_permissions(
+                &internal,
+                std::os::unix::fs::PermissionsExt::from_mode(0o000),
+            )
+            .unwrap();
             graded
                 .prune(&graded.mapped, true, &removal::uninterrupted)
                 .unwrap()

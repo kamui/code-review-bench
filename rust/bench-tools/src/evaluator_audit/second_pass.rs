@@ -639,12 +639,8 @@ fn disk_bytes(path: &Path) -> Value {
         .map_or(Value::Null, Value::Int)
 }
 
-fn remove_tree(path: &Path) {
-    let _ = std::process::Command::new("chmod")
-        .args(["-R", "u+w"])
-        .arg(path)
-        .status();
-    let _ = std::fs::remove_dir_all(path);
+fn remove_tree(path: &Path) -> R<()> {
+    crate::grade::provision::remove_tree(path.as_os_str().as_encoded_bytes())
 }
 
 /// The no-charge preflight: every planned batch's claim list is written and its workspace prepared and checked for
@@ -910,7 +906,7 @@ pub fn preflight(
             Value::Float(rounded(effects.elapsed() - started, 1)),
         );
         if passed {
-            remove_tree(&work);
+            remove_tree(&work)?;
             std::fs::remove_dir_all(&directory)
                 .map_err(|error| format!("cannot remove {}: {error}", shown(&directory)))?;
         } else {
@@ -949,6 +945,9 @@ pub fn preflight(
         "freeBytesAfter".into(),
         Value::Int(free_bytes(root).to_string()),
     );
+    if passed {
+        remove_tree(&scratch)?;
+    }
     record.insert("passed".into(), Value::Bool(passed));
     write_json(out, &Value::Object(record))?;
     say(&format!(
@@ -957,10 +956,6 @@ pub fn preflight(
         total - failed,
         shown(out)
     ));
-    if passed {
-        std::fs::remove_dir_all(&scratch)
-            .map_err(|error| format!("cannot remove {}: {error}", shown(&scratch)))?;
-    }
     Ok(if passed { 0 } else { EXIT_FAILED })
 }
 
@@ -1928,5 +1923,21 @@ fn start(root: &Path, config: &Path, operation: Operation) -> R<u8> {
             say(&launch::status(&root, &config)?);
             Ok(0)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn preflight_removes_mode_zero_overlay_work_directories() {
+        let root = nix::unistd::mkdtemp(&std::env::temp_dir().join("preflight-XXXXXX")).unwrap();
+        let work = root.join("cache-ovlwork/work");
+        std::fs::create_dir_all(&work).unwrap();
+        std::fs::set_permissions(&work, std::fs::Permissions::from_mode(0o000)).unwrap();
+        remove_tree(&root).unwrap();
+        assert!(!root.exists());
     }
 }

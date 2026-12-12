@@ -2571,7 +2571,6 @@ mod tests {
                     "dep\n"
                 );
             } else {
-                let _ = std::fs::remove_dir(work.join("cache-ovlwork/work"));
                 assert!(work.join("cache-upper").is_dir());
                 assert!(!work.join("clone-cache/mod/dep").exists());
             }
@@ -2579,6 +2578,8 @@ mod tests {
             let source = PathBuf::from(pyvalue::item(shared, "source").unwrap().as_str().unwrap());
             assert!(source.join(".git").is_dir());
             assert_eq!(base::pinned_problem(&policy), None);
+            provision::remove_tree(pytext::os_bytes(work.as_os_str())).unwrap();
+            assert!(!work.exists());
             sources.push(source);
         }
         assert_eq!(sources[0], sources[1]);

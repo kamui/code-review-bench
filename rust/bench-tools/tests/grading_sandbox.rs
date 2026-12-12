@@ -717,3 +717,43 @@ fn native_overlay_is_private_and_disappears_after_kill() {
 fn unshare_overlay_is_private_and_disappears_after_kill() {
     overlay_batches("unshare-overlay", "/usr/bin/bwrap");
 }
+
+#[test]
+fn smoke_and_probe_refuse_relative_bubblewrap_before_execution() {
+    use std::os::unix::fs::PermissionsExt;
+    let fixture = fixture("relative-bwrap");
+    let Ok(source) = std::env::var("BENCH_TEST_RELATIVE_BWRAP") else {
+        let executable = fixture.root.join("bwrap");
+        fs::write(&executable, "#!/bin/sh\n: > started\n").unwrap();
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).unwrap();
+        for (source, path) in [("environment", "./bwrap"), ("policy", "/usr/bin/bwrap")] {
+            let child = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "smoke_and_probe_refuse_relative_bubblewrap_before_execution",
+                ])
+                .current_dir(&fixture.root)
+                .env("BENCH_TEST_RELATIVE_BWRAP", source)
+                .env("BENCH_BWRAP", path)
+                .output()
+                .unwrap();
+            assert!(!fixture.root.join("started").exists());
+            assert!(child.status.success(), "{child:?}");
+        }
+        return;
+    };
+    let host = |name: &str| (name == "node").then(|| PathBuf::from("/usr/bin/node"));
+    let policy = if source == "policy" {
+        json(r#"{"commands": {"vitest": {}}, "bwrap_path": "./bwrap"}"#)
+    } else {
+        json(r#"{"commands": {"vitest": {}}}"#)
+    };
+    let tools = tools(&fixture, policy, &host);
+    let smoke = grading_tools::smoke(&tools);
+    let probe = grading_tools::probe(&tools);
+    for result in [smoke.map(|_| ()), probe.map(|_| ())] {
+        assert!(
+            matches!(result, Err(Refusal::Denied(message)) if message.contains("absolute path"))
+        );
+    }
+}

@@ -4,18 +4,23 @@ const NATIVE: &str = "bwrap-overlay";
 const UNSHARE: &str = "unshare-overlay";
 const PRIVATE: &str = "private-copy";
 
-pub(super) fn binary(policy: &Value) -> String {
-    get(policy, "bwrap_path")
-        .and_then(Value::as_str)
-        .map(str::to_owned)
-        .or_else(|| std::env::var("BENCH_BWRAP").ok())
-        .unwrap_or_else(|| "/usr/bin/bwrap".into())
+pub(super) fn binary(policy: &Value) -> T<String> {
+    let path = match get(policy, "bwrap_path") {
+        Some(Value::Str(path)) => path.clone(),
+        Some(_) => return denied("invalid bwrap_path"),
+        None => match std::env::var("BENCH_BWRAP") {
+            Ok(path) => path,
+            Err(std::env::VarError::NotPresent) => "/usr/bin/bwrap".into(),
+            Err(_) => return denied("invalid BENCH_BWRAP"),
+        },
+    };
+    if !Path::new(&path).is_absolute() {
+        return denied("bubblewrap requires an absolute path");
+    }
+    Ok(path)
 }
 
 fn version(path: &str) -> T<(String, bool)> {
-    if !Path::new(path).is_absolute() {
-        return denied("BENCH_BWRAP must be an absolute path");
-    }
     let output = sandboxed(&[path.into(), "--version".into()], 5)
         .map_err(|_| Refusal::Denied(format!("cannot run {path} --version")))?;
     let Some(number) = output.stdout.trim().strip_prefix("bubblewrap ") else {
@@ -148,7 +153,7 @@ pub(crate) fn configure(work: &Path, policy: &mut Value) -> T<bool> {
 }
 
 fn select(work: &Path, policy: &mut Value, preferred: &str, report_both: bool) -> T<bool> {
-    let path = binary(policy);
+    let path = binary(policy)?;
     if preferred == "auto"
         && !Path::new(&path).exists()
         && std::env::var_os("BENCH_BWRAP").is_none()
@@ -219,7 +224,7 @@ fn select(work: &Path, policy: &mut Value, preferred: &str, report_both: bool) -
 
 pub(super) fn receipt(tools: &Tools) -> T<Value> {
     let policy = &tools.policy;
-    let path = binary(policy);
+    let path = binary(policy)?;
     let (number, _) = version(&path)?;
     let mut fields = Object::default();
     fields.insert("bwrap_path".into(), Value::Str(path));

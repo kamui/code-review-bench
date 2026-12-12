@@ -389,7 +389,7 @@ pub fn sandbox(
     bench_tools: Option<&Path>,
 ) -> T<Vec<String>> {
     let work = &tools.work;
-    let binary = overlay::binary(&tools.policy);
+    let binary = overlay::binary(&tools.policy)?;
     let mut command: Vec<String> = [
         &binary,
         "--die-with-parent",
