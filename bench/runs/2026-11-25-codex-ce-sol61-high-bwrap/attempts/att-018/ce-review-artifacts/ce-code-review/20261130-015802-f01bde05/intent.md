@@ -1,1 +1,0 @@
-Avoid repeatedly loading the default CA bundle for verified HTTPS connections by sharing a preloaded SSLContext. Preserve certificate verification, custom CA file/directory behavior, client certificates, and existing HTTPAdapter customization.

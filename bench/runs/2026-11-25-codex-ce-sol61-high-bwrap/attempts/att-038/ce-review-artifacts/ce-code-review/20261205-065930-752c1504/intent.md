@@ -1,1 +1,0 @@
-Enable strict Flow checking in the error and inspect tests, adjusting fixtures and AST refinements to type-check. Allow null for the GraphQLError constructor nodes argument, consistent with its existing runtime handling, while preserving runtime behavior and test coverage.
