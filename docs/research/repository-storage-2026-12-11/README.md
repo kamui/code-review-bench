@@ -10,7 +10,7 @@ On 2026-12-11 the repository owner answered "1. all" when asked which of the fiv
 | `evidence-cold-ce-artifacts-2026-12-v1` | Unique artifacts and execution records from CE reviews | 20,650 |
 | `evidence-cold-audit-2026-12-v1` | Grading and execution records from historical audits and legacy grading sessions | 2,674 |
 
-The 20 CE certificate and key files and two upstream files held back during screening stay in Git. Both audit grade snapshots stay in Git because calibration uses the round 4 snapshot to reconstruct the audit comparison.
+The 20 CE certificate and key files and two upstream files held back during screening stay in Git. Both audit grade snapshots stay in Git because calibration uses the round 4 snapshot to reconstruct the audit comparison. The 340 second-assessment and verdict files for `evaluator-audit-v2-2026-10-29` also stay in Git because the offline reconciliation tests rebuild the comparison from them.
 
 For historical audit replay or a complete CE artifact tree, restore the corresponding package before running the consumer. For example, after publication run
 
