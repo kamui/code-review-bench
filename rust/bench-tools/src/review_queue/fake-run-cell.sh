@@ -64,6 +64,7 @@ review() {
     (cd "$work/$attempt" && setsid sleep 300 < /dev/null > /dev/null 2>&1 & echo $! > "$root/survivor.pid")
   fi
   if [ "$crash" = during_review ]; then exit 9; fi
+  if [ -e "$root/review-delay" ]; then sleep "$(cat "$root/review-delay")"; fi
   if [ -e "$root/gate" ]; then
     while [ ! -e "$root/release" ] && [ ! -e "$root/release-${run##*/}" ]; do sleep 0.02; done
   fi

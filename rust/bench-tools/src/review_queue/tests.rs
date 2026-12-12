@@ -71,6 +71,7 @@ struct Fixture {
     /// Marks an unreadable reading as one the endpoint may answer later (HTTP 429 or 5xx).
     transient: Cell<bool>,
     cleanup_refusal: RefCell<Option<String>>,
+    after_prune: fn(&Fixture, &Path),
     runner: RefCell<Option<Vec<String>>>,
 }
 
@@ -134,6 +135,7 @@ impl Fixture {
             transient: Cell::new(false),
             meter_delay: Cell::new(0.0),
             cleanup_refusal: RefCell::new(None),
+            after_prune: |_, _| {},
             runner: RefCell::new(Some(vec!["/bin/sh".to_string(), display(&script)])),
             base,
         };
@@ -254,6 +256,7 @@ impl Fixture {
             &json(r#"{"applied": true}"#),
         )
         .expect("write");
+        (self.after_prune)(self, &workspace);
         Ok(())
     }
 
@@ -301,11 +304,15 @@ impl Fixture {
         body(&effects)
     }
 
+    fn command(&self, action: Action) -> Result<Outcome, Failure> {
+        self.command_with_sleep(action, &short_wait)
+    }
+
     /// Tests run on parallel threads, and a child another test is spawning holds a copy of this
     /// test's lock until it execs, so a just-released lock can stay held for a moment.
-    fn command(&self, action: Action) -> Result<Outcome, Failure> {
+    fn command_with_sleep(&self, action: Action, sleep: &dyn Fn(f64)) -> Result<Outcome, Failure> {
         for _ in 0..100 {
-            match self.with(&short_wait, |effects| {
+            match self.with(sleep, |effects| {
                 command(&self.queue, action.clone(), effects)
             }) {
                 Err(Failure::Blocked(reasons))
@@ -793,6 +800,34 @@ fn a_five_hour_stop_of_its_own_stops_the_queue_and_with_wait_for_reset_it_resume
         get(&fx.events().pop().expect("an event"), "completed"),
         Value::Bool(true)
     ));
+}
+
+#[test]
+fn a_waiting_queue_outlasts_weekly_and_model_limits_and_a_sign_in_expiry() {
+    let fx = fake();
+    fx.edit_queue("quota_wait_minutes", int(1));
+    for arm in ["arm-a", "arm-b", "arm-c"] {
+        set_model(&fx, arm, "claude-fable-5-1");
+    }
+    *fx.meters.borrow_mut() = Ok(json(
+        r#"{"at": "2027-01-15T08:00:00Z", "claude": {"five_hour": {"utilization": 10}, "seven_day": {"utilization": 95}}}"#,
+    ));
+    let code = run_waiting(&fx, |wait| {
+        assert_eq!(fx.launched(), [] as [String; 0]);
+        *fx.meters.borrow_mut() = Ok(match wait {
+            1 => fable_meters(95.0),
+            2 => claude_meters(10.0, START),
+            3 => claude_meters(10.0, START + 86_400.0),
+            _ => panic!("queue did not resume: {:?}", fx.events()),
+        });
+    });
+    assert_eq!(code, 0, "{:?}", fx.events());
+    let waits = waits_named(&fx, "waiting");
+    assert_eq!(waits.len(), 2);
+    assert!(get(&waits[0], "waiting").py_str().contains("quota stop"));
+    assert!(get(&waits[1], "waiting").py_str().contains("Fable limit"));
+    assert_eq!(waits_named(&fx, "waiting-for-signin").len(), 1);
+    assert_eq!(fx.launched().len(), 4);
 }
 
 #[test]
@@ -2786,38 +2821,40 @@ fn claimed_unfiled(fx: &Fixture, run: &str) -> usize {
 
 fn run_gated(fx: &Fixture, workers: u64, release: impl Fn() -> bool) -> u8 {
     fx.touch("gate", "");
-    let polls = Cell::new(0);
+    let gate = fx.base.join("release");
+    let (finished, watch) = std::sync::mpsc::channel::<()>();
+    let watchdog = std::thread::spawn(move || {
+        if let Err(std::sync::mpsc::RecvTimeoutError::Timeout) =
+            watch.recv_timeout(Duration::from_secs(30))
+        {
+            fs::write(gate, "").expect("release gated workers");
+            return false;
+        }
+        true
+    });
     let sleep = |seconds: f64| {
         fx.clock.set(fx.clock.get() + seconds);
-        polls.set(polls.get() + 1);
-        if release() || polls.get() > 5000 {
+        if release() {
             fx.touch("release", "");
         }
         std::thread::sleep(Duration::from_millis(1));
     };
-    for _ in 0..100 {
-        match fx.with(&sleep, |effects| {
-            command(
-                &fx.queue,
-                Action::Run {
-                    count: None,
-                    detach: false,
-                    wait: false,
-                    workers,
-                },
-                effects,
-            )
-        }) {
-            Err(Failure::Blocked(reasons))
-                if reasons.len() == 1
-                    && reasons[0].starts_with("another serial controller holds") =>
-            {
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            other => return code(other),
-        }
-    }
-    panic!("the serial lock stayed held");
+    let result = fx.command_with_sleep(
+        Action::Run {
+            count: None,
+            detach: false,
+            wait: false,
+            workers,
+        },
+        &sleep,
+    );
+    drop(finished);
+    assert!(
+        watchdog.join().expect("gate watchdog"),
+        "timed out waiting for gated workers: {:?}",
+        fx.events()
+    );
+    code(result)
 }
 
 #[test]
@@ -2990,28 +3027,69 @@ fn the_second_worker_counts_the_first_reservation_before_launching() {
 
 #[test]
 fn reconciling_a_compaction_bound_leaves_the_other_worker_running() {
-    let fx = keeping_usage();
+    let mut fx = keeping_usage();
     set_in_flight(&fx, RUN_A, 1);
     set_in_flight(&fx, RUN_B, 1);
     fx.touch("metering", "compact:3.5");
-    let overlap = Cell::new(false);
+    fx.after_prune = |fx, workspace| {
+        if workspace == fx.work(RUN_A).join("att-001") {
+            fx.touch("overlap", &claimed_unfiled(fx, RUN_B).to_string());
+            fx.touch("release", "");
+        }
+    };
     let code = run_gated(&fx, 2, || {
         if claimed_unfiled(&fx, RUN_B) == 1 {
             fx.touch("release-run-a", "");
-            if fx
-                .work(RUN_A)
-                .join("att-001/workspace-pruned.json")
-                .is_file()
-            {
-                overlap.set(true);
-            }
         }
-        overlap.get()
+        false
     });
     assert_eq!(code, 0, "{:?}", fx.events());
-    assert!(overlap.get());
+    assert_eq!(fx.lines("overlap"), ["1"]);
     let run = fx.open(RUN_A);
     assert!(run.reconciled("att-001"));
     assert_eq!(run.charged("att-001").expect("charge"), 3.5);
     assert_eq!(fx.launched().len(), 4);
+}
+
+#[test]
+#[ignore = "wall-clock queue measurement with a fixed review delay"]
+fn measure_queue_throughput() {
+    let cells = [
+        "t1/arm-a/1",
+        "t1/arm-a/2",
+        "t1/arm-a/3",
+        "t1/arm-a/4",
+        "t1/arm-a/5",
+        "t1/arm-a/6",
+    ];
+    for workers in [1, 2, 3, 2, 3, 1, 3, 1, 2] {
+        let fx = fake();
+        fx.freeze(RUN_A, &["arm-a"], &cells, &fx.head());
+        set_in_flight(&fx, RUN_A, 3);
+        fx.edit_queue("runs", texts(&[display(&fx.run_dir(RUN_A))]));
+        fx.touch("review-delay", "5");
+        let start = std::time::Instant::now();
+        let result = fx.command(Action::Run {
+            count: None,
+            detach: false,
+            wait: false,
+            workers,
+        });
+        let elapsed = start.elapsed();
+        assert_eq!(code(result), 0, "{:?}", fx.events());
+        let records = fx.with(&no_wait, |effects| {
+            launches(&Queue::open(&fx.queue, effects).expect("queue")).expect("launches")
+        });
+        let ids: BTreeSet<_> = records
+            .iter()
+            .map(|record| get(record, "attempt_id").py_str())
+            .collect();
+        assert_eq!(records.len(), cells.len());
+        assert_eq!(ids.len(), cells.len());
+        let filed = fx.lines("filed.log");
+        assert_eq!(filed.len(), cells.len());
+        assert_eq!(ids, filed.into_iter().collect());
+        assert_eq!(fx.launched(), cells.map(|cell| format!("{RUN_A} {cell}")));
+        eprintln!("{workers} workers: {elapsed:?}");
+    }
 }
