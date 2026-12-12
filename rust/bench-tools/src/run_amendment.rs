@@ -28,6 +28,7 @@
 
 use crate::grade::runtime::NAME;
 use crate::pyjson::{self, Duplicates, Object, Value};
+use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 
 pub const KIND: &str = "run amendment: runtime and caps";
@@ -144,12 +145,16 @@ fn amendments(run: &Path) -> Result<Vec<String>, String> {
     let mut found = Vec::new();
     for entry in entries {
         let entry = entry.map_err(|error| format!("{}: {error}", directory.display()))?;
-        let Ok(name) = entry.file_name().into_string() else {
-            continue;
-        };
-        if !name.starts_with("run-amendment") || !name.ends_with(".json") {
+        let raw = entry.file_name();
+        if !raw.as_bytes().starts_with(b"run-amendment") || !raw.as_bytes().ends_with(b".json") {
             continue;
         }
+        let Ok(name) = raw.into_string() else {
+            return Err(format!(
+                "{}: a run amendment is named {PREFIX}<N>.json, N from 1",
+                directory.join(entry.file_name()).display()
+            ));
+        };
         let version = name
             .strip_prefix(PREFIX)
             .and_then(|rest| rest.strip_suffix(".json"))
@@ -631,5 +636,114 @@ pub(crate) mod tests {
                 deviations.join("run-amendment.json").display()
             )
         );
+    }
+
+    #[test]
+    fn a_misnamed_amendment_is_refused_not_skipped() {
+        use std::os::unix::ffi::OsStringExt;
+        let run = scratch("names");
+        let deviations = run.join("deviations");
+        let named = |name: std::ffi::OsString| {
+            let path = deviations.join(&name);
+            std::fs::write(&path, amendment(RUN, 1, "", &raised(100, 150))).unwrap();
+            let refused = read(&run).unwrap_err();
+            std::fs::remove_file(&path).unwrap();
+            assert_eq!(
+                refused,
+                format!(
+                    "{}: a run amendment is named run-amendment.v<N>.json, N from 1",
+                    path.display()
+                )
+            );
+        };
+        named("run-amendment.v01.json".into());
+        named("run-amendment.v+1.json".into());
+        named(std::ffi::OsString::from_vec(
+            b"run-amendment.v1\xff.json".to_vec(),
+        ));
+    }
+
+    #[test]
+    fn duplicate_keys_are_refused() {
+        let run = scratch("duplicates");
+        let valid = amendment(RUN, 1, "", &raised(100, 150));
+        file(
+            &run,
+            1,
+            &valid.replacen(r#""version": 1"#, r#""version": 1, "version": 1"#, 1),
+        );
+        assert_eq!(refusal(&run, 1), "version is written more than once");
+    }
+
+    #[test]
+    fn a_moved_build_names_a_new_pin_and_a_commit_and_nothing_else() {
+        let run = scratch("build");
+        let commit = "c".repeat(40);
+        let cases = [
+            (
+                moving(&pin('0'), "ABC"),
+                "runtime.bench-tools.to holds a digest that is not 64 lowercase hex",
+            ),
+            (
+                moving(&pin('0'), &"A".repeat(64)),
+                "runtime.bench-tools.to holds a digest that is not 64 lowercase hex",
+            ),
+            (
+                moved('0', '1').replace(&commit, &"C".repeat(40)),
+                "runtime.bench-tools.commit is not a 40-hex commit",
+            ),
+            (
+                moved('0', '1').replace(&commit, "c"),
+                "runtime.bench-tools.commit is not a 40-hex commit",
+            ),
+            (
+                moved('0', '0'),
+                "runtime.bench-tools.to is the pin it moves from",
+            ),
+            (
+                format!(
+                    r#"{{"bench-tools": {{"from": {}, "to": {{"sha256": "{}", "size": 10, "receipt_sha256": "{}"}},
+                    "commit": "{commit}"}}}}"#,
+                    pin('0'),
+                    digest('1'),
+                    digest('f')
+                ),
+                "runtime.bench-tools.to holds sha256, size, receipt_sha256, not exactly sha256, receipt_sha256",
+            ),
+            (
+                moved('0', '1').replacen(
+                    r#"{"bench-tools""#,
+                    r#"{"other-tool": {}, "bench-tools""#,
+                    1,
+                ),
+                "runtime holds other-tool, bench-tools, not exactly bench-tools",
+            ),
+        ];
+        for (runtime, problem) in cases {
+            file(&run, 1, &amendment(RUN, 1, &runtime, ""));
+            assert_eq!(refusal(&run, 1), problem, "{runtime}");
+        }
+    }
+
+    #[test]
+    fn an_amendment_needs_a_frozen_pin_to_move_and_a_numeric_cap_to_raise() {
+        let run = scratch("missing");
+        std::fs::remove_file(run.join(FROZEN)).unwrap();
+        file(&run, 1, &amendment(RUN, 1, &moved('0', '1'), ""));
+        assert_eq!(
+            refusal(&run, 1),
+            "runtimes.frozen.json pins no bench-tools to move from"
+        );
+        for manifest in [
+            format!(r#"{{"run_id": "{RUN}", "caps": {{}}}}"#),
+            format!(r#"{{"run_id": "{RUN}", "caps": {{"spend_usd": "100"}}}}"#),
+        ] {
+            std::fs::write(run.join("manifest.json"), manifest).unwrap();
+            file(&run, 1, &amendment(RUN, 1, "", &raised(100, 150)));
+            assert_eq!(
+                refusal(&run, 1),
+                "manifest.json has no numeric caps.spend_usd to raise"
+            );
+        }
     }
 }

@@ -2474,12 +2474,17 @@ fn pinned_here(run_dir: &str, action: &str) -> Result<()> {
     if pinned == Some(sha256_file(&executable)?.as_str()) {
         return Ok(());
     }
-    let manifest = read_json_if(&join(run_dir, "manifest.json"))?;
-    let commit = at(&manifest, "freeze_commit").as_str().unwrap_or("unknown");
     let problem = match pinned {
         None => format!("{frozen} pins no bench-tools runtime"),
         Some(_) => format!("{executable} is not the bench-tools that {frozen} pins"),
     };
+    if let Some(commit) = &amended.commit {
+        return refuse(format!(
+            "{problem}; {action} it with that build, built from its run amendment commit {commit}"
+        ));
+    }
+    let manifest = read_json_if(&join(run_dir, "manifest.json"))?;
+    let commit = at(&manifest, "freeze_commit").as_str().unwrap_or("unknown");
     refuse(format!(
         "{problem}; {action} it from a checkout of its freeze commit {commit}"
     ))
@@ -3893,7 +3898,8 @@ mod tests {
             check_pin(&run, "file"),
             Err(format!(
                 "{executable} is not the bench-tools that {run}/deviations/run-amendment.v1.json pins; file it \
-                 from a checkout of its freeze commit unknown"
+                 with that build, built from its run amendment commit {}",
+                "c".repeat(40)
             ))
         );
         let own = sha256_file(&executable).expect("sha");

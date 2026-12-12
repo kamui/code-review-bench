@@ -1880,6 +1880,95 @@ fn a_queue_compares_its_runtimes_with_the_pins_a_run_amendment_moved_the_run_to(
     );
 }
 
+/// A store entry for runtime `name`, built from `crate_path`'s tree at `commit`; returns its pin.
+fn retained(fx: &Fixture, name: &str, crate_path: &str, commit: &str) -> String {
+    let body = format!("#!/bin/sh\n# {name} {commit}\n");
+    let sha = crate::sha256::hex_digest(body.as_bytes());
+    let entry = fx.base.join("store").join(name).join(&sha);
+    fs::create_dir_all(&entry).expect("mkdir");
+    fs::write(entry.join(name), &body).expect("write");
+    fs::set_permissions(entry.join(name), fs::Permissions::from_mode(0o755)).expect("chmod");
+    let tree = rust_runtime::crate_tree(&fx.base, commit, crate_path).expect("a crate tree");
+    let zero = "0".repeat(64);
+    let receipt = format!(
+        r#"{{"schema": "rust-runtime-receipt/1",
+        "crate": {{"name": "{name}", "bin": "{name}", "path": "{crate_path}"}},
+        "source": {{"revision": "{commit}", "tree": "{tree}", "cargo_toml_sha256": "{zero}",
+        "cargo_lock_sha256": "{zero}", "toolchain_file_sha256": "{zero}"}},
+        "toolchain": {{"rustc": {{"release": "1.99.0"}}}}, "target": "{}",
+        "build": {{"command": ["cargo", "build"]}},
+        "artifact": {{"sha256": "{sha}", "file": "{name}", "size": {}}}}}"#,
+        rust_runtime::host_target().expect("a supported host"),
+        body.len()
+    );
+    fs::write(entry.join("receipt.json"), &receipt).expect("write");
+    format!(
+        r#"{{"sha256": "{sha}", "receipt_sha256": "{}"}}"#,
+        crate::sha256::hex_digest(receipt.as_bytes())
+    )
+}
+
+#[test]
+fn only_the_amended_bench_tools_is_held_to_the_amendment_commit_and_other_runtimes_to_the_freeze_commit()
+ {
+    use crate::run_amendment::KIND;
+    let fx = fake();
+    for path in ["rust/bench-tools/Cargo.toml", "rust/other/Cargo.toml"] {
+        fs::create_dir_all(fx.base.join(path).parent().expect("a parent")).expect("mkdir");
+        fs::write(fx.base.join(path), "[package]\n").expect("write");
+    }
+    git(&fx.base, &["add", "-A", "rust"]);
+    git(&fx.base, &["commit", "-qm", "freeze"]);
+    let freeze = fx.head();
+    fx.freeze(
+        RUN_A,
+        &["arm-a", "arm-b"],
+        &["t1/arm-a/1", "t1/arm-b/1"],
+        &freeze,
+    );
+    fx.freeze(RUN_B, &["arm-c"], &["t1/arm-c/1", "t1/arm-c/2"], &freeze);
+    let frozen_tools = retained(&fx, "bench-tools", "rust/bench-tools", &freeze);
+    let other = retained(&fx, "other-tool", "rust/other", &freeze);
+    for path in ["rust/bench-tools/Cargo.toml", "rust/other/Cargo.toml"] {
+        fs::write(fx.base.join(path), "[package]\nversion = \"2\"\n").expect("write");
+    }
+    git(&fx.base, &["commit", "-qam", "fix"]);
+    let moved = fx.head();
+    let amended_tools = retained(&fx, "bench-tools", "rust/bench-tools", &moved);
+    for run in [RUN_A, RUN_B] {
+        let dir = fx.run_dir(run);
+        fs::write(
+            dir.join("runtimes.frozen.json"),
+            format!(r#"{{"bench-tools": {frozen_tools}, "other-tool": {other}}}"#),
+        )
+        .expect("write");
+        crate::run_amendment::tests::file(
+            &dir,
+            1,
+            &format!(
+                r#"{{"version": 1, "kind": "{KIND}", "at": "2026-12-12T15:00:00Z", "run": "{run}",
+                "runtime": {{"bench-tools": {{"from": {frozen_tools}, "to": {amended_tools}, "commit": "{moved}"}}}},
+                "authorization": {{"by": "owner", "decided_on": "2026-12-12", "quote": "Deviation moves the build"}}}}"#
+            ),
+        );
+    }
+    let mut spec = fx.spec();
+    put(
+        &mut spec,
+        "runtime_store",
+        text(&display(&fx.base.join("store"))),
+    );
+    put(
+        &mut spec,
+        "runtimes",
+        json(&format!(
+            r#"{{"bench-tools": {amended_tools}, "other-tool": {other}}}"#
+        )),
+    );
+    fx.write_queue(&spec);
+    assert_eq!(blocked_before_launch(&fx), [] as [String; 0]);
+}
+
 #[test]
 fn an_amended_run_holds_rust_to_its_amendment_commit_and_the_other_runner_files_to_its_freeze_commit()
  {

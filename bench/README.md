@@ -264,7 +264,8 @@ whose attempt, replacement, in-flight or spend cap does not fit. The spend check
 attempts at their metered cost, the run's `charges.jsonl` (setup, adjudication and grading, which
 the cap also covers), and the reserved bound of every attempt in flight. The cap is the manifest's
 `caps.spend_usd` unless an owner-approved [run amendment](../docs/python-migration/runtime.md#run-amendments)
-raised it; the same amendment can move the run to a newer `bench-tools`. It keeps no state of its
+raised it; the same amendment can move the run to a newer `bench-tools`. Only builds that contain run amendments
+read them, so a raised cap needs the run moved to such a build too. It keeps no state of its
 own: a claimed attempt is a directory under the work root (`~/.t3/bench-runs/<run>/`) holding
 `cell.json`, the method's dispatch record. It prepares the clone with `bench-tools provision prepare`,
 gives the reviewer the packet followed by the run policy (the manifest's branch layout and

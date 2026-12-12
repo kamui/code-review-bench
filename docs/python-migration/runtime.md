@@ -251,6 +251,28 @@ file against the freeze commit. `prune-workspace` removes an attempt's forge cop
 for, frozen or amended, since an attempt keeps the build that ran it. An invalid, misnumbered or out-of-order
 amendment refuses all of these and names the file. The checks live in `rust/bench-tools/src/run_amendment.rs`.
 
+Only builds that contain `run_amendment` read amendments. An older build ignores them and keeps running the run at
+its frozen pin and frozen cap. So a raised cap on a run pinned to an older build does nothing until an amendment also
+moves the run to a build that reads amendments, in the same amendment or an earlier one. Run the amended run only
+with that build: select it in the store, and set the queue's `runtimes` to the amended pins.
+
+To run an amended run from a queue:
+
+1. Make a checkout whose `rust/` is the amendment `commit`'s and whose other runner files are the freeze commit's,
+   and commit it, so that the crate tree at `HEAD` is the amended build's:
+
+   ```sh
+   git switch -c amend/<run> <freeze_commit>
+   git checkout <amendment commit> -- rust
+   git commit -m "chore(bench): run <run> on its amended bench-tools"
+   ```
+
+   The amendment commit must be in the repository. `bench/tools`, `bench/schema`, `bench/policies` and
+   `docs/clean-context.md` must still equal the freeze commit's; the queue refuses the run otherwise.
+2. Select the amended build, the amendment's `to.sha256`, with `runtime select <sha256>`. The store must hold that
+   exact build; `runtime restore` adds it from its receipt and executable.
+3. Set the queue file's `runtimes` to the amended pins. That changes the queue file, so give it a new `queue_id`.
+
 ## Platform coverage
 
 The [script policy](../agents/scripts.md) supports macOS on Apple Silicon and Linux on x86_64 or aarch64.
