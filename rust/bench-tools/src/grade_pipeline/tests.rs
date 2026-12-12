@@ -413,6 +413,49 @@ fn provisional_round(target: &str, subject: &str) -> R<(Pipeline, String, String
 }
 
 #[test]
+fn v4_empty_roster_distinguishes_grading_from_adjudication() -> R<()> {
+    if !isolated("v4_empty_roster_distinguishes_grading_from_adjudication")? {
+        return Ok(());
+    }
+    let mut auth = fixture()?;
+    let root = Path::new("docs/research/fixture");
+    let opening = root.join("opening.json");
+    save(&opening, r#"{"seed":"seed","rulings":[]}"#)?;
+    put(&mut auth, "opening", pin(&opening)?)?;
+    let mut pipeline = Pipeline {
+        dir: ".local/test".into(),
+        executable: io(Path::new("tools").canonicalize())?,
+        auth,
+        state: json(r#"{"stage":"awaiting-ratification","spentUpperUsd":0,"batches":16}"#),
+    };
+    pipeline.digest_v4()?;
+    let report = read(&root.join("digest.md"))?;
+    assert_eq!(report, read(&pipeline.dir.join("digest.md"))?);
+    assert!(report.contains("16 batches"));
+    assert_eq!(report.matches("\nNone.\n").count(), 4);
+    assert_eq!(report.matches("| 0 |").count(), 6);
+    assert!(report.contains("cannot measure adjudication automation"));
+    assert!(report.contains("Owner ratification is still required"));
+    assert!(!root.join("ratification.json").exists());
+    put(
+        &mut pipeline.state,
+        "unregistered",
+        json(r#"["candidate-late"]"#),
+    )?;
+    pipeline.digest_v4()?;
+    let report = read(&root.join("digest.md"))?;
+    assert!(report.contains("candidate-late needs a new round"));
+    assert!(report.contains("| Candidates outside the roster | 1 |"));
+    assert!(report.contains("| Registered rulings | 0 |"));
+    assert!(report.contains("## Owner queue\n\nNone."));
+    let manifest = read_json(&root.join("digest.json"))?;
+    assert!(list(&manifest, "entries")?.is_empty());
+    assert!(list(&manifest, "read")?.is_empty());
+    assert!(field(&manifest, "digest")?.py_eq(&pin(&root.join("digest.md"))?));
+    Ok(())
+}
+
+#[test]
 fn v4_digest_veto_and_regrade() -> R<()> {
     if !isolated("v4_digest_veto_and_regrade")? {
         return Ok(());
@@ -421,6 +464,11 @@ fn v4_digest_veto_and_regrade() -> R<()> {
     let (first, second) = (first.as_str(), second.as_str());
     let root = Path::new("docs/research/fixture");
     let original = read(&root.join("digest.md"))?;
+    assert!(original.contains("| Registered rulings | 13 |"));
+    assert!(original.contains("| Agent settlements before vetoes | 7 |"));
+    assert!(original.contains("| Owner questions | 1 |"));
+    assert!(original.contains("| Blind audit calls | 5 |"));
+    assert!(original.contains("| Vetoed settlements | 0 |"));
     assert!(!original.contains("secret-pick"));
     assert!(original.contains("needs evidence"));
     assert_eq!(
@@ -495,6 +543,10 @@ fn v4_digest_veto_and_regrade() -> R<()> {
     pipeline.veto(second, "refuted", "The change is safe.")?;
     let report = read(&root.join("digest.md"))?;
     assert!(report.contains("candidate paused after 2 vetoes"));
+    assert!(report.contains("| Agent settlements before vetoes | 7 |"));
+    assert!(report.contains("| Vetoed settlements | 2 |"));
+    assert!(report.contains("## Sample\n\nNone."));
+    assert!(!report.contains("secret-pick"));
     assert_eq!(
         list(&read_json(&root.join("digest.json"))?, "read")?.len(),
         7
