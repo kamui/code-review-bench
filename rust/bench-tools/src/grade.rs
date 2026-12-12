@@ -1953,9 +1953,9 @@ fn share_clone(
             return Err(discard_clone(work, refusal));
         }
         let done = std::process::Command::new("cp")
-            .args(["-a", "--reflink=auto", "--"])
-            .arg(&source)
-            .arg(&copy)
+            .arg("-RpP")
+            .arg(Path::new(".").join(&source))
+            .arg(Path::new(".").join(&copy))
             .output()
             .map_err(|error| Failure::Input(format!("cannot run cp: {error}")))?;
         if !done.status.success() {
@@ -2528,7 +2528,9 @@ mod tests {
             &script,
             format!(
                 "#!/bin/sh\nwhile [ \"$1\" != --out ]; do shift; done\nout=$2\necho build >> {builds}\n\
-                 mkdir -p \"$out\" \"$out-cache/mod\" && echo dep > \"$out-cache/mod/dep\" && cd \"$out\" \\\n\
+                 mkdir -p \"$out\" \"$out-cache/mod\" && echo dep > \"$out-cache/mod/dep\" \\\n\
+                 && chmod 751 \"$out-cache/mod/dep\" && touch -t 200001010000 \"$out-cache/mod/dep\" \\\n\
+                 && ln -s dep \"$out-cache/mod/link\" && cd \"$out\" \\\n\
                  && git init -q -b main . && GIT_AUTHOR_DATE='1000000000 +0000' GIT_COMMITTER_DATE='1000000000 +0000' git -c user.name=t -c user.email=t@e commit -q --allow-empty -m base && git branch review-head \\\n\
                  && echo '{{\"failures\": []}}'\n",
                 builds = scratch.join("builds").display()
@@ -2565,7 +2567,20 @@ mod tests {
             share_clone(&runner, &options, &checkout(), &target, &work, &mut policy).unwrap();
             let work = work.to_path_buf();
             assert_eq!(std::fs::read_dir(work.join("clone")).unwrap().count(), 0);
+            let shared = pyvalue::item(&policy, "shared_clone").unwrap();
+            let source = PathBuf::from(pyvalue::item(shared, "source").unwrap().as_str().unwrap());
+            assert!(source.join(".git").is_dir());
             if crate::grading_tools::overlay::mode(&policy) == "private-copy" {
+                let original =
+                    std::fs::metadata(source.with_file_name("clone-cache").join("mod/dep"))
+                        .unwrap();
+                let copied = std::fs::metadata(work.join("clone-cache/mod/dep")).unwrap();
+                assert_eq!(copied.permissions().mode(), original.permissions().mode());
+                assert_eq!(copied.modified().unwrap(), original.modified().unwrap());
+                assert_eq!(
+                    std::fs::read_link(work.join("clone-cache/mod/link")).unwrap(),
+                    Path::new("dep")
+                );
                 assert_eq!(
                     std::fs::read_to_string(work.join("clone-cache/mod/dep")).unwrap(),
                     "dep\n"
@@ -2574,9 +2589,6 @@ mod tests {
                 assert!(work.join("cache-upper").is_dir());
                 assert!(!work.join("clone-cache/mod/dep").exists());
             }
-            let shared = pyvalue::item(&policy, "shared_clone").unwrap();
-            let source = PathBuf::from(pyvalue::item(shared, "source").unwrap().as_str().unwrap());
-            assert!(source.join(".git").is_dir());
             assert_eq!(base::pinned_problem(&policy), None);
             provision::remove_tree(pytext::os_bytes(work.as_os_str())).unwrap();
             assert!(!work.exists());
