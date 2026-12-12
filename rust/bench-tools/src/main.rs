@@ -6058,6 +6058,8 @@ fn run_grade(command: GradeCommand) -> Result<ExitCode, ExitCode> {
     let mut printed = Vec::new();
     let mut exit_code = ExitCode::SUCCESS;
     let outcome = (|| -> current_grading::R<Vec<u8>> {
+        #[cfg(target_os = "linux")]
+        grade::connect_controller().map_err(|e| Failure::Input(e.to_string()))?;
         let checkout = std::env::current_dir()
             .map_err(|error| Failure::Input(pytext::os_error(&error, b".")))?;
         let executable = std::env::current_exe().map_err(|error| {

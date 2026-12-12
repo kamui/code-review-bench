@@ -13,6 +13,9 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+#[cfg(target_os = "linux")]
+pub(crate) mod snapshot;
+
 pub const RECEIPT: &str = "base-receipt.json";
 const CONTRACT: &str = "grading-base/v2";
 
@@ -69,8 +72,15 @@ pub fn recipe(target: &Value, command_policy: &Value) -> Value {
         ),
         other => other.clone(),
     };
+    let contract = CONTRACT;
+    #[cfg(target_os = "linux")]
+    let contract = if snapshot::enabled() {
+        "grading-base/v3-readonly"
+    } else {
+        contract
+    };
     object(vec![
-        ("contract", text(CONTRACT)),
+        ("contract", text(contract)),
         ("target", field(target, "id").clone()),
         ("head", field(target, "head").clone()),
         ("base_sha", field(target, "base_sha").clone()),
@@ -197,7 +207,7 @@ fn outputs_sha256(clone: &Path) -> Result<String, String> {
 }
 
 /// Why the base's clone no longer matches its receipt: another revision or tree, or a changed checkout.
-fn checkout_problem(clone: &Path, receipt: &Value) -> Option<String> {
+fn checkout_problem(clone: &Path, receipt: &Value, full: bool) -> Option<String> {
     let check = || -> Result<Option<String>, String> {
         if !field(receipt, "head").py_eq(field(field(receipt, "recipe"), "head")) {
             return Ok(Some("its HEAD differs from the target revision".into()));
@@ -221,7 +231,7 @@ fn checkout_problem(clone: &Path, receipt: &Value) -> Option<String> {
         {
             return Ok(Some("its tree is not the tree its receipt records".into()));
         }
-        if !git(clone, &["status", "--porcelain", "--untracked-files=all"])?.is_empty() {
+        if full && !git(clone, &["status", "--porcelain", "--untracked-files=all"])?.is_empty() {
             return Ok(Some("its working tree changed".into()));
         }
         Ok(None)
@@ -229,12 +239,37 @@ fn checkout_problem(clone: &Path, receipt: &Value) -> Option<String> {
     check().unwrap_or_else(Some)
 }
 
-fn problem(clone: &Path, receipt: &Value) -> Option<String> {
-    checkout_problem(clone, receipt).or_else(|| match outputs_sha256(clone) {
-        Ok(hash) if Some(hash.as_str()) == field(receipt, "outputs_sha256").as_str() => None,
-        Ok(_) => Some("its post-clone outputs or cache changed".into()),
-        Err(error) => Some(error),
-    })
+fn problem(clone: &Path, receipt: &Value, digest: &str) -> Option<String> {
+    #[cfg(target_os = "linux")]
+    let check = match snapshot::Check::begin(clone) {
+        Ok(check) => check,
+        Err(error) => return Some(error.to_string()),
+    };
+    #[cfg(target_os = "linux")]
+    let full = check.full;
+    #[cfg(not(target_os = "linux"))]
+    let full = {
+        eprintln!(
+            "shared base {}: full verification per batch ({digest})",
+            clone.display()
+        );
+        true
+    };
+    if let Some(error) = checkout_problem(clone, receipt, full) {
+        return Some(error);
+    }
+    if full {
+        match outputs_sha256(clone) {
+            Ok(hash) if Some(hash.as_str()) == field(receipt, "outputs_sha256").as_str() => (),
+            Ok(_) => return Some("its post-clone outputs or cache changed".into()),
+            Err(error) => return Some(error),
+        }
+    }
+    #[cfg(target_os = "linux")]
+    if let Err(error) = check.finish(digest) {
+        return Some(error.to_string());
+    }
+    None
 }
 
 fn read_receipt(path: &Path) -> R<(Vec<u8>, Value)> {
@@ -262,10 +297,12 @@ pub fn pinned_problem(command_policy: &Value) -> Option<String> {
     let Ok((raw, receipt)) = read_receipt(&receipt_path) else {
         return Some("the shared clone's receipt is unreadable".into());
     };
-    if Some(sha256::hex_digest(&raw).as_str()) != field(shared, "receipt_sha256").as_str() {
+    let digest = sha256::hex_digest(&raw);
+    if Some(digest.as_str()) != field(shared, "receipt_sha256").as_str() {
         return Some("the shared clone's receipt changed after preparation".into());
     }
-    problem(&source, &receipt).map(|problem| format!("the shared clone changed: {problem}"))
+    problem(&source, &receipt, &digest)
+        .map(|problem| format!("the shared clone changed: {problem}"))
 }
 
 /// The verified base for `recipe` under `cache_root`, built by `build` into its `clone` when none exists yet. A
@@ -298,14 +335,17 @@ pub fn ensure(cache_root: &Path, recipe: &Value, build: impl FnOnce(&Path) -> R<
         if !field(&receipt, "recipe").py_eq(recipe) {
             return Err(refused("its receipt records another recipe".into()));
         }
-        if let Some(problem) = problem(&clone, &receipt) {
+        let digest = sha256::hex_digest(&raw);
+        if let Some(problem) = problem(&clone, &receipt, &digest) {
             return Err(refused(problem));
         }
         return Ok(Base {
             clone,
-            receipt_sha256: sha256::hex_digest(&raw),
+            receipt_sha256: digest,
         });
     }
+    #[cfg(target_os = "linux")]
+    snapshot::allow_build(&clone).map_err(|e| refused(e.to_string()))?;
     let remove = || remove_tree(directory.as_os_str().as_bytes()).map_err(input);
     remove()?;
     std::fs::create_dir(&directory)
@@ -317,9 +357,21 @@ pub fn ensure(cache_root: &Path, recipe: &Value, build: impl FnOnce(&Path) -> R<
             return Err(failure);
         }
     };
+    #[cfg(target_os = "linux")]
+    let check = {
+        if snapshot::enabled()
+            && let Err(error) = snapshot::protect(&clone)
+        {
+            eprintln!(
+                "shared base {}: cannot protect outputs ({error})",
+                clone.display()
+            );
+        }
+        snapshot::Check::begin(&clone).map_err(|e| refused(e.to_string()))?
+    };
     let revision = |arguments: &[&str]| git(&clone, arguments).map_err(refused);
     let receipt = object(vec![
-        ("contract", text(CONTRACT)),
+        ("contract", field(recipe, "contract").clone()),
         ("recipe", recipe.clone()),
         ("head", text(&revision(&["rev-parse", "HEAD"])?)),
         ("tree_id", text(&revision(&["rev-parse", "HEAD^{tree}"])?)),
@@ -330,7 +382,7 @@ pub fn ensure(cache_root: &Path, recipe: &Value, build: impl FnOnce(&Path) -> R<
         ("provisioning", provisioning),
         ("created_at", text(&crate::normalize_review::utc_now())),
     ]);
-    if let Some(problem) = checkout_problem(&clone, &receipt) {
+    if let Some(problem) = checkout_problem(&clone, &receipt, true) {
         return Err(refused(problem));
     }
     let raw = format!(
@@ -348,9 +400,14 @@ pub fn ensure(cache_root: &Path, recipe: &Value, build: impl FnOnce(&Path) -> R<
     std::fs::write(&temporary, &raw)
         .and_then(|()| std::fs::rename(&temporary, &receipt_path))
         .map_err(|error| input(format!("cannot write {}: {error}", receipt_path.display())))?;
+    let receipt_sha256 = sha256::hex_digest(raw.as_bytes());
+    #[cfg(target_os = "linux")]
+    check
+        .finish(&receipt_sha256)
+        .map_err(|e| refused(e.to_string()))?;
     Ok(Base {
         clone,
-        receipt_sha256: sha256::hex_digest(raw.as_bytes()),
+        receipt_sha256,
     })
 }
 

@@ -5,6 +5,8 @@
 //! The checkout is the working directory: it holds the policies, Codex catalog and schemas grading reads.
 
 pub(crate) mod base;
+#[cfg(target_os = "linux")]
+pub use base::snapshot::connect_controller;
 pub mod client;
 pub mod dispatch;
 mod filing;
@@ -28,7 +30,7 @@ use crate::{grading_validation, normalize_review, pre_existing, pyfs, pyobject, 
 use std::cmp::Ordering;
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 pub const PROGRAM: &str = "bench-tools grade";
 pub const KEY_CONTRACT: &str = "current-grading-key/v1";
@@ -1946,30 +1948,38 @@ fn share_clone(
                 }
             }
         }
-        let refusal =
-            crate::provision::reserve_refusal(&copy, crate::provision::allocated(&source))
-                .map_err(Failure::Input)?;
-        if !refusal.is_empty() {
-            return Err(discard_clone(work, refusal));
+        if let Err(lines) = crate::provision::private_copy(
+            &cache_root(options),
+            &source,
+            &copy,
+            crate::provision::reserve_refusal,
+        ) {
+            return Err(discard_clone(work, lines));
         }
-        let done = std::process::Command::new("cp")
-            .arg("-RpP")
-            .arg(Path::new(".").join(&source))
-            .arg(Path::new(".").join(&copy))
-            .output()
-            .map_err(|error| Failure::Input(format!("cannot run cp: {error}")))?;
-        if !done.status.success() {
-            return Err(discard_clone(
-                work,
-                vec![format!(
-                    "cannot copy {}: {}",
-                    source.display(),
-                    String::from_utf8_lossy(&done.stderr).trim()
-                )],
-            ));
+        #[cfg(target_os = "linux")]
+        if base::snapshot::enabled() {
+            let status = std::process::Command::new("chmod")
+                .args(["-R", "u+w", "--"])
+                .arg(&copy)
+                .status();
+            if !status.is_ok_and(|status| status.success()) {
+                return Err(discard_clone(
+                    work,
+                    vec![format!("cannot make {} writable", copy.display())],
+                ));
+            }
         }
     }
     Ok(())
+}
+
+fn cache_root(options: &Options) -> PathBuf {
+    options
+        .cache_root
+        .as_ref()
+        .map_or_else(crate::provision::default_cache_root, |root| {
+            PyPath::new(root).to_path_buf()
+        })
 }
 
 fn ensure_base(
@@ -1979,12 +1989,7 @@ fn ensure_base(
     target: &Value,
     command_policy: &mut Value,
 ) -> R<base::Base> {
-    let cache_root = options
-        .cache_root
-        .as_ref()
-        .map_or_else(crate::provision::default_cache_root, |root| {
-            PyPath::new(root).to_path_buf()
-        });
+    let cache_root = cache_root(options);
     let recipe = base::recipe(target, command_policy);
     let shared = base::ensure(&cache_root, &recipe, |clone| {
         let out = std::os::unix::ffi::OsStrExt::as_bytes(clone.as_os_str());
