@@ -731,11 +731,20 @@ fn v4_a_policy_the_replay_would_not_apply_as_written_is_refused() {
 }
 
 #[test]
-fn the_shipped_v4_draft_parses() {
+fn adopted_v4_requires_unanimity_for_pre_existing_admission() {
     let root = repository();
     let repo = Repo::new(root.as_os_str().as_encoded_bytes());
     let source = PyPath::new(root.join(POLICY_V4).as_os_str().as_encoded_bytes());
-    assert!(bench_tools::delegation::v4::policy(&repo, &source).is_ok());
+    let policy = bench_tools::delegation::v4::policy(&repo, &source).unwrap();
+    let gate = policy
+        .gates
+        .iter()
+        .find(|(name, _)| *name == "pre-existing-admission")
+        .unwrap()
+        .1
+        .as_ref()
+        .unwrap();
+    assert!(gate.panel.is_none());
 }
 
 fn could_not_tell(text: &str) -> String {

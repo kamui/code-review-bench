@@ -2,6 +2,8 @@
 
 This note backs [ADR-0009](../../adr/0009-settle-adjudications-autonomously-with-post-hoc-veto.md) and issue [#586](https://github.com/kamui/code-review-bench/issues/586). It measures how often the parties' agreement on a saved decision matched the decision that stands, under the gates drafted for policy v4 and under variants of them. It ran offline over saved records only. No model session ran for it.
 
+The saved replay uses the [draft at cb4ac1e935](https://github.com/kamui/code-review-bench/blob/cb4ac1e935942d6b23e569bf23ebf5a9f519ad1a/bench/grading/delegation.v4.json). The adopted policy disables majority decisions for pre-existing admissions. That tier was closed in the replay.
+
 ## What was run
 
 `bench-tools ruling replay` now reads a version 4 policy as well as a version 3 one. Each output below is that command's whole output, saved as printed:
