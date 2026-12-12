@@ -1387,6 +1387,18 @@ mod tests {
     #[test]
     fn an_absent_archive_is_restored_from_published_evidence_and_unverifiable_evidence_blocks_pruning()
      {
+        if std::env::var_os("BENCH_EVIDENCE_CACHE").as_deref()
+            != Some(std::ffi::OsStr::new("local"))
+        {
+            let status = Command::new(std::env::current_exe().unwrap())
+                .arg("--exact")
+                .arg(std::thread::current().name().unwrap())
+                .env("BENCH_EVIDENCE_CACHE", "local")
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
         const NAME: &str = "artifacts/transcripts/run/att-001.tar.gz";
         let mut review = Review::new();
         let root = review.scratch.0.clone();

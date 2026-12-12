@@ -281,13 +281,7 @@ fn write_part(disk: &mut dyn Disk, output: &PyPath, part: &[Input]) -> Result<Va
         members: part.iter().map(|input| input.member.clone()).collect(),
         publication: None,
     };
-    unpack(
-        disk,
-        &archive,
-        &package,
-        &temp.path.join(b"restored"),
-        &HashSet::new(),
-    )?;
+    unpack(disk, &archive, &package, &temp.path.join(b"restored"), None)?;
     let destination = output.join(package.asset.as_bytes());
     match disk.link(&os_archive, &destination.to_path_buf()) {
         Ok(()) => {}
@@ -373,7 +367,7 @@ pub fn check_package(store: &mut Store<'_>, directory: &PyPath) -> Result<()> {
             &directory.join(package.asset.as_bytes()),
             package,
             &temp.path.join(b"restored"),
-            &HashSet::new(),
+            None,
         )?;
     }
     Ok(())

@@ -13,6 +13,7 @@ pub mod pinned;
 pub mod publication;
 pub mod recovery;
 pub mod remote;
+pub mod scope;
 pub mod transcripts;
 
 use crate::archive::{self, ArchiveError, Limits, Refusal};
@@ -608,16 +609,25 @@ fn archive_failure(error: ArchiveError, path: &PyPath) -> Error {
     }
 }
 
-/// `evidence_store.unpack`: restore every indexed member of a checked archive into `destination`, a new
-/// directory, checking each. Members in `durable` are synced, because they are about to be linked into place.
+/// Check every member. Fetch syncs the selection before linking it. Cold verification restores all members.
 fn unpack(
     disk: &mut dyn Disk,
     archive_path: &PyPath,
     package: &Package,
     destination: &PyPath,
-    durable: &HashSet<&str>,
+    select: Option<&HashSet<&str>>,
 ) -> Result<()> {
     checked_file(archive_path, &package.sha256, package.bytes, None)?;
+    unpack_verified(disk, archive_path, package, destination, select)
+}
+
+fn unpack_verified(
+    disk: &mut dyn Disk,
+    archive_path: &PyPath,
+    package: &Package,
+    destination: &PyPath,
+    select: Option<&HashSet<&str>>,
+) -> Result<()> {
     check_gzip_header(archive_path)?;
     let expected: HashMap<&[u8], &Member> = package
         .members
@@ -652,6 +662,16 @@ fn unpack(
                 )));
             }
             let path = confined(destination, &member.path)?;
+            if select.is_some_and(|select| !select.contains(member.path.as_str())) {
+                if hash_reader(data, &path)? != member.sha256 {
+                    return Err(violation(format!(
+                        "missing or changed evidence: {}",
+                        path.display()
+                    )));
+                }
+                seen.insert(item.name.clone());
+                return Ok(());
+            }
             make_dirs(&parent(&path))?;
             let os_path = path.to_path_buf();
             let mut file = disk
@@ -670,7 +690,7 @@ fn unpack(
             }
             std::fs::set_permissions(&os_path, std::fs::Permissions::from_mode(member.mode))
                 .map_err(|error| os_failure(&error, path.as_bytes()))?;
-            if durable.contains(member.path.as_str()) {
+            if select.is_some() {
                 disk.sync(&file, &os_path)
                     .map_err(|error| os_failure(&error, path.as_bytes()))?;
             }
@@ -783,7 +803,7 @@ pub fn verify_remote(store: &mut Store<'_>, manifest: &Value) -> Result<()> {
             &archive_path,
             package,
             &temp.path.join(b"restored"),
-            &HashSet::new(),
+            None,
         )?;
     }
     Ok(())
@@ -1022,6 +1042,92 @@ pub fn materialize(
     paths: Option<&[Vec<u8>]>,
     offline: bool,
 ) -> Result<Vec<PyPath>> {
+    materialize_in(store, document, root, paths, offline, &Cache::of(root)?)
+}
+
+#[derive(Clone, Debug)]
+pub struct Cache {
+    directory: PyPath,
+    shared: bool,
+}
+
+impl Cache {
+    pub fn of(root: &PyPath) -> Result<Self> {
+        let directory = match std::env::var_os("BENCH_EVIDENCE_CACHE") {
+            Some(value) if value == "local" => return Ok(Self::local(root)),
+            Some(value) if !value.is_empty() => PyPath::new(pytext::os_bytes(&value)),
+            _ => match std::env::var_os("HOME").filter(|home| !home.is_empty()) {
+                Some(home) => {
+                    PyPath::new(pytext::os_bytes(&home)).join(b".cache/code-review-bench/evidence")
+                }
+                None => return Ok(Self::local(root)),
+            },
+        };
+        if !directory.to_path_buf().is_absolute() {
+            return Err(violation(
+                "BENCH_EVIDENCE_CACHE must be an absolute path or local",
+            ));
+        }
+        Ok(Self::at(directory))
+    }
+
+    pub fn local(root: &PyPath) -> Self {
+        Self {
+            directory: root.join(b".cache/evidence"),
+            shared: false,
+        }
+    }
+
+    pub fn at(directory: PyPath) -> Self {
+        Self {
+            directory,
+            shared: true,
+        }
+    }
+
+    fn check(&self) -> Result<()> {
+        if std::iter::once(self.directory.clone())
+            .chain(parents(&self.directory))
+            .any(|path| is_symlink(&path))
+        {
+            return Err(violation("evidence cache is symlinked"));
+        }
+        Ok(())
+    }
+
+    fn lock(&self, package: &Package) -> Result<nix::fcntl::Flock<File>> {
+        let file = if self.shared {
+            use std::os::unix::fs::OpenOptionsExt;
+            let path = self
+                .directory
+                .join(format!("{}.lock", package.asset).as_bytes());
+            File::options()
+                .create(true)
+                .append(true)
+                .custom_flags(nix::libc::O_NOFOLLOW)
+                .open(path.to_path_buf())
+                .map_err(|error| os_failure(&error, path.as_bytes()))?
+        } else {
+            open(&self.directory)?
+        };
+        nix::fcntl::Flock::lock(file, nix::fcntl::FlockArg::LockExclusive)
+            .map_err(|(_, errno)| os_failure(&io::Error::from(errno), self.directory.as_bytes()))
+    }
+
+    fn archive(&self, package: &Package) -> PyPath {
+        self.directory.join(package.asset.as_bytes())
+    }
+}
+
+/// `materialize`, reading and filling `cache` for downloaded packages.
+pub fn materialize_in(
+    store: &mut Store<'_>,
+    document: &Value,
+    root: &PyPath,
+    paths: Option<&[Vec<u8>]>,
+    offline: bool,
+    cache: &Cache,
+) -> Result<Vec<PyPath>> {
     let manifest = validate(document, true)?;
     let indexed: BTreeSet<&str> = manifest
         .packages
@@ -1097,19 +1203,19 @@ pub fn materialize(
         return Err(differs_refusal(root, &differs));
     }
     for (package, missing) in plan {
-        restore_package(store, &manifest, package, &missing, root, offline)?;
+        restore_package(store, &manifest, package, &missing, root, offline, cache)?;
     }
     let destinations: Vec<PyPath> = requested
         .iter()
         .map(|path| confined(root, path))
         .collect::<Result<_>>()?;
-    sync_dirs(store.disk, &settled_directories(root, &destinations))?;
+    sync_dirs(store.disk, &settled_directories(root, &destinations, cache))?;
     Ok(destinations)
 }
 
 /// Every directory from `root` down to each destination, and the cache, so success also settles links an
 /// interrupted earlier fetch made but never synced.
-fn settled_directories(root: &PyPath, destinations: &[PyPath]) -> BTreeSet<Vec<u8>> {
+fn settled_directories(root: &PyPath, destinations: &[PyPath], cache: &Cache) -> BTreeSet<Vec<u8>> {
     let below_root = |path: &PyPath| path.as_bytes().len() >= root.as_bytes().len();
     let mut directories: BTreeSet<Vec<u8>> = destinations
         .iter()
@@ -1117,13 +1223,16 @@ fn settled_directories(root: &PyPath, destinations: &[PyPath]) -> BTreeSet<Vec<u
         .filter(below_root)
         .map(|directory| directory.as_bytes().to_vec())
         .collect();
-    let cache = root.join(b".cache/evidence");
+    let work = root.join(b".cache/evidence");
     directories.extend(
-        std::iter::once(cache.clone())
-            .chain(parents(&cache))
+        std::iter::once(work.clone())
+            .chain(parents(&work))
             .filter(|directory| below_root(directory) && directory.to_path_buf().is_dir())
             .map(|directory| directory.as_bytes().to_vec()),
     );
+    if cache.shared && cache.directory.to_path_buf().is_dir() {
+        directories.insert(cache.directory.as_bytes().to_vec());
+    }
     directories
 }
 
@@ -1134,56 +1243,83 @@ fn restore_package(
     missing: &[&Member],
     root: &PyPath,
     offline: bool,
+    cache: &Cache,
 ) -> Result<()> {
-    let cache = root.join(b".cache/evidence");
-    if std::iter::once(cache.clone())
-        .chain(parents(&cache))
-        .any(|path| is_symlink(&path))
-    {
-        return Err(violation("evidence cache is symlinked"));
-    }
-    let mut changed: BTreeSet<Vec<u8>> = make_dirs(&cache)?
+    let work = root.join(b".cache/evidence");
+    Cache::local(root).check()?;
+    cache.check()?;
+    let mut changed: BTreeSet<Vec<u8>> = make_dirs(&work)?
         .iter()
         .map(|created| parent(created).as_bytes().to_vec())
         .collect();
+    if cache.shared {
+        changed.extend(
+            make_dirs(&cache.directory)?
+                .iter()
+                .map(|created| parent(created).as_bytes().to_vec()),
+        );
+    }
     sync_dirs(store.disk, &changed)?;
     changed.clear();
-    let archive_path = cache.join(package.asset.as_bytes());
-    let temp = TempDir::new(&cache, "tmp")?;
-    let durable: HashSet<&str> = missing.iter().map(|member| member.path.as_str()).collect();
-    let restored = if exists(&archive_path) || is_symlink(&archive_path) {
-        checked_file(&archive_path, &package.sha256, package.bytes, None)?;
-        let restored = temp.path.join(b"restored");
-        unpack(store.disk, &archive_path, package, &restored, &durable)?;
-        restored
+    let archive_path = cache.archive(package);
+    let temp = TempDir::new(&work, "tmp")?;
+    let select: HashSet<&str> = missing.iter().map(|member| member.path.as_str()).collect();
+    let _lock = cache.lock(package)?;
+    let cached = inspect(&archive_path)?;
+    let restored = temp.path.join(if matches!(cached, Found::Missing) {
+        b"download-check"
     } else {
+        b"restored"
+    });
+    let download = match &cached {
+        Found::Missing => true,
+        Found::Regular { bytes, sha256, .. }
+            if *bytes == package.bytes && *sha256 == package.sha256 =>
+        {
+            unpack_verified(store.disk, &archive_path, package, &restored, Some(&select))?;
+            false
+        }
+        Found::Regular { .. } if cache.shared && !offline => true,
+        _ => {
+            return Err(violation(format!(
+                "missing or changed evidence: {}",
+                archive_path.display()
+            )));
+        }
+    };
+    if download {
         if offline {
             return Err(violation(format!(
                 "archive unavailable offline: {}",
                 package.asset
             )));
         }
-        let downloaded = temp.path.join(package.asset.as_bytes());
+        let staging = TempDir::new(&cache.directory, "tmp")?;
+        let downloaded = staging.path.join(package.asset.as_bytes());
         download_package(store, manifest, package, &downloaded, true)?;
-        let restored = temp.path.join(b"download-check");
-        unpack(store.disk, &downloaded, package, &restored, &durable)?;
-        match store
-            .disk
-            .link(&downloaded.to_path_buf(), &archive_path.to_path_buf())
-        {
+        unpack_verified(store.disk, &downloaded, package, &restored, Some(&select))?;
+        let published = if matches!(cached, Found::Regular { .. }) {
+            store
+                .disk
+                .rename(&downloaded.to_path_buf(), &archive_path.to_path_buf())
+        } else {
+            store
+                .disk
+                .link(&downloaded.to_path_buf(), &archive_path.to_path_buf())
+        };
+        match published {
             Ok(()) => {
                 store
                     .disk
-                    .sync_dir(&cache.to_path_buf())
-                    .map_err(|error| os_failure(&error, cache.as_bytes()))?;
+                    .sync_dir(&cache.directory.to_path_buf())
+                    .map_err(|error| os_failure(&error, cache.directory.as_bytes()))?;
             }
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
                 checked_file(&archive_path, &package.sha256, package.bytes, None)?;
             }
             Err(error) => return Err(os_failure(&error, archive_path.as_bytes())),
         }
-        restored
-    };
+    }
     for member in missing {
         let path = confined(root, &member.path)?;
         let directory = parent(&path);
@@ -1206,9 +1342,53 @@ fn restore_package(
     sync_dirs(store.disk, &changed)
 }
 
+/// Remove the cached archives of `manifest`'s packages, leaving every other file in the cache.
+pub fn prune_cache(
+    cache: &Cache,
+    document: &Value,
+    paths: Option<&[Vec<u8>]>,
+) -> Result<Vec<String>> {
+    let manifest = validate(document, true)?;
+    cache.check()?;
+    let mut removed = Vec::new();
+    if !exists(&cache.directory) {
+        return Ok(removed);
+    }
+    for package in &manifest.packages {
+        if paths.is_some_and(|paths| {
+            !package
+                .members
+                .iter()
+                .any(|member| paths.iter().any(|path| path == member.path.as_bytes()))
+        }) {
+            continue;
+        }
+        let _lock = cache.lock(package)?;
+        let archive = cache.archive(package);
+        if exists(&archive) || is_symlink(&archive) {
+            checked_file(&archive, &package.sha256, package.bytes, None)?;
+            std::fs::remove_file(archive.to_path_buf())
+                .map_err(|error| os_failure(&error, archive.as_bytes()))?;
+            removed.push(package.asset.clone());
+        }
+    }
+    Ok(removed)
+}
+
 /// `evidence_store.manifests`: every `bench/evidence/manifests/*.json` under `root`, in path order, each a
 /// published manifest.
 pub fn manifests(root: &PyPath) -> Result<Vec<(PyPath, Value)>> {
+    manifest_paths(root)
+        .into_iter()
+        .map(|path| {
+            let document = read(&path)?;
+            validate(&document, true)?;
+            Ok((path, document))
+        })
+        .collect()
+}
+
+fn manifest_paths(root: &PyPath) -> Vec<PyPath> {
     let directory = root.join(b"bench/evidence/manifests");
     let mut names: Vec<Vec<u8>> = crate::pyfs::names(directory.as_bytes())
         .into_iter()
@@ -1217,12 +1397,7 @@ pub fn manifests(root: &PyPath) -> Result<Vec<(PyPath, Value)>> {
     names.sort_by_key(|name| pytext::surrogateescape(name));
     names
         .into_iter()
-        .map(|name| {
-            let path = directory.join(&name);
-            let document = read(&path)?;
-            validate(&document, true)?;
-            Ok((path, document))
-        })
+        .map(|name| directory.join(&name))
         .collect()
 }
 
