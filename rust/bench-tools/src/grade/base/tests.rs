@@ -1,10 +1,10 @@
 use super::*;
 use std::cell::Cell;
 
-struct Scratch(PathBuf);
+pub(super) struct Scratch(pub(super) PathBuf);
 
 impl Scratch {
-    fn new(label: &str) -> Scratch {
+    pub(super) fn new(label: &str) -> Scratch {
         let path = std::env::temp_dir().join(format!(
             "bench-tools-grading-base-{label}-{}",
             std::process::id()

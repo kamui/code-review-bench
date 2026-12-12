@@ -2,7 +2,7 @@
 //! stdin, so a restart cannot inherit a previous controller's verification.
 use nix::sys::inotify::{AddWatchFlags as Events, InitFlags, Inotify};
 use nix::sys::statfs::{BTRFS_SUPER_MAGIC, EXT4_SUPER_MAGIC, TMPFS_MAGIC, XFS_SUPER_MAGIC, statfs};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::os::fd::{AsFd, OwnedFd};
@@ -15,6 +15,22 @@ use std::sync::{Arc, Mutex, OnceLock};
 const CHANNEL: &str = "BENCH_REGRADE_CONTROLLER";
 
 fn roots(clone: &Path) -> io::Result<Vec<(PathBuf, u64, u64)>> {
+    let base = clone
+        .parent()
+        .ok_or_else(|| io::Error::other("missing base"))?;
+    let mounts = fs::read_to_string("/proc/self/mountinfo")?;
+    if mounts.is_empty() || !base.is_absolute() || base.to_str().is_none() {
+        return Err(io::Error::other("cannot verify base mounts"));
+    }
+    for line in mounts.lines() {
+        let point = line
+            .split_ascii_whitespace()
+            .nth(4)
+            .ok_or_else(|| io::Error::other("invalid mountinfo"))?;
+        if Path::new(&crate::skill_runner::unescape_mount(point)).starts_with(base) {
+            return Err(io::Error::other("mount inside shared base"));
+        }
+    }
     let mut result = Vec::new();
     for path in [
         clone.to_owned(),
@@ -30,6 +46,43 @@ fn roots(clone: &Path) -> io::Result<Vec<(PathBuf, u64, u64)>> {
     Ok(result)
 }
 
+// A descriptor opened before chmod can still create a writable shared mapping.
+// Only visible descriptors can be checked. A mapping can outlive its descriptor.
+fn check_writers(files: &HashSet<(u64, u64)>) -> io::Result<()> {
+    for process in fs::read_dir("/proc")? {
+        let process = process?;
+        if !process
+            .file_name()
+            .as_bytes()
+            .iter()
+            .all(u8::is_ascii_digit)
+        {
+            continue;
+        }
+        let Ok(fds) = fs::read_dir(process.path().join("fd")) else {
+            continue;
+        };
+        for fd in fds.flatten() {
+            let Ok(meta) = fs::metadata(fd.path()) else {
+                continue;
+            };
+            if !files.contains(&(meta.dev(), meta.ino())) {
+                continue;
+            }
+            let info = fs::read_to_string(process.path().join("fdinfo").join(fd.file_name()))?;
+            let flags = info
+                .lines()
+                .find_map(|line| line.strip_prefix("flags:"))
+                .and_then(|value| i32::from_str_radix(value.trim(), 8).ok())
+                .ok_or_else(|| io::Error::other("missing descriptor flags"))?;
+            if flags & nix::libc::O_ACCMODE != nix::libc::O_RDONLY {
+                return Err(io::Error::other("open writer on shared base"));
+            }
+        }
+    }
+    Ok(())
+}
+
 struct Watch {
     events: Inotify,
     roots: Vec<(PathBuf, u64, u64)>,
@@ -39,6 +92,7 @@ impl Watch {
     fn start(clone: &Path) -> io::Result<Self> {
         let roots = roots(clone)?;
         let events = Inotify::init(InitFlags::IN_CLOEXEC | InitFlags::IN_NONBLOCK)?;
+        let mut files = HashSet::new();
         for (path, dev, _) in &roots {
             if !matches!(
                 statfs(path.as_path())?.filesystem_type(),
@@ -46,12 +100,19 @@ impl Watch {
             ) {
                 return Err(io::Error::other("unsupported filesystem"));
             }
-            Self::add(&events, path, *dev, &clone.join(".git"))?;
+            Self::add(&events, path, *dev, &clone.join(".git"), &mut files)?;
         }
+        check_writers(&files)?;
         Ok(Self { events, roots })
     }
 
-    fn add(events: &Inotify, path: &Path, dev: u64, git: &Path) -> io::Result<()> {
+    fn add(
+        events: &Inotify,
+        path: &Path,
+        dev: u64,
+        git: &Path,
+        files: &mut HashSet<(u64, u64)>,
+    ) -> io::Result<()> {
         let mask = Events::IN_MODIFY
             | Events::IN_ATTRIB
             | Events::IN_CLOSE_WRITE
@@ -69,13 +130,12 @@ impl Watch {
                 return Err(io::Error::other("nested filesystem"));
             }
             if meta.is_dir() {
-                Self::add(events, &entry.path(), dev, git)?;
+                Self::add(events, &entry.path(), dev, git, files)?;
             } else if meta.is_file() {
-                // inotify misses mmap writes. A writable mapping must first undo the read-only mode.
                 if !path.starts_with(git) && !meta.permissions().readonly() {
                     return Err(io::Error::other("writable base file"));
                 }
-                if meta.nlink() > 1 {
+                if files.insert((meta.dev(), meta.ino())) {
                     events.add_watch(entry.path().as_path(), mask)?;
                 }
             }
@@ -156,8 +216,8 @@ impl Controller {
                     ..
                 }) => {
                     if !active.unchanged(clone) {
-                        socket.write_all(b"X")?;
                         *invalid = true;
+                        socket.write_all(b"X")?;
                         continue;
                     }
                     socket.write_all(b"P")?;
@@ -331,4 +391,134 @@ pub(super) fn protect(clone: &Path) -> io::Result<()> {
         visit(&path, clone, &mut links)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::tests::Scratch;
+    use super::*;
+    use std::process::Command;
+
+    fn base(label: &str) -> (Scratch, PathBuf) {
+        let scratch = Scratch::new(label);
+        let clone = scratch.0.join("clone");
+        fs::create_dir_all(clone.join("node modules")).unwrap();
+        fs::write(clone.join("node modules/dep"), "old").unwrap();
+        (scratch, clone)
+    }
+
+    #[test]
+    fn late_external_link_invalidates_watch_even_after_unlink() {
+        let (scratch, clone) = base("late-link");
+        protect(&clone).unwrap();
+        let watch = Watch::start(&clone).unwrap();
+        let alias = scratch.0.join("alias");
+        fs::hard_link(clone.join("node modules/dep"), &alias).unwrap();
+        fs::remove_file(alias).unwrap();
+        assert!(!watch.unchanged(&clone));
+    }
+
+    #[test]
+    fn writer_held_across_protection_requires_full_verification() {
+        let (_scratch, clone) = base("writer");
+        let writer = File::options()
+            .read(true)
+            .write(true)
+            .open(clone.join("node modules/dep"))
+            .unwrap();
+        protect(&clone).unwrap();
+        assert!(Watch::start(&clone).is_err());
+        drop(writer);
+        Watch::start(&clone).unwrap();
+    }
+
+    #[test]
+    fn nested_bind_mount_invalidates_watch() {
+        const CHILD: &str = "BENCH_TEST_MOUNT_NAMESPACE";
+        if std::env::var_os(CHILD).is_none() {
+            if !Command::new("unshare")
+                .args(["-Urm", "true"])
+                .status()
+                .is_ok_and(|s| s.success())
+            {
+                eprintln!("skipping bind mount test: user namespaces unavailable");
+                return;
+            }
+            assert!(
+                Command::new("unshare")
+                    .arg("-Urm")
+                    .arg(std::env::current_exe().unwrap())
+                    .arg("nested_bind_mount_invalidates_watch")
+                    .env(CHILD, "1")
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            return;
+        }
+        let (scratch, clone) = base("nested-mount");
+        protect(&clone).unwrap();
+        let watch = Watch::start(&clone).unwrap();
+        let replacement = scratch.0.join("replacement");
+        fs::create_dir(&replacement).unwrap();
+        let target = clone.join("node modules");
+        assert!(
+            Command::new("mount")
+                .arg("--bind")
+                .arg(replacement)
+                .arg(&target)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let unchanged = watch.unchanged(&clone);
+        let accepted = Watch::start(&clone).is_ok();
+        assert!(
+            Command::new("umount")
+                .arg(target)
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(!unchanged);
+        assert!(!accepted);
+    }
+
+    #[test]
+    fn disconnected_worker_cannot_clear_invalidation() {
+        let (_scratch, clone) = base("disconnect");
+        protect(&clone).unwrap();
+        let controller = Controller::default();
+        controller.0.lock().unwrap().insert(
+            clone.clone(),
+            Arc::new(Mutex::new(Some(Pin {
+                receipt: [1; 64],
+                watch: Some(Watch::start(&clone).unwrap()),
+                invalid: false,
+            }))),
+        );
+        fs::write(clone.join("extra"), "change").unwrap();
+        let (server2, client2) = UnixStream::pair().unwrap();
+        let mut server2 = File::from(OwnedFd::from(server2));
+        let client2 = File::from(OwnedFd::from(client2));
+        let (mut worker, peer) = UnixStream::pair().unwrap();
+        let mut server = File::from(OwnedFd::from(peer));
+        let bytes = clone.as_os_str().as_bytes();
+        worker
+            .write_all(&(bytes.len() as u16).to_be_bytes())
+            .unwrap();
+        worker.write_all(b"V").unwrap();
+        worker.write_all(bytes).unwrap();
+        drop(worker);
+        assert_eq!(
+            controller.serve(&mut server).unwrap_err().kind(),
+            io::ErrorKind::BrokenPipe
+        );
+        std::thread::scope(|s| {
+            s.spawn(|| controller.serve(&mut server2).unwrap());
+            let mode = request(&client2, &clone, b'V').unwrap().1;
+            drop(client2);
+            assert_eq!(mode, b'X');
+        });
+    }
 }

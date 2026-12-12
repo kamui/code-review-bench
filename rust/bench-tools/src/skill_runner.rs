@@ -1011,7 +1011,7 @@ fn sandbox_profile(runner: &Value) -> Option<String> {
 }
 
 /// Decode the octal escapes `/proc/self/mountinfo` writes for spaces, tabs, newlines and backslashes.
-fn unescape_mount(field: &str) -> String {
+pub(crate) fn unescape_mount(field: &str) -> String {
     let bytes = field.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut index = 0;
