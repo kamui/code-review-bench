@@ -369,6 +369,31 @@ fn a_run_executes_exactly_its_frozen_pin_and_refuses_a_run_that_pins_none() {
     let ran = fixture.exec(Some(&frozen), &["0", "a"]);
     assert_eq!(stdout(&ran), "one 0 a\n", "{}", text(&ran));
 
+    let pin_two = stdout(&fixture.runtime(&["pin"]));
+    let inner = |pins: &str| {
+        format!(
+            r#"{{"sha256": "{}", "receipt_sha256": "{}"}}"#,
+            json_field(pins, "sha256"),
+            json_field(pins, "receipt_sha256")
+        )
+    };
+    let amended = fixture.run_dir("amended", Some(&pin_one));
+    fs::create_dir_all(amended.join("deviations")).unwrap();
+    fs::write(
+        amended.join("deviations/run-amendment.v1.json"),
+        format!(
+            r#"{{"version": 1, "kind": "run amendment: runtime and caps", "at": "2026-12-12T15:00:00Z",
+            "run": "amended", "runtime": {{"bench-tools": {{"from": {}, "to": {}, "commit": "{}"}}}},
+            "authorization": {{"by": "owner", "decided_on": "2026-12-12", "quote": "Deviation moves the build"}}}}"#,
+            inner(&pin_one),
+            inner(&pin_two),
+            "1".repeat(40)
+        ),
+    )
+    .unwrap();
+    let ran = fixture.exec(Some(&amended), &["0", "a"]);
+    assert_eq!(stdout(&ran), "two 0 a\n", "{}", text(&ran));
+
     for (name, pins) in [
         ("unpinned", None),
         ("other-runtime", Some("{\"other\": {}}")),

@@ -54,10 +54,11 @@
 //!
 //! `runtimes` pins Rust executables that `bench-tools runtime` retained, by the pins `runtime pin` prints, in the
 //! store that `runtime_store` names (default `~/.t3/bench-runtime`). Each run's `runtimes.frozen.json`, written when
-//! the run is frozen, must hold the same pins. Before every launch each pinned executable and receipt must hash to
-//! the pin, suit this host's target and C library, and come from the crate tree at each run's `freeze_commit`. A
-//! launch gets the executable as `BENCH_RUST_<NAME>` with `BENCH_RUST_<NAME>_SHA256`, and its launch record keeps
-//! the pins. A missing or changed pinned version blocks the queue: nothing falls back to the store's selected
+//! the run is frozen, must hold the same pins, with `bench-tools` as the run's last run amendment moved it. Before
+//! every launch each pinned executable and receipt must hash to the pin, suit this host's target and C library, and
+//! come from the crate tree at each run's `freeze_commit`, or for an amended `bench-tools` at the amendment's
+//! `commit`. A launch gets the executable as `BENCH_RUST_<NAME>` with `BENCH_RUST_<NAME>_SHA256`, and its launch
+//! record keeps the pins. A missing or changed pinned version blocks the queue: nothing falls back to the store's selected
 //! version, and `runtime rollback` changes only what new runs freeze. Each cell runs through the pinned
 //! `bench-tools run-cell`, so a queue whose runs froze `rust/bench-tools` and that pins no `bench-tools` is refused
 //! before any launch.
@@ -67,8 +68,9 @@
 //! each time, never from its own notes. Before every launch:
 //!
 //! - The queue file and each run's manifest must hash as they did when the queue was first run
-//!   (`queue.pin.json`), the runner files must match each run's `freeze_commit`, each client executable and each
-//!   companion file its pin lists must hash to the pin, and so must each pinned Rust executable and its receipt.
+//!   (`queue.pin.json`), the runner files must match each run's `freeze_commit` (`rust` its amendment's `commit`
+//!   once a run amendment moved its `bench-tools`), each client executable and each companion file its pin lists
+//!   must hash to the pin, and so must each pinned Rust executable and its receipt.
 //! - The state directory must be storage that survives a restart: not under `/tmp`, not on a memory file system,
 //!   and a synced write to it must read back.
 //! - One controller holds `<work_root>/serial.lock`. A second one is refused.
@@ -177,7 +179,7 @@ use crate::run_cell::{
     self, Run, display, exists, get, is_file, number, object, read_json, sha256_file, text,
 };
 use crate::subscription_meters::{self, Pinned, Unreadable};
-use crate::{evidence, file_attempt, pyfs, pysemantics, pytext, sha256, usage};
+use crate::{evidence, file_attempt, pyfs, pysemantics, pytext, run_amendment, sha256, usage};
 use regex::Regex;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions, TryLockError};
@@ -191,12 +193,13 @@ use std::sync::LazyLock;
 use std::time::Instant;
 
 const MARKER: &str = "BENCH_QUEUE_LAUNCH";
+const RUST: &str = "rust";
 const RUNTIME_PATHS: [&str; 5] = [
     "bench/tools",
     "bench/schema",
     "bench/policies",
     "docs/clean-context.md",
-    "rust",
+    RUST,
 ];
 const NORMALIZER: &str = "bench-tools";
 const NORMALIZER_CRATE: &str = "rust/bench-tools";
@@ -923,7 +926,9 @@ fn volatile(path: &Path, proc_root: &Path) -> Option<String> {
     }
 }
 
-fn runtime_problem(run: &Run, repo: &Path) -> Option<String> {
+/// Why the checkout's runner files are not the run's: `freeze_commit`'s, except `rust`, which is the `moved` commit
+/// once a run amendment moved the run's `bench-tools` build.
+fn runtime_problem(run: &Run, repo: &Path, moved: Option<&str>) -> Option<String> {
     let commit = get(&run.manifest, "freeze_commit");
     if !commit.truthy() {
         return Some(format!(
@@ -932,17 +937,35 @@ fn runtime_problem(run: &Run, repo: &Path) -> Option<String> {
         ));
     }
     let commit = commit.py_str();
+    let Some(moved) = moved else {
+        return runner_problem(run, repo, &commit, &RUNTIME_PATHS, "freeze commit");
+    };
+    let frozen: Vec<&str> = RUNTIME_PATHS
+        .into_iter()
+        .filter(|path| *path != RUST)
+        .collect();
+    runner_problem(run, repo, &commit, &frozen, "freeze commit")
+        .or_else(|| runner_problem(run, repo, moved, &[RUST], "run amendment commit"))
+}
+
+fn runner_problem(
+    run: &Run,
+    repo: &Path,
+    commit: &str,
+    paths: &[&str],
+    which: &str,
+) -> Option<String> {
     let done = Command::new("git")
         .arg("-C")
         .arg(repo)
-        .args(["diff", "--quiet", &commit, "--"])
-        .args(RUNTIME_PATHS)
+        .args(["diff", "--quiet", commit, "--"])
+        .args(paths)
         .stdin(Stdio::null())
         .output();
     match done {
         Ok(done) if done.status.success() => None,
         Ok(done) if done.status.code() == Some(1) => Some(format!(
-            "{}: the runner files differ from freeze commit {commit}",
+            "{}: the runner files differ from {which} {commit}",
             run.id
         )),
         Ok(done) => Some(format!(
@@ -1132,19 +1155,21 @@ fn verify(queue: &Queue, runs: &[Run], pin: bool, effects: &Effects<'_>) -> Q<La
                 run.id
             ));
         }
-        let frozen = run.dir.join("runtimes.frozen.json");
-        let saved = if is_file(&frozen)? {
-            read_json(&frozen)?
-        } else {
-            Value::Object(Object::default())
+        let amended = match run_amendment::read(&run.dir) {
+            Ok(amended) => amended,
+            Err(problem) => return blocked(format!("{}: {problem}", run.id)),
+        };
+        let saved = match &amended.runtimes {
+            Value::Null => Value::Object(Object::default()),
+            pins => pins.clone(),
         };
         if !saved.py_eq(&frozen_runtimes) {
             return blocked(format!(
-                "{}: the queue's Rust runtime pins differ from the run's runtimes.frozen.json",
-                run.id
+                "{}: the queue's Rust runtime pins differ from the run's {}",
+                run.id, amended.pinned_by
             ));
         }
-        if let Some(problem) = runtime_problem(run, &effects.repo) {
+        if let Some(problem) = runtime_problem(run, &effects.repo, amended.commit.as_deref()) {
             return blocked(problem);
         }
         let commit = get(&run.manifest, "freeze_commit").py_str();
@@ -1158,8 +1183,12 @@ fn verify(queue: &Queue, runs: &[Run], pin: bool, effects: &Effects<'_>) -> Q<La
             ));
         }
         for (name, runtime) in &checked {
+            let built_at = match &amended.commit {
+                Some(moved) if name == NORMALIZER => moved,
+                _ => &commit,
+            };
             if let Some(problem) =
-                rust_runtime::source_problem(&runtime.receipt, Some(&commit), &effects.repo)
+                rust_runtime::source_problem(&runtime.receipt, Some(built_at), &effects.repo)
             {
                 return blocked(format!("{}: the {name} Rust runtime: {problem}", run.id));
             }
