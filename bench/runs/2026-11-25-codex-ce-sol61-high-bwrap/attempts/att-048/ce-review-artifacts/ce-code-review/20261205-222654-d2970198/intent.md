@@ -1,1 +1,0 @@
-Remove orphaned redis2 per-directory ZSET members during directory listing when the value key is missing. Preserve index membership for concurrent recreations and support configured key prefixes; cleanup failures must not fail the listing.

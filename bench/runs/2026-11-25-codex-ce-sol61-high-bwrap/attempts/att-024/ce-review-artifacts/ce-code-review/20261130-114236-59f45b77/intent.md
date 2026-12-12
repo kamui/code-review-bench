@@ -1,1 +1,0 @@
-Restore Vercel ISR page serving after a regression caused requests to match /_isr and return 404. Recover the original route from x_astro_path for ISR while retaining middleware-authenticated path and locals handling.

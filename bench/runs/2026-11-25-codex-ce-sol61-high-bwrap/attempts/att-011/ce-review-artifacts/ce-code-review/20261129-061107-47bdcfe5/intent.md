@@ -1,1 +1,0 @@
-Remove orphaned redis2 directory ZSET members when listing discovers that their value keys are absent. Preserve index membership for concurrent inserts that recreate the same path, and cover orphan cleanup, key prefixes, TTL expiration, and recreation.

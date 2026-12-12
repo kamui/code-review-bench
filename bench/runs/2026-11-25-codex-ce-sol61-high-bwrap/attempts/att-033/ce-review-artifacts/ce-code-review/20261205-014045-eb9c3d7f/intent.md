@@ -1,1 +1,0 @@
-Simplify OverlappingFieldsCanBeMergedRule argument equality by representing field arguments as an input object, sorting it, and printing it. Preserve order-independent argument and nested-input comparisons and existing conflict behavior.
