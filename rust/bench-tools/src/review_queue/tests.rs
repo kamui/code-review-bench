@@ -66,6 +66,7 @@ struct Fixture {
     real_proc: bool,
     clock: Cell<f64>,
     meter_delay: Cell<f64>,
+    poll_seconds: f64,
     uid: Cell<u32>,
     meters: RefCell<Result<Value, (String, bool)>>,
     /// Marks an unreadable reading as one the endpoint may answer later (HTTP 429 or 5xx).
@@ -134,6 +135,7 @@ impl Fixture {
             ))),
             transient: Cell::new(false),
             meter_delay: Cell::new(0.0),
+            poll_seconds: 0.01,
             cleanup_refusal: RefCell::new(None),
             after_prune: |_, _| {},
             runner: RefCell::new(Some(vec!["/bin/sh".to_string(), display(&script)])),
@@ -297,7 +299,7 @@ impl Fixture {
             nap: &nap,
             meters: &meters,
             prune: &prune,
-            poll_seconds: 0.01,
+            poll_seconds: self.poll_seconds,
             scan_gap_seconds: 0.01,
             unreadable_wait_seconds: if self.real_proc { 5.0 } else { 0.0 },
         };
@@ -2855,6 +2857,40 @@ fn run_gated(fx: &Fixture, workers: u64, release: impl Fn() -> bool) -> u8 {
         fx.events()
     );
     code(result)
+}
+
+#[test]
+fn parallel_handoff_checks_early_then_backs_off_until_the_claim_is_published() {
+    let mut fx = fake();
+    fx.poll_seconds = POLL_SECONDS;
+    set_in_flight(&fx, RUN_A, 2);
+    fx.edit_queue("runs", texts(&[display(&fx.run_dir(RUN_A))]));
+    fx.touch("hold-claim", "");
+    let waits = RefCell::new(Vec::new());
+    let sleep = |seconds: f64| {
+        let mut waits = waits.borrow_mut();
+        waits.push(seconds);
+        if waits.len() == 8 {
+            fs::remove_file(fx.base.join("hold-claim")).unwrap();
+        }
+        short_wait(seconds);
+    };
+    let result = fx.command_with_sleep(
+        Action::Run {
+            count: Some(2),
+            detach: false,
+            wait: false,
+            workers: 2,
+        },
+        &sleep,
+    );
+    assert_eq!(code(result), 0, "{:?}", fx.events());
+    assert_eq!(
+        &waits.borrow()[..8],
+        &[0.1, 0.2, 0.4, 0.8, 1.6, 3.2, 5.0, 5.0]
+    );
+    assert_eq!(fx.launched().len(), 2);
+    assert_eq!(fx.lines("filed.log").len(), 2);
 }
 
 #[test]

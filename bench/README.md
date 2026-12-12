@@ -319,7 +319,9 @@ bench/tools/bench-tools queue replace --queue QUEUE.json --run RUN_ID --attempt 
 
 `queue run` starts one review at a time by default. For new runs frozen with a runner that
 publishes claims atomically, `--workers N` lets one controller run up to N reviews at once.
-Each run keeps its frozen `caps.max_in_flight`. A run capped at one can share workers with
+The controller waits for each worker to publish its claim or exit before deciding on the next
+launch. It rechecks after 100 ms and doubles the delay up to five seconds while waiting for
+the claim. Each run keeps its frozen `caps.max_in_flight`. A run capped at one can share workers with
 other runs. On a 15 GiB host, limit the queue to two or three workers. Contention can cause
 a skill timeout, which counts as the review result. At a quota stop the controller lets
 active reviews finish before it exits or waits for a reset.

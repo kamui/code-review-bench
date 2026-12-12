@@ -10,6 +10,7 @@ take() {
   if [ -e "$root/$1" ]; then cat "$root/$1"; rm -f "$root/$1"; fi
 }
 claim() {
+  while [ -e "$root/hold-claim" ]; do sleep 0.01; done
   n=1
   while [ -e "$run/attempts/$(printf 'att-%03d' "$n")" ] || [ -e "$work/$(printf 'att-%03d' "$n")" ]; do
     n=$((n + 1))

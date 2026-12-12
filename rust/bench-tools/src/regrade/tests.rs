@@ -39,7 +39,7 @@ struct Script {
     map_code: i32,
     blocked: HashSet<String>,
     meters_after_prepare: Option<Result<f64, String>>,
-    preflight_code: i32,
+    preflight_failure: Option<(&'static str, i32)>,
     version: &'static str,
     /// When the stored Claude sign-in expires, in milliseconds since 1970.
     expires: Option<f64>,
@@ -70,7 +70,7 @@ impl Default for Script {
             map_code: 0,
             blocked: HashSet::new(),
             meters_after_prepare: None,
-            preflight_code: 0,
+            preflight_failure: None,
             version: "1.2.3",
             expires: None,
             meter_delay: 0.0,
@@ -91,6 +91,8 @@ struct Fake {
     reads: AtomicUsize,
     clock: Mutex<f64>,
     together: usize,
+    preflight_together: usize,
+    preflights: Condvar,
     running: Mutex<usize>,
     joined: Condvar,
     codex: bool,
@@ -292,7 +294,22 @@ impl Effects for Fake {
             *peak = (*peak).max(*count);
         }
         let code = match args[1].as_str() {
-            "preflight" => Ok(self.script.lock().unwrap().preflight_code),
+            "preflight" => {
+                self.preflights.notify_all();
+                let (peaks, _) = self
+                    .preflights
+                    .wait_timeout_while(
+                        self.peaks.lock().unwrap(),
+                        Duration::from_secs(5),
+                        |peaks| peaks["preflight"] < self.preflight_together,
+                    )
+                    .unwrap();
+                drop(peaks);
+                let failure = self.script.lock().unwrap().preflight_failure;
+                Ok(failure
+                    .filter(|(target, _)| args.windows(2).any(|pair| pair == ["--target", *target]))
+                    .map_or(0, |(_, code)| code))
+            }
             "prepare" => self.prepare(&args),
             "prepare-empty" => {
                 let code = self.prepare(&args);
@@ -476,6 +493,8 @@ impl Bench {
                 reads: AtomicUsize::new(0),
                 clock: Mutex::new(1_000_000.0),
                 together: 1,
+                preflight_together: 1,
+                preflights: Condvar::new(),
                 running: Mutex::new(0),
                 joined: Condvar::new(),
                 codex,
@@ -1079,6 +1098,59 @@ fn the_limit_stops_after_that_many_mapped_batches() {
 }
 
 #[test]
+fn preflight_splits_one_run_and_finishes_before_any_preparation() {
+    let mut bench = Bench::with(&["t1", "t2", "t3", "t4", "t5", "empty"], CLAUDE, |plan| {
+        reviewed(plan, &[("empty", "0", "empty", "admitted")]);
+    });
+    bench.fake.preflight_together = 2;
+    assert_eq!(bench.run_with(None, 2, None), Ok(0));
+    let calls = bench.fake.calls("preflight");
+    assert_eq!(calls.len(), 2);
+    assert_eq!(bench.fake.peaks.lock().unwrap()["preflight"], 2);
+    let mut targets = Vec::new();
+    for call in &calls {
+        targets.extend(
+            call.windows(2)
+                .filter(|pair| pair[0] == "--target")
+                .map(|pair| pair[1].as_str()),
+        );
+    }
+    targets.sort_unstable();
+    assert_eq!(targets, ["t1", "t2", "t3", "t4", "t5"]);
+    for arg in ["--work-root", "--key-root"] {
+        assert_ne!(argument(&calls[0], arg), argument(&calls[1], arg));
+    }
+    assert_eq!(
+        argument(&calls[0], "--probe-cache"),
+        argument(&calls[1], "--probe-cache")
+    );
+    let overlaps = bench.fake.overlapped.lock().unwrap();
+    for step in ["prepare", "prepare-empty", "dispatch", "map"] {
+        assert!(!overlaps.contains(&("preflight".into(), step.into())));
+    }
+    let status = bench.status();
+    let invocation = &list(&status, "invocations").unwrap()[0];
+    assert!(field(invocation, "preflightSeconds").is_ok());
+}
+
+#[test]
+fn parallel_preflight_failure_keeps_logs_and_reserves_nothing() {
+    let mut bench = Bench::new(&["t1", "t2", "t3", "t4", "t5", "t6", "t7", "t8"], CLAUDE);
+    bench.fake.preflight_together = 4;
+    bench.script().preflight_failure = Some(("t7", 5));
+    assert_eq!(bench.run_with(None, 8, None), Ok(5));
+    assert_eq!(bench.fake.peaks.lock().unwrap()["preflight"], 4);
+    assert_eq!(bench.fake.steps.lock().unwrap()["preflight"], 0);
+    assert_eq!(bench.fake.calls("prepare").len(), 0);
+    assert_eq!(bench.dispatched().len(), 0);
+    assert_eq!(bench.reservations().len(), 0);
+    let logs = bench.directory.join("preflight");
+    assert_eq!(std::fs::read_dir(&logs).unwrap().count(), 4);
+    assert_eq!(bench.run_with(None, 4, None), Ok(5));
+    assert_eq!(std::fs::read_dir(&logs).unwrap().count(), 8);
+}
+
+#[test]
 fn workers_dispatch_together_and_each_batch_once() {
     let mut bench = Bench::new(&["t1", "t2", "t3", "t4"], CLAUDE);
     bench.fake.together = 2;
@@ -1111,7 +1183,7 @@ fn a_session_shared_by_two_batches_stops_the_queue() {
 #[test]
 fn failing_steps_stop_the_queue() {
     let bench = Bench::new(&["t1"], CLAUDE);
-    bench.script().preflight_code = 5;
+    bench.script().preflight_failure = Some(("t1", 5));
     assert_eq!(bench.run(), Ok(5));
     assert_eq!(reason(&bench), format!("Queue preflight failed for {RUN}"));
     assert_eq!(bench.fake.calls("prepare"), [] as [Vec<String>; 0]);
