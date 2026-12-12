@@ -4,7 +4,7 @@ Issue [#135](https://github.com/kamui/code-review-bench/issues/135) adds support
 
 ## Contracts
 
-`current-reference` targets may contain `pre_existing_problems` beside `families`. An entry has its own ID, title, obligation, trigger, mechanism, consequence, grouping reason, concern tags, revision, pinned evidence, `admission` decision ID and `impact` label. Admission must be an approved owner decision with dimension `pre-existing-admission`, outcome `admitted`, an applicable subject and revision, and a saved receipt passage. Pending proposals stay in the candidate register, outside this catalog.
+`current-reference` targets may contain `pre_existing_problems` beside `families`. An entry has its own ID, title, obligation, trigger, mechanism, consequence, grouping reason, concern tags, revision, pinned evidence, `admission` decision ID and `impact` label. Admission requires an approved decision with dimension `pre-existing-admission`, outcome `admitted`, an applicable subject and revision, and a saved receipt. The owner can decide directly or ratify a unanimous [policy v4 settlement](adjudication-record.md#round-opening-and-policy-v4). Pending proposals stay in the candidate register, outside this catalog.
 
 Each pre-existing problem has an impact label: serious or other-material. The user decides the label when admitting the problem. Two things are prepared first: an impact card that describes who the fault hurts and how, and a label from an independent inspector who has not seen anyone else's label. The label is not among the files a grader is given, so it cannot affect a grade.
 
