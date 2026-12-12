@@ -311,11 +311,18 @@ in dispatch order, the pinned client executables and each client's spend ceiling
 
 ```sh
 bench/tools/bench-tools queue check --queue QUEUE.json
-bench/tools/bench-tools queue run --queue QUEUE.json [--count N] [--detach] [--wait-for-reset]
+bench/tools/bench-tools queue run --queue QUEUE.json [--count N] [--workers N] [--detach] [--wait-for-reset]
 bench/tools/bench-tools queue status --queue QUEUE.json [--snapshot]
 bench/tools/bench-tools queue recover --queue QUEUE.json
 bench/tools/bench-tools queue replace --queue QUEUE.json --run RUN_ID --attempt att-NNN
 ```
+
+`queue run` starts one review at a time by default. For new runs frozen with a runner that
+publishes claims atomically, `--workers N` lets one controller run up to N reviews at once.
+Each run keeps its frozen `caps.max_in_flight`. A run capped at one can share workers with
+other runs. On a 15 GiB host, limit the queue to two or three workers. Contention can cause
+a skill timeout, which counts as the review result. At a quota stop the controller lets
+active reviews finish before it exits or waits for a reset.
 
 The first `run` pins the queue file and each manifest by hash in the state directory
 (`~/.t3/bench-queues/<queue_id>/`, which must not be under `/tmp` or on a memory file system).

@@ -260,6 +260,33 @@ fn a_failing_conclusion_saves_the_pinned_grades_too() {
     assert!(root.exists(CONCLUSION));
     assert_eq!(root.bytes(COPY), live);
     assert_eq!(hex_digest(&root.bytes(COPY)), root.pinned());
+    assert_eq!(root.audit(&CONCLUDE), (1, FAILED.to_string()));
+}
+
+#[test]
+fn resumes_after_each_conclusion_write() {
+    let root = round("resume", PASSES);
+    let before = root.bytes(AUDITS);
+    let saved = format!("{ROUND}/reconciliation.json");
+    root.write(COPY, &root.bytes(LIVE));
+    root.write(&saved, &root.bytes(RECONCILIATION));
+    assert_eq!(root.audit(&CONCLUDE), (0, ASSESSED.to_string()));
+    let assessed = root.bytes(AUDITS);
+    let conclusion = root.bytes(CONCLUSION);
+    root.write(AUDITS, &before);
+    assert_eq!(root.audit(&CONCLUDE), (0, ASSESSED.to_string()));
+    assert_eq!(root.bytes(CONCLUSION), conclusion);
+    assert_eq!(root.bytes(AUDITS), assessed);
+    root.write(AUDITS, &before);
+    root.edit(CONCLUSION, |c| {
+        c.insert("strata".into(), Value::Array(vec![]))
+    });
+    assert_ne!(root.audit(&CONCLUDE).0, 0);
+    assert_eq!(root.bytes(AUDITS), before);
+    root.write(CONCLUSION, &conclusion);
+    root.write(&saved, b"{}");
+    assert_ne!(root.audit(&CONCLUDE).0, 0);
+    assert_eq!(root.bytes(AUDITS), before);
 }
 
 #[test]

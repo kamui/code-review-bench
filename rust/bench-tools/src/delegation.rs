@@ -766,7 +766,7 @@ fn round_audit_reasons(
 }
 
 /// The fields of an impact card the parties must have read: each must appear word for word in the case file.
-fn card_text(card: &Value) -> Py<Vec<String>> {
+pub(crate) fn card_text(card: &Value) -> Py<Vec<String>> {
     let mut found = Vec::new();
     let mut add = |value: &Value| {
         if let Value::Str(text) = value {
@@ -1166,7 +1166,7 @@ pub fn settlement_faults(
     Ok(found)
 }
 
-const CANDIDATE_FILINGS: [(&str, &str); 6] = [
+pub(crate) const CANDIDATE_FILINGS: [(&str, &str); 6] = [
     ("suggestion", "advisory"),
     ("minor-defect", "inconsequential"),
     ("refuted", "refuted"),

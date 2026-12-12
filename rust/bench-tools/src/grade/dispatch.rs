@@ -141,6 +141,19 @@ fn exclusive(path: &Path, mode: u32) -> std::io::Result<File> {
         .open(path)
 }
 
+/// Budget checks can read a receipt as soon as its name appears.
+pub fn publish_receipt(work: &Path, record: &Value) -> R<()> {
+    let path = work.join("dispatch.json");
+    let staged = work.join(crate::evidence::random_name(".dispatch-"));
+    let mut file = exclusive(&staged, 0o666).map_err(|error| input(shown(&error, &staged)))?;
+    writeln!(file, "{}", indented(record))
+        .and_then(|()| std::fs::rename(&staged, &path))
+        .map_err(|error| {
+            let _ = std::fs::remove_file(&staged);
+            input(shown(&error, &path))
+        })
+}
+
 fn first(text: &str, limit: usize) -> String {
     text.trim().chars().take(limit).collect()
 }
@@ -1104,10 +1117,7 @@ fn dispatch_claude(runner: &Runner, options: &Dispatch) -> R<Outcome> {
         ("usage", usage),
         ("verdicts_present", Value::Bool(verdicts_present)),
     ]);
-    write_file(
-        &work.join("dispatch.json"),
-        format!("{}\n", indented(&record)),
-    )?;
+    publish_receipt(&work, &record)?;
     if let Some((run, step)) = &options.charge
         && !matches!(priced, Value::Null)
     {
@@ -1347,10 +1357,7 @@ fn dispatch_codex(runner: &Runner, options: &Dispatch) -> R<Outcome> {
     ] {
         insert(&mut record, name, value);
     }
-    write_file(
-        &work.join("dispatch.json"),
-        format!("{}\n", indented(&record)),
-    )?;
+    publish_receipt(&work, &record)?;
 
     let field = |name: &str| get(&result, name).cloned().unwrap_or(Value::Null);
     let priced = get(&field("usage"), "priced_total_usd")
@@ -1484,6 +1491,22 @@ mod tests {
             r#"{{"tools":["validate"],"inspection_completed":true,"all_tools_completed":true,"ambient_markers_absent":true,"paid_calls":0,"run":{}}}"#,
             run
         ))
+    }
+
+    #[test]
+    fn publishing_a_receipt_leaves_an_open_reader_on_the_previous_record() {
+        let work = std::env::temp_dir().join(crate::evidence::random_name("dispatch-"));
+        std::fs::create_dir(&work).unwrap();
+        let path = work.join("dispatch.json");
+        std::fs::write(&path, "{}").unwrap();
+        let reader = std::fs::File::open(&path).unwrap();
+        super::publish_receipt(&work, &parse(r#"{"exit_code":0}"#)).unwrap();
+        assert_eq!(std::io::read_to_string(reader).unwrap(), "{}");
+        assert_eq!(
+            std::fs::read_to_string(path).unwrap(),
+            "{\n  \"exit_code\": 0\n}\n"
+        );
+        std::fs::remove_dir_all(work).unwrap();
     }
 
     #[test]

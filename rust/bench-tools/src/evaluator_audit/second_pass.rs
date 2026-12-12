@@ -624,19 +624,24 @@ fn which(name: &str) -> Option<PathBuf> {
         })
 }
 
-fn disk_bytes(path: &Path) -> Value {
-    std::process::Command::new("du")
-        .arg("-sb")
-        .arg(path)
-        .output()
-        .ok()
-        .and_then(|output| {
-            String::from_utf8_lossy(&output.stdout)
-                .split_whitespace()
-                .next()
-                .map(str::to_string)
-        })
-        .map_or(Value::Null, Value::Int)
+fn apparent_bytes(root: &Path) -> std::io::Result<u64> {
+    use std::os::unix::fs::MetadataExt;
+
+    let mut pending = vec![root.to_owned()];
+    let mut seen = HashSet::new();
+    let mut bytes = 0;
+    while let Some(path) = pending.pop() {
+        let metadata = std::fs::symlink_metadata(&path)?;
+        if metadata.is_dir() {
+            for entry in std::fs::read_dir(path)? {
+                pending.push(entry?.path());
+            }
+        } else if metadata.nlink() > 1 && !seen.insert((metadata.dev(), metadata.ino())) {
+            continue;
+        }
+        bytes += metadata.len();
+    }
+    Ok(bytes)
 }
 
 fn remove_tree(path: &Path) -> R<()> {
@@ -893,7 +898,10 @@ pub fn preflight(
             entry.insert("fingerprintMatchesGrade".into(), Value::Bool(matches));
             entry.insert("safetyPolicy".into(), safety.clone());
             entry.insert("reviews".into(), int(list(&prepared, "reviews")?.len()));
-            entry.insert("workspaceBytes".into(), disk_bytes(&work));
+            entry.insert(
+                "workspaceBytes".into(),
+                apparent_bytes(&work).map_or(Value::Null, |bytes| Value::Int(bytes.to_string())),
+            );
         }
         let passed = codes.len() == 3
             && codes.iter().all(|(_, code)| code.py_str() == "0")
@@ -1932,6 +1940,18 @@ fn start(root: &Path, config: &Path, operation: Operation) -> R<u8> {
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn workspace_bytes_count_hard_links_once_and_symlinks_as_links() {
+        let root = nix::unistd::mkdtemp(&std::env::temp_dir().join("bytes-XXXXXX")).unwrap();
+        let file = root.join("file");
+        std::fs::write(&file, b"data").unwrap();
+        std::fs::hard_link(&file, root.join("alias")).unwrap();
+        std::os::unix::fs::symlink(".", root.join("loop")).unwrap();
+        let size = std::fs::metadata(&root).unwrap().len();
+        assert_eq!(apparent_bytes(&root).unwrap(), size + 4 + 1);
+        remove_tree(&root).unwrap();
+    }
 
     #[test]
     fn preflight_removes_mode_zero_overlay_work_directories() {

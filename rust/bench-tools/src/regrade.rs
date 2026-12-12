@@ -102,7 +102,7 @@ impl Usd {
         Usd(self.0 + other.0)
     }
 
-    fn minus(self, other: Usd) -> Usd {
+    pub(crate) fn minus(self, other: Usd) -> Usd {
         Usd(self.0 - other.0)
     }
 }
