@@ -2110,8 +2110,8 @@ enum RegradeCommand {
         directory: PathBuf,
         #[arg(long)]
         limit: Option<usize>,
-        /// Concurrent paid dispatches.
-        #[arg(long, default_value_t = 1)]
+        /// Concurrent paid dispatches; 4 suits a host with 15 GiB of memory.
+        #[arg(long, default_value_t = 4)]
         workers: usize,
         /// Require this client version; by default the queue pins the client installed at its first run.
         #[arg(long, allow_negative_numbers = true)]

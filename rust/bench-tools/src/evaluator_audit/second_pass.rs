@@ -46,7 +46,6 @@ pub trait Effects: regrade::Effects {
     fn driver(&self, args: &[OsString], log: &Path) -> std::io::Result<i32>;
     /// What `bench-tools runtime pin` prints.
     fn runtime_pin(&self) -> R<Value>;
-    fn sleep(&self, seconds: f64);
     /// When the stored Claude sign-in expires, in seconds since 1970; only its `expiresAt` is read.
     fn sign_in_expires(&self) -> Option<f64>;
     /// When this host booted, in seconds since 1970.
@@ -101,10 +100,6 @@ impl Effects for regrade::Host {
                 format!("bench-tools runtime pin failed: {message}")
             }
         })
-    }
-
-    fn sleep(&self, seconds: f64) {
-        std::thread::sleep(std::time::Duration::from_secs_f64(seconds.max(0.0)));
     }
 
     fn sign_in_expires(&self) -> Option<f64> {
