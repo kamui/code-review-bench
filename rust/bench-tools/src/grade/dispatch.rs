@@ -309,15 +309,18 @@ fn client_probe(runner: &Runner, model: &str) -> R<Value> {
 /// How long a cached client probe receipt stands in for a fresh probe.
 const PROBE_CACHE_SECONDS: u64 = 12 * 3600;
 
-/// What a client probe depends on: the client executable, the running bench-tools, the model and, for Codex, the
-/// grading catalog it reads.
+fn probe_client_digest(kind: Kind, executable: &Path) -> R<String> {
+    let resolved = review_isolation::resolve(executable);
+    if kind == Kind::Pi {
+        let package = client::pi::package_of(&resolved).map_err(input)?;
+        return client::pi::tree_sha256(&package).map_err(input);
+    }
+    Ok(sha256::hex_digest(&read_bytes(&resolved)?))
+}
+
 fn probe_identity(runner: &Runner, model: &str) -> R<Value> {
-    let name = match Kind::of(model) {
-        Kind::Claude => "claude",
-        Kind::Codex => "codex",
-        Kind::Pi => client::pi::NAME,
-    };
-    let Some(executable) = review_isolation::which(name) else {
+    let kind = Kind::of(model);
+    let Some(executable) = review_isolation::which(kind.name()) else {
         return inconsistent(PROBE_FAILED);
     };
     let file_digest =
@@ -325,12 +328,12 @@ fn probe_identity(runner: &Runner, model: &str) -> R<Value> {
     let mut identity = vec![
         (
             "client_sha256",
-            file_digest(&review_isolation::resolve(&executable))?,
+            Value::Str(probe_client_digest(kind, &executable)?),
         ),
         ("bench_tools_sha256", file_digest(&runner.executable)?),
         ("model", text(model)),
     ];
-    if Kind::of(model) == Kind::Codex {
+    if kind == Kind::Codex {
         identity.push((
             "catalog_sha256",
             file_digest(&runner.checkout.to_path_buf().join(client::CATALOG))?,
@@ -1472,6 +1475,37 @@ mod tests {
         )
     }
 
+    fn successful_probe(run: u32) -> Value {
+        parse(&format!(
+            r#"{{"tools":["validate"],"inspection_completed":true,"all_tools_completed":true,"ambient_markers_absent":true,"paid_calls":0,"run":{}}}"#,
+            run
+        ))
+    }
+
+    #[test]
+    fn changing_only_a_pi_bundle_chunk_invalidates_the_probe() {
+        let root = std::env::temp_dir().join(crate::evidence::random_name("pi-probe-"));
+        let package = root.join("pi-package");
+        let chunk = package.join("dist/bundle/chunks/a.js");
+        std::fs::create_dir_all(chunk.parent().unwrap()).unwrap();
+        std::fs::write(package.join("package.json"), r#"{"version":"1.5.0"}"#).unwrap();
+        let launcher = root.join("pi");
+        std::os::unix::fs::symlink(package.join(super::client::pi::LAUNCHER), &launcher).unwrap();
+        std::fs::write(&launcher, "launcher").unwrap();
+        std::fs::write(&chunk, "first").unwrap();
+
+        let probe = || {
+            let digest = super::probe_client_digest(super::Kind::Pi, &launcher).unwrap();
+            cached_probe(&root, &identity(&digest), 1000, || Ok(successful_probe(1))).unwrap()
+        };
+        assert!(!reused(&probe()));
+        assert!(reused(&probe()));
+        std::fs::write(&chunk, "second").unwrap();
+        let changed = probe();
+        std::fs::remove_dir_all(root).unwrap();
+        assert!(!reused(&changed));
+    }
+
     #[test]
     fn a_probe_receipt_is_reused_until_it_expires_or_what_it_probed_changes() {
         let cache = std::env::temp_dir().join(format!("probe-cache-{}", std::process::id()));
@@ -1479,10 +1513,7 @@ mod tests {
         let probes = Cell::new(0);
         let probe = || {
             probes.set(probes.get() + 1);
-            Ok(parse(&format!(
-                r#"{{"tools":["validate"],"inspection_completed":true,"all_tools_completed":true,"ambient_markers_absent":true,"paid_calls":0,"run":{}}}"#,
-                probes.get()
-            )))
+            Ok(successful_probe(probes.get()))
         };
         let first = cached_probe(&cache, &identity("a"), 1000, probe).unwrap();
         assert!(!reused(&first));

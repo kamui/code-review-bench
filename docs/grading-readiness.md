@@ -113,7 +113,7 @@ The coordinator skips the grader only when every selected review is admitted, ha
 
 Before the first dispatch, the coordinator checks the pinned inputs and runs `grade preflight` once per run for the targets that need a grader. A failed preflight reserves nothing. A queue with only deterministic batches skips the quota check and client probe.
 
-The coordinator passes the queue's `client-probe` directory to `grade preflight` and `grade dispatch` with `--probe-cache`. They share a successful probe for up to 12 hours. A new queue, a different model or a change to the client executable, `bench-tools` or the Codex grading catalog requires a fresh probe. The sandbox probe still runs in each dispatched workspace.
+The coordinator passes the queue's `client-probe` directory to `grade preflight` and `grade dispatch` with `--probe-cache`. They share a successful probe for up to 12 hours. A new queue, a different model or a change to the client, `bench-tools` or the Codex grading catalog requires a fresh probe. For Pi, the key hashes the entire package directory. For Claude and Codex, it hashes the executable. The sandbox probe still runs in each dispatched workspace.
 
 Each `dispatch.json` includes the full receipt in `enforcement.client_probe`. Its `cache` field records the model, file hashes, probe time, duration and whether the dispatch reused the receipt. The log reports the original probe duration on each hit.
 
