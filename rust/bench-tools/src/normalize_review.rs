@@ -25,15 +25,17 @@ pub enum Arm {
     ClaudeSkill,
     Codex,
     CodexSkill,
+    AntigravitySkill,
 }
 
 impl Arm {
-    pub const NAMES: [&'static str; 5] = [
+    pub const NAMES: [&'static str; 6] = [
         "review-code",
         "claude-builtin",
         "claude-skill",
         "codex",
         "codex-skill",
+        "antigravity-skill",
     ];
 
     pub fn parse(name: &[u8]) -> Option<Self> {
@@ -43,6 +45,7 @@ impl Arm {
             b"claude-skill" => Self::ClaudeSkill,
             b"codex" => Self::Codex,
             b"codex-skill" => Self::CodexSkill,
+            b"antigravity-skill" => Self::AntigravitySkill,
             _ => return None,
         })
     }
@@ -54,6 +57,7 @@ impl Arm {
             Self::ClaudeSkill => "claude-skill",
             Self::Codex => "codex",
             Self::CodexSkill => "codex-skill",
+            Self::AntigravitySkill => "antigravity-skill",
         }
     }
 }
@@ -964,7 +968,7 @@ fn normalize(arguments: &Arguments, arm: Arm) -> Result<Normalized, String> {
             clone,
             arguments.sessions_dir.as_deref(),
         ),
-        Arm::CodexSkill | Arm::ClaudeSkill => {
+        Arm::CodexSkill | Arm::ClaudeSkill | Arm::AntigravitySkill => {
             from_codex_skill(&read_json(&input(&arguments.native_review))?, clone)
         }
     }

@@ -15,10 +15,11 @@ use std::io::Read;
 use std::os::unix::fs::MetadataExt;
 use std::process::{Command, Stdio};
 
-const CREDENTIALS: [&[u8]; 3] = [
+const CREDENTIALS: [&[u8]; 4] = [
     b"home/.codex/auth.json",
     b"home/.claude/.credentials.json",
     b"home/.pi/agent/auth.json",
+    b"home/.gemini/antigravity-cli/antigravity-oauth-token",
 ];
 const GENERATED: [&[u8]; 6] = [
     b"node_modules",
@@ -210,6 +211,9 @@ fn classification(
             "rebuildable",
             "generated storage; not evidence of safe deletion",
         );
+    }
+    if names.contains(&&b"archives"[..]) && name.ends_with(b".tar.gz.size.v1.json") {
+        return ("rebuildable", "unpacked size of a dependency archive");
     }
     if names.contains(&&b"archives"[..])
         && [&b".tar.gz"[..], b".tgz", b".tar.zst"]
@@ -495,7 +499,7 @@ mod tests {
 
     #[test]
     fn classification_matches_python() {
-        let cases: [(&[u8], &str); 13] = [
+        let cases: [(&[u8], &str); 14] = [
             (b"home/.codex/auth.json", "account-state"),
             (b"work/home/.pi/agent/auth.json", "account-state"),
             (b"work/home/.claude/.credentials.json", "account-state"),
@@ -503,6 +507,7 @@ mod tests {
             (b"a/node_modules/x.js", "rebuildable"),
             (b"archives/dep.tgz", "reproducibility"),
             (b"archives/dep.zip", "unknown"),
+            (b"archives/dep.tar.gz.size.v1.json", "rebuildable"),
             (b"clone-work/out", "local-evidence"),
             (b"notes.log", "local-evidence"),
             (b".json", "unknown"),

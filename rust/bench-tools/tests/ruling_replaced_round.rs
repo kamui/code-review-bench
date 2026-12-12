@@ -3,6 +3,8 @@
 //! `ruling-route-settles-level-1` corpus case: a closed round of fifteen decided credit records and an open round
 //! whose one before-record is pending.
 
+#[path = "behavior_contracts/packed.rs"]
+mod packed;
 use bench_tools::pyjson::{self, Dumps, Duplicates, Object, Value};
 use bench_tools::sha256::hex_digest;
 use std::path::{Path, PathBuf};
@@ -132,8 +134,8 @@ impl Root {
 
 fn corpus(name: &str) -> Root {
     let corpus = json(
-        &std::fs::read_to_string(
-            repository().join("tools/behavior_contracts/ruling-record.v1.json"),
+        &packed::read_to_string(
+            &repository().join("tools/behavior_contracts/ruling-record.v1.json"),
         )
         .unwrap(),
     );

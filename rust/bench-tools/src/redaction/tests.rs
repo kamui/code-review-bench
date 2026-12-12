@@ -140,6 +140,34 @@ fn literals_replace_every_occurrence() {
 }
 
 #[test]
+fn literals_replace_escaped_encoded_and_recased_forms() {
+    let rules = values();
+    for written in [
+        r#"(?i)person@example\.com"#,
+        r#""person@example\\.com""#,
+        r#"person\@example\.com"#,
+        "person%40example.com",
+        "person%40example%2Ecom",
+        "Person@Example.COM",
+    ] {
+        let redacted = text(format!("<{written}>").as_bytes(), &rules);
+        assert!(
+            redacted.contains("[redacted-email]") && !redacted.contains("example"),
+            "{written} became {redacted}"
+        );
+    }
+    assert_eq!(text(b"acct\\-0000\\-example", &rules), "[redacted-account]");
+    assert_eq!(text(b"EXAMPLEHOST", &rules), "host-01-xyz");
+    for unrelated in [
+        "personXexample.com",
+        "person@example-com",
+        "acct-0000_example",
+    ] {
+        assert!(redact(unrelated.as_bytes(), &rules).clean(), "{unrelated}");
+    }
+}
+
+#[test]
 fn sqlite_files_are_reported_not_rewritten() {
     let rules = values();
     for magic in [SQLITE, WAL[0], WAL[1]] {
@@ -727,5 +755,46 @@ fn an_alignment_with_too_many_ways_is_refused() {
             .0,
         "the redacted bytes align with the earlier bytes in too many ways to re-check, from byte 304 of the redacted \
          bytes"
+    );
+}
+
+#[test]
+fn antigravity_log_emails_and_skill_paths_redact() {
+    let rules = Rules::fields();
+    let apply_line = format!("2026-12-02 applyAuthResult: {}={ADDRESS} ok\n", "email");
+    assert_eq!(
+        text(apply_line.as_bytes(), &rules),
+        format!(
+            "2026-12-02 applyAuthResult: {}=[redacted-email] ok\n",
+            "email"
+        )
+    );
+    let oauth_line = format!("OAuth: authenticated {} {ADDRESS}\n", "successfully as");
+    assert_eq!(
+        text(oauth_line.as_bytes(), &rules),
+        format!(
+            "OAuth: authenticated {} [redacted-email]\n",
+            "successfully as"
+        )
+    );
+    let skill_path = format!(
+        "/opt/.t3/agents/{}/private-skill/SKILL.md",
+        ".gemini_antigravity-cli_skills"
+    );
+    assert_eq!(
+        text(skill_path.as_bytes(), &rules),
+        format!(
+            "/opt/.t3/agents/{}/[redacted-skill]/SKILL.md",
+            ".gemini_antigravity-cli_skills"
+        )
+    );
+    assert_eq!(
+        replaced_values(
+            apply_line.as_bytes(),
+            text(apply_line.as_bytes(), &rules).as_bytes(),
+            &[]
+        )
+        .unwrap(),
+        counted(&[(EMAIL, 1)])
     );
 }

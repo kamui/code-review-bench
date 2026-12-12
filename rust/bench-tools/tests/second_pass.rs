@@ -212,15 +212,15 @@ impl Fake {
         let target = get(&key, "target").py_str();
         fs::create_dir(work.join("home")).unwrap();
         let failed = self.dispatch_fail.as_deref() == Some(target.as_str());
-        write(
-            &work.join("dispatch.json"),
-            &format!(
+        bench_tools::grade::dispatch::publish_receipt(
+            &work,
+            &json(&format!(
                 r#"{{"exit_code": {}, "verdicts_present": {}, "audit_violations": [], "usage": {{"high": {}}}}}"#,
                 i32::from(failed),
                 if failed { "false" } else { "true" },
                 self.cost
-            ),
-        );
+            )),
+        ).unwrap();
         i32::from(failed)
     }
 
@@ -279,6 +279,10 @@ impl regrade::Effects for Fake {
     fn elapsed(&self) -> f64 {
         0.0
     }
+
+    fn sleep(&self, _: f64) {
+        unreachable!()
+    }
 }
 
 impl Effects for Fake {
@@ -325,10 +329,6 @@ impl Effects for Fake {
 
     fn runtime_pin(&self) -> Result<Value, String> {
         Ok(json(PIN))
-    }
-
-    fn sleep(&self, _: f64) {
-        unreachable!()
     }
 
     fn sign_in_expires(&self) -> Option<f64> {

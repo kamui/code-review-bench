@@ -437,7 +437,7 @@ pub fn probe(options: &Probe) -> R<(Value, bool)> {
     };
     let forge_path = format!("{}:{host_path}", bin.display());
     let (path, prefix, sandbox) = match options.kind.as_str() {
-        "claude-skill" | "codex-skill" => {
+        "claude-skill" | "codex-skill" | "antigravity-skill" => {
             let readonly: Vec<PathBuf> = runtime
                 .split(':')
                 .filter(|part| !part.is_empty())

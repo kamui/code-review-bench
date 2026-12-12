@@ -3,6 +3,8 @@
 //! assessor differs from the recommender, and show what the card reads from the before-record and the sheet of
 //! earlier rulings it pins, and that the optional `turns_on` adds one line and changes no reason.
 
+#[path = "behavior_contracts/packed.rs"]
+mod packed;
 use bench_tools::pyjson::{self, Dumps, Duplicates, Object, Value};
 use bench_tools::sha256::hex_digest;
 use std::path::{Path, PathBuf};
@@ -101,8 +103,8 @@ impl Root {
 fn root() -> Root {
     static NEXT: AtomicUsize = AtomicUsize::new(0);
     let corpus = json(
-        &std::fs::read_to_string(
-            repository().join("tools/behavior_contracts/ruling-record.v1.json"),
+        &packed::read_to_string(
+            &repository().join("tools/behavior_contracts/ruling-record.v1.json"),
         )
         .unwrap(),
     );

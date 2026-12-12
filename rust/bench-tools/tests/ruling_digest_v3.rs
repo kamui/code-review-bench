@@ -3,6 +3,8 @@
 //! runs under policy v2 gets none of it. These cases take the `ruling-route-settles-level-1` corpus case, with
 //! every record turned into a candidate decision on `refuted`.
 
+#[path = "behavior_contracts/packed.rs"]
+mod packed;
 use bench_tools::pyjson::{self, Dumps, Duplicates, Object, Value};
 use bench_tools::ruling::{Repo, summary};
 use bench_tools::sha256::hex_digest;
@@ -104,8 +106,8 @@ impl Root {
 }
 
 fn corpus(name: &str) -> Root {
-    let corpus = std::fs::read_to_string(
-        repository().join("tools/behavior_contracts/ruling-record.v1.json"),
+    let corpus = packed::read_to_string(
+        &repository().join("tools/behavior_contracts/ruling-record.v1.json"),
     )
     .unwrap();
     let corpus = json(&corpus);

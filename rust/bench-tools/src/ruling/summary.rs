@@ -51,7 +51,7 @@ pub fn parent(path: &str) -> &str {
 
 /// `sorted(root.rglob(name pattern))`: every entry whose name matches, in subdirectories too but not through
 /// symbolic links, in `PurePosixPath` order.
-fn rglob(directory: &PyPath, pattern: &str) -> Py<Vec<PyPath>> {
+pub(crate) fn rglob(directory: &PyPath, pattern: &str) -> Py<Vec<PyPath>> {
     let pattern: Vec<u32> = pattern.chars().map(u32::from).collect();
     let mut found = Vec::new();
     let mut pending = vec![directory.clone()];
@@ -643,6 +643,36 @@ pub fn unanimous(repo: &Repo, before: &Value, blind: usize) -> Py<bool> {
         }
     }
     Ok(true)
+}
+
+/// The answer at least two of three parties gave, with every answer that agrees with it: the recommender and exactly
+/// two blind answers, both independent. The recommender's answer when it is one of them.
+pub fn majority(repo: &Repo, before: &Value) -> Py<Option<(Value, Vec<Value>)>> {
+    let blind = blind_answers(&pyvalue::iterate(item(before, "answers")?)?)?;
+    if blind.len() != 2 {
+        return Ok(None);
+    }
+    let (_, first) = record::recommender(before)?;
+    let mut parties = vec![first];
+    for answer in blind {
+        if !independent(repo, &answer, before)? {
+            return Ok(None);
+        }
+        parties.push(answer);
+    }
+    for (at, answer) in parties.iter().enumerate() {
+        let agreed = outcome(answer)?;
+        let mut agreeing = Vec::new();
+        for other in &parties[at..] {
+            if outcome(other)?.eq(&agreed) {
+                agreeing.push(other.clone());
+            }
+        }
+        if agreeing.len() >= 2 {
+            return Ok(Some((answer.clone(), agreeing)));
+        }
+    }
+    Ok(None)
 }
 
 /// A contract 2 record whose first answers were all written before the question, and whose blind answers do not

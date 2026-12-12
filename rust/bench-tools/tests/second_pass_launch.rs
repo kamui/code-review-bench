@@ -243,6 +243,17 @@ impl regrade::Effects for Fake {
     fn elapsed(&self) -> f64 {
         self.time() - START
     }
+
+    fn sleep(&self, seconds: f64) {
+        *self.clock.lock().unwrap() += seconds;
+        let mut sign_in = self.sign_in.lock().unwrap();
+        if let Some(sleeps) = &mut sign_in.1 {
+            *sleeps = sleeps.saturating_sub(1);
+            if *sleeps == 0 {
+                *sign_in = (self.time() + 8.0 * 3_600.0, None);
+            }
+        }
+    }
 }
 
 impl Effects for Fake {
@@ -262,17 +273,6 @@ impl Effects for Fake {
 
     fn runtime_pin(&self) -> Result<Value, String> {
         unreachable!()
-    }
-
-    fn sleep(&self, seconds: f64) {
-        *self.clock.lock().unwrap() += seconds;
-        let mut sign_in = self.sign_in.lock().unwrap();
-        if let Some(sleeps) = &mut sign_in.1 {
-            *sleeps = sleeps.saturating_sub(1);
-            if *sleeps == 0 {
-                *sign_in = (self.time() + 8.0 * 3_600.0, None);
-            }
-        }
     }
 
     fn sign_in_expires(&self) -> Option<f64> {

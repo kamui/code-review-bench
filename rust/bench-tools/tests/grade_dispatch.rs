@@ -3,6 +3,8 @@
 //! bubblewrap, git and ripgrep for the grading tools, and the Codex and Pi sessions the real Codex and Pi clients
 //! for their local probes, so those are ignored by default and CI's grading job runs them.
 
+#[path = "behavior_contracts/packed.rs"]
+mod packed;
 #[path = "support/runtime_store.rs"]
 mod runtime_store;
 #[path = "support/stand_in.rs"]
@@ -106,7 +108,12 @@ fn base64_decode(text: &str) -> Vec<u8> {
 
 /// The `grading/pending` fixture root of the grade corpora: its initial files and its leading setup writes.
 fn fixture_files() -> Vec<(String, Vec<u8>)> {
-    let corpus = read_json(&repository().join("tools/behavior_contracts/grade-prepare.v1.json"));
+    let corpus = loads(
+        &packed::read_to_string(
+            &repository().join("tools/behavior_contracts/grade-prepare.v1.json"),
+        )
+        .unwrap(),
+    );
     let case = get(&corpus, "cases")
         .as_array()
         .unwrap()

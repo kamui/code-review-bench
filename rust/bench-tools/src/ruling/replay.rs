@@ -2,6 +2,8 @@
 //! how often the decision that stands is the answer the parties agreed on. It reads records, settles nothing
 //! and grants no authority.
 
+pub mod v4;
+
 use super::summary::Pair;
 use super::{Repo, record};
 use crate::delegation::v3::{self, Bar, Counted, Gate};

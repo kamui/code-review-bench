@@ -5,7 +5,7 @@ use crate::compare::compare_case;
 use crate::corpus::{self, Corpus, field, has, list, string};
 use crate::execute::{self, Failure, Scratch};
 use crate::normalize::{Kind, Observed};
-use crate::{b64, history, json};
+use crate::{b64, history, json, packed, packer};
 use bench_tools::pyjson::{Object, Value};
 use bench_tools::sha256::hex_digest;
 use std::collections::BTreeMap;
@@ -35,6 +35,8 @@ pub fn checks() -> Vec<(&'static str, Check)> {
         ("changed-digest", changed_digest),
         ("open-defects", open_defects),
         ("published-decisions", published_decisions),
+        ("packed-decisions", packed_decisions),
+        ("corpus-storage-refusals", corpus_storage_refusals),
         ("active-history", active_history),
         ("decision-families", decision_families),
         ("shallow-history", shallow_history),
@@ -148,7 +150,9 @@ fn get(path: &Path) -> Result<Vec<u8>, Failure> {
 }
 
 fn read_json(path: &Path) -> Result<Value, Failure> {
-    Ok(json::value(&get(path)?).map_err(|error| format!("{}: {error}", path.display()))?)
+    let text =
+        packed::read_to_string(path).map_err(|error| format!("{}: {error}", path.display()))?;
+    Ok(json::value(text.as_bytes()).map_err(|error| format!("{}: {error}", path.display()))?)
 }
 
 fn write_json(path: &Path, value: &Value) -> Result<(), Failure> {
@@ -512,9 +516,11 @@ fn removed_case(_: &Scratch) -> Result<(), Failure> {
         let name = path
             .file_name()
             .and_then(|name| name.to_str())
-            .unwrap_or_default();
+            .map_or("", packed::logical);
         if name.starts_with("usage-decisions.") && name.ends_with(".json") {
-            put(&temp.0.join(name), get(&path)?)?;
+            let text = packed::read_to_string(&contracts().join(name))
+                .map_err(|error| format!("{name}: {error}"))?;
+            put(&temp.0.join(name), text)?;
         }
     }
     let mut corpus = read_json(&contracts().join("usage.v1.json"))?;
@@ -856,6 +862,101 @@ fn non_object_root(_: &Scratch) -> Result<(), Failure> {
         )?;
     }
     Ok(())
+}
+
+/// Stores the file at `path` as `path.gz`, as `pack_behavior_contracts pack` does.
+fn pack_file(path: &Path) -> Result<(), Failure> {
+    let text = std::fs::read_to_string(path).map_err(|error| error.to_string())?;
+    put(
+        &packed::packed_path(path),
+        packer::gzip(&packer::pack(&text)?)?,
+    )?;
+    std::fs::remove_file(path).map_err(|error| error.to_string())?;
+    Ok(())
+}
+
+/// Decision versions stored as `.json.gz`, whether packed after publication or first added packed, are held to the
+/// bytes Git published.
+fn packed_decisions(_: &Scratch) -> Result<(), Failure> {
+    let temp = Temp::new()?;
+    let root = temp.0.as_path();
+    let directory = history_repo(root)?;
+    let v2 = directory.join("usage-decisions.v2.json");
+    let v3 = decision_version(&directory, 3)?;
+    let published_v3 = get(&v3)?;
+    for path in [
+        directory.join("usage-decisions.v1.json"),
+        v2.clone(),
+        v3.clone(),
+    ] {
+        pack_file(&path)?;
+    }
+    commit(
+        root,
+        "test(bench): pack the published decisions and add a packed one",
+    )?;
+    history::verify(root)?;
+    let edited = packer::gzip(&packer::pack("edited new case with no earlier record")?)?;
+    put(&packed::packed_path(&v3), &edited)?;
+    history_refused(
+        root,
+        &["published decision changed"],
+        "an edited packed latest version",
+    )?;
+    put(
+        &packed::packed_path(&v3),
+        packer::gzip(&packer::pack(&String::from_utf8_lossy(&published_v3))?)?,
+    )?;
+    history::verify(root)?;
+    put(&packed::packed_path(&v2), &edited)?;
+    history_refused(
+        root,
+        &["published decision changed"],
+        "an edited packed earlier version",
+    )?;
+    commit(root, "test(bench): commit an edit of a packed decision")?;
+    history_refused(
+        root,
+        &["published decision changed"],
+        "a committed edit of a packed version",
+    )
+}
+
+fn corpus_storage_refusals(_: &Scratch) -> Result<(), Failure> {
+    let temp = Temp::new()?;
+    let directory = temp.0.as_path();
+    let long = format!("\"{}\"", "x".repeat(200));
+    let repeated = format!("[{long},{long}]");
+    put(&directory.join("digest-vectors.json"), "[]")?;
+    crate::corpus_storage(directory)?;
+    put(&directory.join("plain.v1.json"), &repeated)?;
+    refusal(
+        crate::corpus_storage(directory),
+        &["plain.v1.json is not packed"],
+        "a plain corpus",
+    )?;
+    pack_file(&directory.join("plain.v1.json"))?;
+    crate::corpus_storage(directory)?;
+    put(&directory.join("plain.v1.json"), &repeated)?;
+    refusal(
+        crate::corpus_storage(directory),
+        &["plain.v1.json is stored both plain and packed"],
+        "a corpus stored both ways",
+    )?;
+    std::fs::remove_file(directory.join("plain.v1.json")).map_err(|error| error.to_string())?;
+    let payload = format!("{}\n\n{repeated}", packed::FORMAT);
+    put(&directory.join("plain.v1.json.gz"), packer::gzip(&payload)?)?;
+    refusal(
+        crate::corpus_storage(directory),
+        &["plain.v1.json.gz is not in canonical packed form"],
+        "a packed corpus that repeats a long string",
+    )?;
+    put(&directory.join("plain.v1.json.gz"), b"not gzip")?;
+    refusal(
+        crate::corpus_storage(directory),
+        &["plain.v1.json.gz:"],
+        "a packed corpus that is not gzip",
+    )
 }
 
 fn history_refused(root: &Path, needles: &[&str], what: &str) -> Result<(), Failure> {

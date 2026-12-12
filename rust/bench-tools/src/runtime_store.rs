@@ -14,16 +14,16 @@
 //! host and only [`BUILD_ENVIRONMENT`] passed through, and refuses what a receipt could not restore.
 //!
 //! `exec` and `resolve` take the first of: `BENCH_RUST_BENCH_TOOLS` with a matching `BENCH_RUST_BENCH_TOOLS_SHA256`,
-//! as a queue launch sets them; with `--run`, the run's `runtimes.frozen.json` pin, refusing a run that pins none;
-//! otherwise the selected version, only while its receipt's crate tree is the crate tree at `HEAD`. There is no
-//! fallback to another version, to `cargo run` or to an unreceipted `target/` build.
+//! as a queue launch sets them; with `--run`, the run's `runtimes.frozen.json` pin or its last run amendment's,
+//! refusing a run that pins none; otherwise the selected version, only while its receipt's crate tree is the crate
+//! tree at `HEAD`. There is no fallback to another version, to `cargo run` or to an unreceipted `target/` build.
 //!
 //! Exit codes: 0 done; 1 a check refused; 2 an input could not be read or a subprocess failed. Once `exec` starts
 //! the executable, the exit code is that program's.
 
 use crate::grade::runtime::{self, Checked, NAME};
 use crate::pyjson::{self, Dumps, Duplicates, Object, Value};
-use crate::{normalize_review, run_cell, sha256};
+use crate::{normalize_review, run_amendment, run_cell, sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
 use std::fs;
@@ -1256,16 +1256,12 @@ pub fn resolve(store: &Path, checkout: &Path, run: Option<&Path>) -> R<PathBuf> 
     Ok(found.executable)
 }
 
-/// A run's own operation runs its `runtimes.frozen.json` pin, checked as a queue checks it, and never the selection.
-/// A run that pins none was frozen for the Python implementation, so it is refused with the commit to run it from.
+/// A run's own operation runs its `runtimes.frozen.json` pin, or its last run amendment's, checked as a queue checks
+/// it, and never the selection. A run that pins none was frozen for the Python implementation, so it is refused with
+/// the commit to run it from.
 fn for_run(store: &Path, run: &Path) -> R<PathBuf> {
-    let frozen = run.join("runtimes.frozen.json");
-    let pins = if frozen.is_file() {
-        read_json(&frozen)?
-    } else {
-        Value::Null
-    };
-    let Some(pin) = field(&pins, &[NAME]) else {
+    let amended = run_amendment::read(run).map_err(Failure::Refused)?;
+    let Some(pin) = amended.pin() else {
         let manifest = run.join("manifest.json");
         let commit = if manifest.is_file() {
             read_json(&manifest)

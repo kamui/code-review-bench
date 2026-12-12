@@ -39,14 +39,21 @@ struct Script {
     map_code: i32,
     blocked: HashSet<String>,
     meters_after_prepare: Option<Result<f64, String>>,
-    preflight_code: i32,
+    preflight_failure: Option<(&'static str, i32)>,
     version: &'static str,
     /// When the stored Claude sign-in expires, in milliseconds since 1970.
     expires: Option<f64>,
+    meter_delay: f64,
     /// The cache-replacement manifest digest prepare pins, in place of the digest of the manifest it was given.
     prepared_manifest: Option<&'static str>,
     /// After this step runs, overwrite the file with these contents.
     rewrite_after: Option<(&'static str, PathBuf, &'static str)>,
+    /// Targets whose next sessions exit 1 with this output and no verdicts, and how many of them do.
+    session_errors: HashMap<String, (usize, &'static str)>,
+    /// After this many sleeps, the stored Claude sign-in expires at this moment instead.
+    renewed_after: Option<(usize, f64)>,
+    /// How long each session lasts.
+    hold: Duration,
 }
 
 impl Default for Script {
@@ -63,11 +70,15 @@ impl Default for Script {
             map_code: 0,
             blocked: HashSet::new(),
             meters_after_prepare: None,
-            preflight_code: 0,
+            preflight_failure: None,
             version: "1.2.3",
             expires: None,
+            meter_delay: 0.0,
             prepared_manifest: None,
             rewrite_after: None,
+            session_errors: HashMap::new(),
+            renewed_after: None,
+            hold: Duration::ZERO,
         }
     }
 }
@@ -80,9 +91,15 @@ struct Fake {
     reads: AtomicUsize,
     clock: Mutex<f64>,
     together: usize,
+    preflight_together: usize,
+    preflights: Condvar,
     running: Mutex<usize>,
     joined: Condvar,
     codex: bool,
+    /// The steps running now, and every pair of steps that ran at once and the most of each step at once.
+    steps: Mutex<HashMap<String, usize>>,
+    overlapped: Mutex<HashSet<(String, String)>>,
+    peaks: Mutex<HashMap<String, usize>>,
 }
 
 impl Fake {
@@ -178,9 +195,19 @@ impl Fake {
                 .unwrap();
             drop(running);
         }
-        let script = self.script.lock().unwrap();
+        let hold = self.script.lock().unwrap().hold;
+        std::thread::sleep(hold);
+        let mut script = self.script.lock().unwrap();
         *self.clock.lock().unwrap() += script.tick;
-        let code = script.failing.get(&target).copied().unwrap_or(0);
+        let mut code = script.failing.get(&target).copied().unwrap_or(0);
+        let mut verdicts = true;
+        if let Some((left, output)) = script.session_errors.get_mut(&target)
+            && *left > 0
+        {
+            *left -= 1;
+            write(&work.join("stdout.txt"), output);
+            (code, verdicts) = (1, false);
+        }
         if !script.receiptless.contains(&target) {
             std::fs::create_dir_all(work.join("home")).unwrap();
             let session = if script.shared_session {
@@ -191,7 +218,7 @@ impl Fake {
             write(
                 &work.join("dispatch.json"),
                 &format!(
-                    r#"{{"exit_code": {code}, "verdicts_present": true, "audit_violations": [],
+                    r#"{{"exit_code": {code}, "verdicts_present": {verdicts}, "audit_violations": [],
                         "usage": {{"high": {}}}, "session_id": "{session}", "models_observed": ["m"]}}"#,
                     script.cost
                 ),
@@ -246,9 +273,54 @@ impl Effects for Fake {
             .collect();
         self.calls.lock().unwrap().push(args.clone());
         assert_eq!(args[0], "grade");
+        let step = if args[1] == "map-empty" {
+            "map".to_string()
+        } else {
+            args[1].clone()
+        };
+        {
+            let mut steps = self.steps.lock().unwrap();
+            let mut overlapped = self.overlapped.lock().unwrap();
+            for (other, count) in steps.iter() {
+                if *count > 0 {
+                    overlapped.insert((step.clone(), other.clone()));
+                    overlapped.insert((other.clone(), step.clone()));
+                }
+            }
+            let count = steps.entry(step.clone()).or_default();
+            *count += 1;
+            let mut peaks = self.peaks.lock().unwrap();
+            let peak = peaks.entry(step.clone()).or_default();
+            *peak = (*peak).max(*count);
+        }
         let code = match args[1].as_str() {
-            "preflight" => Ok(self.script.lock().unwrap().preflight_code),
+            "preflight" => {
+                self.preflights.notify_all();
+                let (peaks, _) = self
+                    .preflights
+                    .wait_timeout_while(
+                        self.peaks.lock().unwrap(),
+                        Duration::from_secs(5),
+                        |peaks| peaks["preflight"] < self.preflight_together,
+                    )
+                    .unwrap();
+                drop(peaks);
+                let failure = self.script.lock().unwrap().preflight_failure;
+                Ok(failure
+                    .filter(|(target, _)| args.windows(2).any(|pair| pair == ["--target", *target]))
+                    .map_or(0, |(_, code)| code))
+            }
             "prepare" => self.prepare(&args),
+            "prepare-empty" => {
+                let code = self.prepare(&args);
+                let at = args.iter().position(|arg| arg == "--work").unwrap();
+                write(
+                    &Path::new(&args[at + 1]).join("verdicts.json"),
+                    &crate::grade::empty_verdicts(std::iter::empty()),
+                );
+                code
+            }
+            "map-empty" => Ok(self.script.lock().unwrap().map_code),
             "dispatch" => self.dispatch(&args),
             "map" => {
                 let code = self.script.lock().unwrap().map_code;
@@ -274,6 +346,7 @@ impl Effects for Fake {
         {
             write(path, contents);
         }
+        *self.steps.lock().unwrap().get_mut(&step).unwrap() -= 1;
         code
     }
 
@@ -285,11 +358,14 @@ impl Effects for Fake {
         assert!(path.to_string_lossy().contains("client-bin"));
         self.reads.fetch_add(1, Ordering::SeqCst);
         let script = self.script.lock().unwrap();
+        *self.clock.lock().unwrap() += script.meter_delay;
         match script.usage.clone() {
             Ok(percent) => Ok(self.reading(percent, script.expires)),
             Err(message) => Err(Unreadable {
                 message,
                 sign_in: false,
+                transient: false,
+                rejected_expiry: None,
             }),
         }
     }
@@ -307,7 +383,22 @@ impl Effects for Fake {
     }
 
     fn elapsed(&self) -> f64 {
-        0.0
+        self.now() - 1_000_000.0
+    }
+
+    fn sleep(&self, seconds: f64) {
+        *self.clock.lock().unwrap() += seconds;
+        let mut script = self.script.lock().unwrap();
+        if let Some(("sleep", path, contents)) = &script.rewrite_after {
+            write(path, contents);
+        }
+        if let Some((sleeps, expires)) = &mut script.renewed_after {
+            *sleeps = sleeps.saturating_sub(1);
+            if *sleeps == 0 {
+                script.expires = Some(*expires);
+                script.renewed_after = None;
+            }
+        }
     }
 }
 
@@ -341,7 +432,15 @@ impl Bench {
         let mut order = Vec::new();
         let mut rows = Vec::new();
         for target in targets {
-            write(&root.join(format!("reviews/{target}.md")), target);
+            let notes = if *target == "residual" {
+                r#"["unparsed text"]"#
+            } else {
+                "[]"
+            };
+            write(
+                &root.join(format!("reviews/{target}.md")),
+                &format!(r#"{{"parse_status":"empty","items":[],"parse_notes":{notes}}}"#),
+            );
             write(&root.join(format!("records/{target}.json")), "{}");
             reviews.push(format!(
                 r#"{{"run": "{RUN}", "target": "{target}", "items": 10, "review": {}, "record": {}}}"#,
@@ -394,9 +493,14 @@ impl Bench {
                 reads: AtomicUsize::new(0),
                 clock: Mutex::new(1_000_000.0),
                 together: 1,
+                preflight_together: 1,
+                preflights: Condvar::new(),
                 running: Mutex::new(0),
                 joined: Condvar::new(),
                 codex,
+                steps: Mutex::new(HashMap::new()),
+                overlapped: Mutex::new(HashSet::new()),
+                peaks: Mutex::new(HashMap::new()),
             },
             root,
         }
@@ -603,6 +707,18 @@ fn maps_every_batch_within_its_reservation() {
         );
     }
     assert!(!dispatch.contains(&"--allow-unbounded".to_string()));
+    let cache = bench.directory.join("client-probe");
+    assert!(
+        preflight[0]
+            .windows(2)
+            .any(|pair| pair[0] == "--probe-cache" && Path::new(&pair[1]) == cache)
+    );
+    assert!(
+        dispatch
+            .windows(2)
+            .any(|found| found[0] == "--probe-cache" && Path::new(&found[1]) == cache),
+        "the queue's probe cache in {dispatch:?}"
+    );
     assert_eq!(bench.fake.calls("map").len(), 3);
 }
 
@@ -687,6 +803,16 @@ fn a_reading_serves_five_minutes_of_launches() {
     bench.script().tick = 301.0;
     assert_eq!(bench.run(), Ok(0));
     assert_eq!(bench.fake.reads.load(Ordering::SeqCst), 3);
+}
+
+#[test]
+fn meter_retries_can_take_a_sign_in_inside_its_buffer() {
+    let bench = Bench::new(&["t1"], CLAUDE);
+    bench.script().expires = Some((bench.fake.now() + 1900.0) * 1000.0);
+    bench.script().meter_delay = 155.0;
+    assert_eq!(bench.run(), Ok(4));
+    assert!(reason(&bench).contains("sign-in"));
+    assert_eq!(bench.dispatched(), [] as [String; 0]);
 }
 
 #[test]
@@ -972,6 +1098,59 @@ fn the_limit_stops_after_that_many_mapped_batches() {
 }
 
 #[test]
+fn preflight_splits_one_run_and_finishes_before_any_preparation() {
+    let mut bench = Bench::with(&["t1", "t2", "t3", "t4", "t5", "empty"], CLAUDE, |plan| {
+        reviewed(plan, &[("empty", "0", "empty", "admitted")]);
+    });
+    bench.fake.preflight_together = 2;
+    assert_eq!(bench.run_with(None, 2, None), Ok(0));
+    let calls = bench.fake.calls("preflight");
+    assert_eq!(calls.len(), 2);
+    assert_eq!(bench.fake.peaks.lock().unwrap()["preflight"], 2);
+    let mut targets = Vec::new();
+    for call in &calls {
+        targets.extend(
+            call.windows(2)
+                .filter(|pair| pair[0] == "--target")
+                .map(|pair| pair[1].as_str()),
+        );
+    }
+    targets.sort_unstable();
+    assert_eq!(targets, ["t1", "t2", "t3", "t4", "t5"]);
+    for arg in ["--work-root", "--key-root"] {
+        assert_ne!(argument(&calls[0], arg), argument(&calls[1], arg));
+    }
+    assert_eq!(
+        argument(&calls[0], "--probe-cache"),
+        argument(&calls[1], "--probe-cache")
+    );
+    let overlaps = bench.fake.overlapped.lock().unwrap();
+    for step in ["prepare", "prepare-empty", "dispatch", "map"] {
+        assert!(!overlaps.contains(&("preflight".into(), step.into())));
+    }
+    let status = bench.status();
+    let invocation = &list(&status, "invocations").unwrap()[0];
+    assert!(field(invocation, "preflightSeconds").is_ok());
+}
+
+#[test]
+fn parallel_preflight_failure_keeps_logs_and_reserves_nothing() {
+    let mut bench = Bench::new(&["t1", "t2", "t3", "t4", "t5", "t6", "t7", "t8"], CLAUDE);
+    bench.fake.preflight_together = 4;
+    bench.script().preflight_failure = Some(("t7", 5));
+    assert_eq!(bench.run_with(None, 8, None), Ok(5));
+    assert_eq!(bench.fake.peaks.lock().unwrap()["preflight"], 4);
+    assert_eq!(bench.fake.steps.lock().unwrap()["preflight"], 0);
+    assert_eq!(bench.fake.calls("prepare").len(), 0);
+    assert_eq!(bench.dispatched().len(), 0);
+    assert_eq!(bench.reservations().len(), 0);
+    let logs = bench.directory.join("preflight");
+    assert_eq!(std::fs::read_dir(&logs).unwrap().count(), 4);
+    assert_eq!(bench.run_with(None, 4, None), Ok(5));
+    assert_eq!(std::fs::read_dir(&logs).unwrap().count(), 8);
+}
+
+#[test]
 fn workers_dispatch_together_and_each_batch_once() {
     let mut bench = Bench::new(&["t1", "t2", "t3", "t4"], CLAUDE);
     bench.fake.together = 2;
@@ -1004,7 +1183,7 @@ fn a_session_shared_by_two_batches_stops_the_queue() {
 #[test]
 fn failing_steps_stop_the_queue() {
     let bench = Bench::new(&["t1"], CLAUDE);
-    bench.script().preflight_code = 5;
+    bench.script().preflight_failure = Some(("t1", 5));
     assert_eq!(bench.run(), Ok(5));
     assert_eq!(reason(&bench), format!("Queue preflight failed for {RUN}"));
     assert_eq!(bench.fake.calls("prepare"), [] as [Vec<String>; 0]);
@@ -1404,4 +1583,495 @@ fn a_manifest_changed_during_preparation_reserves_nothing() {
         "{}",
         reason(&bench)
     );
+}
+
+const OVERLOADED: &str =
+    "API Error: 529 {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\"}}";
+
+fn spent(bench: &Bench) -> Usd {
+    Usd::of(field(&bench.status(), "spentUpperUsd").unwrap()).unwrap()
+}
+
+/// Set the planned review of each target to `items`, `parseStatus` and admission `state`.
+fn reviewed(object: &mut Object, reviews: &[(&str, &str, &str, &str)]) {
+    let Some(Value::Array(planned)) = object.get_mut("reviews") else {
+        panic!("the plan lists reviews");
+    };
+    for row in planned.iter_mut() {
+        let Value::Object(row) = row else {
+            panic!("a planned review is an object");
+        };
+        let target = row
+            .get("target")
+            .and_then(Value::as_str)
+            .unwrap()
+            .to_string();
+        if let Some((_, items, parsed, state)) = reviews.iter().find(|(name, ..)| *name == target) {
+            row.insert("items".into(), json(items));
+            row.insert("parseStatus".into(), string(*parsed));
+            row.insert(
+                "admission".into(),
+                json(&format!(r#"{{"state": "{state}"}}"#)),
+            );
+        }
+    }
+}
+
+#[test]
+fn an_empty_batch_is_mapped_with_no_reservation_or_session() {
+    let bench = Bench::with(&["t1", "t2", "t3"], CLAUDE, |plan| {
+        reviewed(
+            plan,
+            &[
+                ("t1", "0", "empty", "admitted"),
+                ("t2", "0", "parsed", "admitted"),
+            ],
+        );
+    });
+    assert_eq!(bench.run(), Ok(0));
+    assert_eq!(
+        bench.rows(),
+        states(&[("t1", "mapped"), ("t2", "mapped"), ("t3", "mapped")])
+    );
+    assert_eq!(bench.dispatched(), ["t3"]);
+    assert_eq!(bench.fake.peaks.lock().unwrap()["map"], 1);
+    assert_eq!(bench.fake.calls("prepare-empty").len(), 2);
+    assert_eq!(bench.fake.calls("prepare").len(), 1);
+    assert_eq!(bench.fake.calls("map-empty").len(), 2);
+    assert_eq!(bench.fake.calls("map").len(), 1);
+    for target in ["t1", "t2"] {
+        assert!(!exists(&bench.attempt(target, 1).join("reservation.json")).unwrap());
+    }
+    assert_eq!(bench.reservations().len(), 1);
+    let status = bench.status();
+    for row in list(&status, "batches").unwrap() {
+        let empty = text(row, "target").unwrap() != "t3";
+        assert_eq!(
+            optional(row, "assessor").and_then(Value::as_str),
+            empty.then_some("deterministic-empty")
+        );
+        assert_eq!(optional(row, "sessionId").is_none(), empty);
+        let receipt = checked(&bench.root, field(row, "evidence").unwrap()).unwrap();
+        assert!(exists(&receipt).unwrap());
+    }
+}
+
+#[test]
+fn a_review_not_admitted_or_parsed_or_with_items_goes_to_a_grader() {
+    let bench = Bench::with(&["t1", "t2", "t3", "residual"], CLAUDE, |plan| {
+        reviewed(
+            plan,
+            &[
+                ("t1", "0", "empty", "excluded"),
+                ("t2", "0", "unresolved", "admitted"),
+                ("t3", "1", "parsed", "admitted"),
+                ("residual", "0", "empty", "admitted"),
+            ],
+        );
+    });
+    assert_eq!(bench.run(), Ok(0));
+    assert_eq!(bench.dispatched(), ["t1", "t2", "t3", "residual"]);
+    assert_eq!(bench.fake.calls("prepare-empty").len(), 0);
+    assert_eq!(bench.fake.calls("map-empty").len(), 0);
+}
+
+#[test]
+fn an_empty_queue_needs_no_client_probe_or_quota() {
+    let bench = Bench::with(&["t1"], CLAUDE, |plan| {
+        reviewed(plan, &[("t1", "0", "empty", "admitted")]);
+    });
+    bench.script().usage = Err("no stored sign-in".into());
+    assert_eq!(bench.run(), Ok(0));
+    assert_eq!(bench.fake.calls("preflight"), [] as [Vec<String>; 0]);
+    assert_eq!(bench.fake.calls("map-empty").len(), 1);
+    assert_eq!(bench.run(), Ok(0));
+    assert_eq!(bench.fake.calls("map-empty").len(), 1);
+}
+
+#[test]
+fn a_failed_empty_mapping_stops_the_queue() {
+    let bench = Bench::with(&["t1", "t2"], CLAUDE, |plan| {
+        reviewed(plan, &[("t1", "0", "empty", "admitted")]);
+    });
+    bench.script().map_code = 1;
+    assert_eq!(bench.run(), Ok(1));
+    assert_eq!(
+        bench.rows(),
+        states(&[("t1", "mapping-failed"), ("t2", "pending")])
+    );
+    assert_eq!(bench.dispatched(), Vec::<String>::new());
+    assert_eq!(bench.reservations(), Vec::<PathBuf>::new());
+}
+
+#[test]
+fn four_workers_prepare_dispatch_and_archive_at_once_with_one_mapper() {
+    let targets = ["t1", "t2", "t3", "t4", "t5", "t6", "t7", "t8"];
+    let mut bench = Bench::new(&targets, CLAUDE);
+    bench.fake.together = 4;
+    bench.script().hold = Duration::from_millis(200);
+    assert_eq!(bench.run_with(None, 4, None), Ok(0));
+    assert_eq!(state(&bench), "mapped");
+    let status = bench.status();
+    let invocation = &list(&status, "invocations").unwrap()[0];
+    assert_eq!(dumps(field(invocation, "peakActive").unwrap()), "4");
+    let overlapped = bench.fake.overlapped.lock().unwrap().clone();
+    assert!(overlapped.contains(&("prepare".into(), "dispatch".into())));
+    assert!(!overlapped.contains(&("map".into(), "map".into())));
+    assert_eq!(bench.fake.peaks.lock().unwrap()["map"], 1);
+    assert!(bench.fake.peaks.lock().unwrap()["prepare"] <= BACKGROUND_STEPS);
+    assert_eq!(bench.fake.calls("prepare").len(), targets.len());
+    assert_eq!(bench.fake.calls("map").len(), targets.len());
+    for row in list(&status, "batches").unwrap() {
+        assert_eq!(text(row, "state").unwrap(), "mapped");
+        let receipt = checked(&bench.root, field(row, "evidence").unwrap()).unwrap();
+        let evidence = read_json(&receipt).unwrap();
+        checked(&bench.root, field(&evidence, "archive").unwrap()).unwrap();
+        assert!(receipt.starts_with(bench.root.join("queue/archives/r1")));
+    }
+    assert_eq!(spent(&bench), usd("8"));
+}
+
+#[test]
+fn an_overloaded_session_gets_its_next_attempt_and_keeps_its_charge() {
+    let bench = Bench::new(&["t1", "t2", "t3"], CLAUDE);
+    bench
+        .script()
+        .session_errors
+        .insert("t2".into(), (1, OVERLOADED));
+    assert_eq!(bench.run(), Ok(0));
+    assert_eq!(
+        bench.rows(),
+        states(&[("t1", "mapped"), ("t2", "mapped"), ("t3", "mapped")])
+    );
+    assert_eq!(bench.dispatched(), ["t1", "t2", "t3", "t2"]);
+    let first = bench.attempt("t2", 1);
+    let disposition = read_json(&first.join("disposition.json")).unwrap();
+    assert_eq!(text(&disposition, "decision").unwrap(), "retry");
+    assert_eq!(text(&disposition, "kind").unwrap(), "overloaded");
+    assert!(
+        text(&disposition, "evidence")
+            .unwrap()
+            .contains("API Error: 529")
+    );
+    assert!(first.join("reservation.json").is_file());
+    assert!(first.join("work/dispatch.json").is_file());
+    let status = bench.status();
+    let row = &list(&status, "batches").unwrap()[1];
+    assert_eq!(
+        text(row, "workspace").unwrap(),
+        "queue/q/batches/r1/t2/attempt-2"
+    );
+    assert_eq!(spent(&bench), usd("4"));
+    assert_eq!(bench.fake.calls("map").len(), 3);
+}
+
+#[test]
+fn a_failure_not_known_to_pass_still_stops_the_queue() {
+    for output in [
+        "validation failed: duplicate group g1 has conflicting verdicts",
+        "",
+    ] {
+        let bench = Bench::new(&["t1", "t2"], CLAUDE);
+        bench
+            .script()
+            .session_errors
+            .insert("t1".into(), (1, output));
+        assert_eq!(bench.run(), Ok(1));
+        assert_eq!(
+            reason(&bench),
+            format!(
+                "Paid attempt requires investigation: {}",
+                bench.attempt("t1", 1).display()
+            )
+        );
+        assert_eq!(
+            bench.rows(),
+            states(&[("t1", "dispatch-failed"), ("t2", "pending")])
+        );
+        assert!(!bench.attempt("t1", 1).join("disposition.json").exists());
+        assert!(!bench.attempt("t1", 2).exists());
+    }
+}
+
+#[test]
+fn retries_stop_at_the_batch_and_queue_limits_and_survive_a_restart() {
+    let bench = Bench::new(&["t1", "t2"], CLAUDE);
+    bench
+        .script()
+        .session_errors
+        .insert("t1".into(), (2, OVERLOADED));
+    assert_eq!(bench.run(), Ok(1));
+    assert_eq!(
+        reason(&bench),
+        format!(
+            "Paid attempt requires investigation: {}",
+            bench.attempt("t1", 2).display()
+        )
+    );
+    assert!(bench.attempt("t1", 1).join("disposition.json").is_file());
+    assert!(!bench.attempt("t1", 2).join("disposition.json").exists());
+    assert_eq!(spent(&bench), usd("3"));
+    assert_eq!(bench.run(), Ok(1));
+    assert_eq!(bench.dispatched(), ["t1", "t2", "t1"]);
+
+    let bench = Bench::new(
+        &["t1", "t2", "t3"],
+        &format!(r#""maxTransientRetries": 1, {CLAUDE}"#),
+    );
+    for target in ["t1", "t2"] {
+        bench
+            .script()
+            .session_errors
+            .insert(target.into(), (1, OVERLOADED));
+    }
+    assert_eq!(bench.run(), Ok(1));
+    assert_eq!(
+        bench.rows(),
+        states(&[
+            ("t1", "pending"),
+            ("t2", "dispatch-failed"),
+            ("t3", "pending")
+        ])
+    );
+    assert!(bench.attempt("t1", 2).is_dir());
+    assert!(!bench.attempt("t2", 2).exists());
+
+    let bench = Bench::new(&["t1"], CLAUDE);
+    bench
+        .script()
+        .session_errors
+        .insert("t1".into(), (1, OVERLOADED));
+    bench.script().lost.insert("t1".into());
+    assert_eq!(bench.run(), Ok(2));
+    assert!(!bench.attempt("t1", 2).exists());
+    bench.script().lost.clear();
+    assert_eq!(bench.run(), Ok(0));
+    assert_eq!(bench.rows(), states(&[("t1", "mapped")]));
+    assert_eq!(bench.dispatched(), ["t1", "t1"]);
+    assert!(bench.attempt("t1", 1).join("disposition.json").is_file());
+}
+
+#[test]
+fn four_workers_cannot_spend_the_headroom_on_a_transient_retry() {
+    let mut bench = Bench::new(&["t1", "t2", "t3", "t4", "t5"], &CLAUDE.replace("20", "16"));
+    bench.fake.together = 4;
+    {
+        let mut script = bench.script();
+        script.cost = "3.0";
+        script.session_errors.insert("t1".into(), (1, OVERLOADED));
+    }
+    assert_eq!(bench.run_with(None, 4, None), Ok(3));
+    assert_eq!(state(&bench), "budget-stopped");
+    assert_eq!(bench.fake.peaks.lock().unwrap()["dispatch"], 4);
+    assert_eq!(bench.reservations().len(), 5);
+    assert_eq!(spent(&bench), usd("15"));
+    assert!(bench.attempt("t1", 1).join("work/dispatch.json").is_file());
+    assert!(!bench.attempt("t1", 2).join("reservation.json").exists());
+    assert_eq!(bench.fake.calls("map").len(), 4);
+    assert_eq!(bench.run_with(None, 4, None), Ok(3));
+    assert_eq!(bench.dispatched().len(), 5);
+}
+
+#[test]
+fn retries_stay_within_the_cap_and_the_quota() {
+    let bench = Bench::new(&["t1", "t2"], &CLAUDE.replace("20", "7"));
+    {
+        let mut script = bench.script();
+        script.cost = "3.0";
+        script.session_errors.insert("t1".into(), (1, OVERLOADED));
+    }
+    assert_eq!(bench.run(), Ok(3));
+    assert_eq!(state(&bench), "budget-stopped");
+    assert_eq!(bench.rows(), states(&[("t1", "pending"), ("t2", "mapped")]));
+    assert_eq!(bench.dispatched(), ["t1", "t2"]);
+    assert_eq!(spent(&bench), usd("6"));
+    assert!(bench.attempt("t1", 2).is_dir());
+    assert!(!bench.attempt("t1", 2).join("reservation.json").exists());
+
+    let bench = Bench::new(&["t1", "t2"], CLAUDE);
+    {
+        let mut script = bench.script();
+        script
+            .session_errors
+            .insert("t1".into(), (1, "Claude AI usage limit reached|1765000000"));
+        script.raise_after = Some(("t1".into(), 96.0));
+    }
+    assert_eq!(bench.run(), Ok(4));
+    assert_eq!(state(&bench), QUOTA_STOPPED);
+    assert_eq!(
+        text(
+            &read_json(&bench.attempt("t1", 1).join("disposition.json")).unwrap(),
+            "kind"
+        )
+        .unwrap(),
+        "usage-limit"
+    );
+    assert_eq!(bench.dispatched(), ["t1"]);
+    assert!(!bench.attempt("t1", 2).join("reservation.json").exists());
+    bench.script().usage = Ok(10.0);
+    assert_eq!(bench.run(), Ok(0));
+    assert_eq!(bench.dispatched(), ["t1", "t1", "t2"]);
+}
+
+#[test]
+fn launches_wait_for_a_renewed_sign_in_when_the_authorization_allows() {
+    let bench = Bench::new(&["t1"], &format!(r#""signInWaitSeconds": 3600, {CLAUDE}"#));
+    let soon = (bench.fake.now() + 60.0) * 1000.0;
+    {
+        let mut script = bench.script();
+        script.expires = Some(soon);
+        script.renewed_after = Some((2, soon + 36_000_000.0));
+    }
+    assert_eq!(bench.run(), Ok(0));
+    assert_eq!(bench.rows(), states(&[("t1", "mapped")]));
+    assert_eq!(bench.fake.now(), 1_000_000.0 + 2.0 * SIGN_IN_POLL_SECONDS);
+
+    let bench = Bench::new(&["t1"], &format!(r#""signInWaitSeconds": 600, {CLAUDE}"#));
+    bench.script().expires = Some((bench.fake.now() + 60.0) * 1000.0);
+    assert_eq!(bench.run(), Ok(4));
+    assert_eq!(
+        reason(&bench),
+        "the stored Claude sign-in expires within half an hour; renew it while no grading session runs"
+    );
+    assert!(bench.fake.calls.lock().unwrap().is_empty());
+
+    let bench = Bench::new(&["t1"], &format!(r#""signInWaitSeconds": 3600, {CLAUDE}"#));
+    {
+        let mut script = bench.script();
+        script.usage = Ok(96.0);
+        script.expires = Some((bench.fake.now() + 60.0) * 1000.0);
+    }
+    assert_eq!(bench.run(), Ok(4));
+    assert_eq!(reason(&bench), "Claude usage reached the quota stop");
+    assert_eq!(bench.fake.now(), 1_000_000.0);
+}
+
+#[test]
+fn a_failed_archive_fails_the_run_and_a_restart_archives_the_mapped_batch() {
+    let bench = Bench::new(&["t1"], CLAUDE);
+    let leftover = bench
+        .root
+        .join("queue/archives/r1/t1/attempt-1/evidence.tar.gz");
+    write(&leftover, "left by an interrupted archive");
+    assert_eq!(bench.run(), Ok(2));
+    assert_eq!(state(&bench), "failed");
+    assert!(
+        reason(&bench).starts_with(&format!("{RUN}/t1: archiving ")),
+        "{}",
+        reason(&bench)
+    );
+    assert_eq!(bench.rows(), states(&[("t1", "mapped")]));
+    assert!(optional(&list(&bench.status(), "batches").unwrap()[0], "evidence").is_none());
+    std::fs::remove_file(&leftover).unwrap();
+    assert_eq!(bench.run(), Ok(0));
+    let status = bench.status();
+    let receipt = checked(
+        &bench.root,
+        field(&list(&status, "batches").unwrap()[0], "evidence").unwrap(),
+    );
+    assert!(receipt.is_ok());
+    assert_eq!(bench.dispatched(), ["t1"]);
+}
+
+#[test]
+fn a_disposition_other_than_a_retry_is_not_taken_for_one() {
+    let bench = Bench::new(&["t1"], CLAUDE);
+    {
+        let mut script = bench.script();
+        script.session_errors.insert("t1".into(), (1, OVERLOADED));
+        script.lost.insert("t1".into());
+    }
+    assert_eq!(bench.run(), Ok(2));
+    write(
+        &bench.attempt("t1", 1).join("disposition.json"),
+        r#"{"decision": "investigate", "by": "a person"}"#,
+    );
+    bench.script().lost.clear();
+    assert_eq!(bench.run(), Ok(1));
+    assert_eq!(bench.rows(), states(&[("t1", "dispatch-failed")]));
+    assert!(!bench.attempt("t1", 2).exists());
+}
+
+#[test]
+fn a_blocked_archive_is_recovered_before_the_replacement_runs() {
+    let bench = Bench::new(&["t1"], CLAUDE);
+    let archives = bench.root.join("queue/archives/r1/t1");
+    let leftover = archives.join("attempt-1/evidence.tar.gz");
+    write(&leftover, "interrupted");
+    bench.script().blocked.insert("t1".into());
+    assert_eq!(bench.run(), Ok(2));
+    bench.script().blocked.clear();
+    std::fs::create_dir_all(bench.attempt("t1", 2)).unwrap();
+    assert_eq!(bench.run(), Ok(2));
+    assert_eq!(bench.dispatched(), ["t1"]);
+    std::fs::remove_file(leftover).unwrap();
+    assert_eq!(bench.run(), Ok(0));
+    assert_eq!(bench.dispatched(), ["t1", "t1"]);
+    for number in [1, 2] {
+        let receipt = read_json(&archives.join(format!("attempt-{number}/evidence.json"))).unwrap();
+        checked(&bench.root, field(&receipt, "archive").unwrap()).unwrap();
+    }
+}
+
+#[test]
+fn a_changed_authorization_during_sign_in_prevents_reservation() {
+    let bench = Bench::new(&["t1"], &format!(r#""signInWaitSeconds": 3600, {CLAUDE}"#));
+    let now = bench.fake.now();
+    {
+        let mut script = bench.script();
+        script.expires = Some((now + 1900.0) * 1000.0);
+        script.meters_after_prepare = Some(Ok(10.0));
+        script.renewed_after = Some((1, (now + 36000.0) * 1000.0));
+        script.rewrite_after = Some(("sleep", bench.root.join("authorization.json"), "{}"));
+    }
+    assert_eq!(bench.run(), Ok(2));
+    assert!(reason(&bench).contains("authorization changed before reservation"));
+    assert_eq!(bench.reservations(), [] as [PathBuf; 0]);
+    assert_eq!(bench.dispatched(), [] as [String; 0]);
+}
+
+#[test]
+fn a_short_sign_in_wait_stops_at_the_deadline_even_if_renewed() {
+    let bench = Bench::new(&["t1"], &format!(r#""signInWaitSeconds": 60, {CLAUDE}"#));
+    let now = bench.fake.now();
+    {
+        let mut script = bench.script();
+        script.expires = Some((now + 60.0) * 1000.0);
+        script.renewed_after = Some((1, (now + 36000.0) * 1000.0));
+    }
+    assert_eq!(bench.run(), Ok(4));
+    assert_eq!(bench.fake.now() - now, 60.0);
+    assert_eq!(bench.reservations(), [] as [PathBuf; 0]);
+    assert_eq!(bench.dispatched(), [] as [String; 0]);
+}
+
+#[test]
+fn mixed_provisioning_uses_one_ledger_and_checks_only_the_selected_replacements() {
+    let bench = Bench::new(&["t1", "t2"], CLAUDE);
+    bench.replace_cache(None);
+    let path = bench.root.join("authorization.json");
+    let mut auth = read_json(&path).unwrap();
+    let Value::Object(fields) = &mut auth else {
+        unreachable!()
+    };
+    fields.insert("plainCacheTargets".into(), json(r#"["t3"]"#));
+    write(&path, &dumps(&auth));
+    assert!(bench.run().unwrap_err().contains("unknown or repeated"));
+    let Value::Object(fields) = &mut auth else {
+        unreachable!()
+    };
+    fields.insert("plainCacheTargets".into(), json(r#"["t2"]"#));
+    write(&path, &dumps(&auth));
+    assert_eq!(bench.run(), Ok(0));
+    for step in ["preflight", "prepare"] {
+        let calls = bench.fake.calls(step);
+        assert_eq!(calls.len(), 2);
+        for call in calls {
+            assert_eq!(
+                call.iter().any(|arg| arg == "--cache-replacements"),
+                argument(&call, "--target") == "t1"
+            );
+        }
+    }
+    assert_eq!(bench.reservations().len(), 2);
 }

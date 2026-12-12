@@ -1,6 +1,8 @@
 #[allow(dead_code, reason = "only decode is used here")]
 #[path = "behavior_contracts/b64.rs"]
 mod b64;
+#[path = "behavior_contracts/packed.rs"]
+mod packed;
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -37,7 +39,7 @@ fn reference_case(root: &Path, edit: impl Fn(&str, Vec<u8>) -> Vec<u8>) -> Vec<S
     let contracts = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../tools/behavior_contracts/build-packet.v1.json");
     let corpus = pyjson::loads(
-        &std::fs::read_to_string(contracts).unwrap(),
+        &packed::read_to_string(&contracts).unwrap(),
         Duplicates::Refuse,
     )
     .unwrap();

@@ -32,8 +32,9 @@
 //! written last and replaced in one step, so its presence means a finished filing.
 //!
 //! Exit codes: 0 filed; 1 the record does not validate, one line per violation on stdout; 2 the run's
-//! `runtimes.frozen.json` does not pin this bench-tools (checked before anything is written), an input is missing
-//! or unreadable, the dispatch neither ended nor has a verified interruption record, or a helper failed.
+//! `runtimes.frozen.json`, or its last run amendment, does not pin this bench-tools (checked before anything is
+//! written), an input is missing or unreadable, the dispatch neither ended nor has a verified interruption record, or
+//! a helper failed.
 
 use crate::evidence::{self, transcripts};
 use crate::native_artifacts;
@@ -45,11 +46,12 @@ use crate::pyjson::{self, Dumps, Duplicates, Object, Value};
 use crate::pytext::{self, PyPath};
 use crate::redaction;
 use crate::review_isolation;
+use crate::run_amendment;
 use crate::schema::Validator;
 use crate::sha256;
 use crate::step_models;
 use crate::usage;
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::fmt::Write as _;
 use std::fs::{self, FileTimes, OpenOptions};
 use std::io::Write as _;
@@ -1189,6 +1191,7 @@ fn codex_responses(paths: &[String]) -> Result<Vec<Value>> {
 enum Harness {
     Claude,
     Codex,
+    Antigravity,
 }
 
 impl Harness {
@@ -1196,8 +1199,99 @@ impl Harness {
         match self {
             Self::Claude => "claude-code",
             Self::Codex => "codex",
+            Self::Antigravity => "antigravity",
         }
     }
+}
+
+struct AntigravityObserved {
+    models: Vec<String>,
+    efforts: Vec<String>,
+    requests: Vec<Value>,
+}
+
+fn antigravity_conversation_id(path: &str) -> Option<String> {
+    let p = Path::new(path);
+    p.parent()?
+        .parent()?
+        .parent()?
+        .file_name()?
+        .to_str()
+        .map(String::from)
+}
+
+fn antigravity_transcripts(attempt_dir: &str) -> Result<Vec<String>> {
+    let brain = join(attempt_dir, "home/.gemini/antigravity-cli/brain");
+    let found = usage::antigravity::discover_transcripts(Path::new(&brain)).map_err(FileError)?;
+    Ok(found
+        .into_iter()
+        .map(|p| String::from_utf8_lossy(p.as_bytes()).into_owned())
+        .collect())
+}
+
+fn antigravity_observed(paths: &[String]) -> Result<AntigravityObserved> {
+    let mut models = BTreeSet::new();
+    let mut efforts = BTreeSet::new();
+    let mut requests = Vec::new();
+    for path in paths {
+        let conv = antigravity_conversation_id(path).unwrap_or_else(|| basename(path).to_string());
+        let mut by_step: std::collections::BTreeMap<u64, Value> = std::collections::BTreeMap::new();
+        for record in records(path)? {
+            if !is(at(&record, "type"), "PLANNER_RESPONSE") || !is(at(&record, "status"), "DONE") {
+                continue;
+            }
+            let step = at(&record, "step_index")
+                .py_str()
+                .parse::<u64>()
+                .unwrap_or(by_step.len() as u64);
+            let raw_model = at(&record, "model").as_str().unwrap_or("");
+            let (base_model, effort) = if raw_model.is_empty() {
+                (String::new(), None)
+            } else {
+                usage::antigravity::split_model_effort(raw_model)
+            };
+            if !base_model.is_empty() {
+                models.insert(base_model.clone());
+            }
+            if let Some(ref e) = effort {
+                efforts.insert(e.clone());
+            }
+            let row = object(vec![
+                ("transcript", text(&conv)),
+                ("step_index", int(step)),
+                (
+                    "model",
+                    if base_model.is_empty() {
+                        Value::Null
+                    } else {
+                        text(&base_model)
+                    },
+                ),
+                (
+                    "raw_model",
+                    if raw_model.is_empty() {
+                        Value::Null
+                    } else {
+                        text(raw_model)
+                    },
+                ),
+                ("effort", effort.map_or(Value::Null, |e| text(&e))),
+                ("input_tokens", at(&record, "input_tokens").clone()),
+                (
+                    "cache_read_tokens",
+                    get_or(&record, "cache_read_tokens", int(0)),
+                ),
+                ("output_tokens", at(&record, "output_tokens").clone()),
+            ]);
+            by_step.insert(step, row);
+        }
+        requests.extend(by_step.into_values());
+    }
+    Ok(AntigravityObserved {
+        models: models.into_iter().collect(),
+        efforts: efforts.into_iter().collect(),
+        requests,
+    })
 }
 
 /// A floor on the cost of the captured requests, for when the meter cannot read the whole stream. It never
@@ -1223,6 +1317,9 @@ fn captured_minimum(harness: Harness, captured: &[Value], pricing: &Pricing) -> 
                     + cached * rate.cache_read
                     + written * rate.cache_write_5m;
             }
+        } else if harness == Harness::Antigravity {
+            total += count(at(row, "input_tokens")) * rate.input
+                + count(at(row, "cache_read_tokens")) * rate.cache_read;
         } else {
             let written = count(at(row, "cache_creation_input_tokens"));
             let (mut short, mut long) = (
@@ -1324,6 +1421,39 @@ fn capture_gaps(
                 }
             }
         }
+    } else if harness == Harness::Antigravity {
+        for context in &contexts {
+            expect(at(context, "conversation_id"), "skill-attempt.json");
+        }
+        expect(at(&listed, "root_session_id"), "skill-attempt.json");
+        let stream = join(attempt_dir, "stdout.jsonl");
+        let content = if exists(&stream) {
+            read_lossy(&stream)?
+        } else {
+            String::new()
+        };
+        let lines = pytext::splitlines(&content);
+        let ended = lines.last().is_some_and(|line| {
+            pyjson::loads(line, Duplicates::KeepLast).is_ok_and(|record| {
+                is(at(&record, "event"), "result")
+                    && is(at(at(&record, "result"), "status"), "SUCCESS")
+            })
+        });
+        if !ended {
+            gaps.push("stdout.jsonl does not end with a SUCCESS result record".to_string());
+        }
+        if !lines.is_empty() {
+            for record in records(&stream)? {
+                if is(at(&record, "event"), "step_update") {
+                    for sub in array(at(
+                        at(at(&record, "step_update"), "subagent_info"),
+                        "subagents",
+                    )) {
+                        expect(at(sub, "conversation_id"), "stdout.jsonl");
+                    }
+                }
+            }
+        }
     } else {
         let lineage = array(at(&listed, "session_lineage"))
             .iter()
@@ -1369,6 +1499,38 @@ fn capture_gaps(
             if !ended && !command_only && !repaired.contains(path) {
                 gaps.push(format!("{name} ends without end_turn"));
             }
+        } else if harness == Harness::Antigravity {
+            let cid = antigravity_conversation_id(path).unwrap_or_else(|| name.to_string());
+            held.insert(cid.clone());
+            for record in &records {
+                if is(at(record, "type"), "GENERIC")
+                    && let Some(content) = at(record, "content").as_str()
+                {
+                    for child_id in antigravity_subagent_ids(content) {
+                        expect(&text(&child_id), &cid);
+                    }
+                } else if is(at(record, "type"), "SYSTEM_MESSAGE")
+                    && let Some(content) = at(record, "content").as_str()
+                {
+                    for sender in antigravity_message_senders(content) {
+                        expect(&text(&sender), &cid);
+                    }
+                }
+            }
+            let ended = records.last().is_some_and(|r| {
+                is(at(r, "type"), "PLANNER_RESPONSE")
+                    && is(at(r, "status"), "DONE")
+                    && match at(r, "tool_calls") {
+                        Value::Null => true,
+                        Value::Array(items) => items.is_empty(),
+                        _ => false,
+                    }
+            });
+            if !ended {
+                gaps.push(format!(
+                    "{cid} does not end with a completed final PLANNER_RESPONSE"
+                ));
+            }
         } else {
             let meta = session_meta(&records).map_or(&NULL, |meta| at(meta, "payload"));
             if let Some(thread) = or(at(meta, "id"), at(meta, "session_id")).as_str() {
@@ -1400,6 +1562,63 @@ fn capture_gaps(
             .map(|(stream, source)| format!("{stream} is named by {source} but was not captured")),
     );
     Ok(gaps)
+}
+
+fn antigravity_subagent_ids(content: &str) -> Vec<String> {
+    let mut ids = Vec::new();
+    let trimmed = content.trim();
+    if trimmed.starts_with('{')
+        && let Ok(Value::Object(obj)) = pyjson::loads(trimmed, Duplicates::KeepLast)
+        && let Some(id) = obj
+            .get("conversationId")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+    {
+        ids.push(id.to_string());
+        return ids;
+    }
+    let marker = "Created the following subagent:";
+    let mut rest = content;
+    while let Some((_, after)) = rest.split_once(marker) {
+        let after_ws = after.trim_start();
+        if after_ws.starts_with('{')
+            && let Some((_, tail)) = after_ws.split_once("\"conversationId\"")
+            && let Some((_, after_colon)) = tail.split_once(':')
+            && let Some((_, after_q)) = after_colon.split_once('"')
+            && let Some((child_id, remainder)) = after_q.split_once('"')
+        {
+            if !child_id.is_empty() {
+                ids.push(child_id.to_string());
+            }
+            rest = remainder;
+        } else {
+            rest = after;
+        }
+    }
+    ids
+}
+
+fn antigravity_message_senders(content: &str) -> Vec<String> {
+    let mut senders = Vec::new();
+    let mut push_from_header = |header: &str| {
+        if let Some((_, rest)) = header.split_once("sender=")
+            && let Some(token) = rest.split_whitespace().next()
+            && !token.is_empty()
+            && !token.contains('/')
+        {
+            senders.push(token.to_string());
+        }
+    };
+    if content.contains("[Message]") {
+        for block in content.split("[Message]").skip(1) {
+            let header = block.split_once("content=").map_or(block, |(h, _)| h);
+            push_from_header(header);
+        }
+    } else {
+        let header = content.split_once("content=").map_or(content, |(h, _)| h);
+        push_from_header(header);
+    }
+    senders
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1834,7 +2053,7 @@ fn replay(
             normalize.sessions_dir = path("home/.codex/sessions");
             normalize_review::command(&normalize, &normalize_review::utc_now)
         }
-        Arm::ClaudeSkill | Arm::CodexSkill => {
+        Arm::ClaudeSkill | Arm::CodexSkill | Arm::AntigravitySkill => {
             let normalizer = skill_normalizer(&arguments.run)?;
             let report = codex_skill_report(attempt_dir, &native_file(&normalizer), false)?;
             match (thermo(&normalizer), report.root, report.report) {
@@ -1970,6 +2189,49 @@ fn meter(
                 prices,
                 report: None,
                 output: usage::codex::Output::Json,
+            })
+        } else {
+            usage::Outcome {
+                code: 2,
+                stdout: Vec::new(),
+                stderr: b"prices must be finite and non-negative".to_vec(),
+            }
+        };
+        (argv, outcome)
+    } else if harness == Harness::Antigravity {
+        let brain = join(attempt_dir, "home/.gemini/antigravity-cli/brain");
+        let stdout_path = join(attempt_dir, "stdout.jsonl");
+        let argv = vec![
+            executable,
+            "usage".into(),
+            "antigravity".into(),
+            "--brain-dir".into(),
+            brain.clone(),
+            "--stdout".into(),
+            stdout_path.clone(),
+            "--prices".into(),
+            prices,
+            "--cached-mult".into(),
+            general(rate.cache_read),
+            "--json".into(),
+        ];
+        let prices = usage::antigravity::Prices {
+            input: rate.input,
+            output: rate.output,
+            cached_mult: multiplier(rate.cache_read, rate.input),
+        };
+        let valid = [prices.input, prices.output, prices.cached_mult]
+            .iter()
+            .all(|value| value.is_finite() && *value >= 0.0);
+        let outcome = if valid {
+            usage::antigravity::run(&usage::antigravity::Options {
+                source: usage::antigravity::Source::Brain {
+                    brain_dir: brain.into_bytes(),
+                },
+                stdout: Some(stdout_path.into_bytes()),
+                prices,
+                report: None,
+                output: usage::antigravity::Output::Json,
             })
         } else {
             usage::Outcome {
@@ -2139,7 +2401,7 @@ fn read_metered(
         return Err(unreadable());
     }
     let priced = round6(cost);
-    if harness == Harness::Codex {
+    if matches!(harness, Harness::Codex | Harness::Antigravity) {
         return Ok(Metered {
             low: priced.clone(),
             high: priced.clone(),
@@ -2187,34 +2449,42 @@ fn native_relative(kind: Arm) -> &'static str {
         Arm::ReviewCode => "artifacts/composition.json",
         Arm::ClaudeBuiltin => "payload.json",
         Arm::Codex => "stdout.txt",
-        Arm::ClaudeSkill | Arm::CodexSkill => "native-artifacts.json",
+        Arm::ClaudeSkill | Arm::CodexSkill | Arm::AntigravitySkill => "native-artifacts.json",
     }
 }
 
 fn skill_runner(kind: Arm) -> bool {
-    matches!(kind, Arm::ClaudeSkill | Arm::CodexSkill)
+    matches!(
+        kind,
+        Arm::ClaudeSkill | Arm::CodexSkill | Arm::AntigravitySkill
+    )
 }
 
-/// Refuses unless this executable is the bench-tools the run's `runtimes.frozen.json` pins; `action` names what
-/// the refusal tells the operator to do from the freeze commit instead.
+/// Refuses unless this executable is the bench-tools the run pins, through `runtimes.frozen.json` or its last run
+/// amendment; `action` names what the refusal tells the operator to do from the freeze commit instead.
 pub fn check_pin(run_dir: &str, action: &str) -> std::result::Result<(), String> {
     pinned_here(run_dir, action).map_err(|FileError(message)| message)
 }
 
 fn pinned_here(run_dir: &str, action: &str) -> Result<()> {
-    let frozen = join(run_dir, "runtimes.frozen.json");
-    let pinned = read_json_if(&frozen)?;
-    let pinned = at(at(&pinned, "bench-tools"), "sha256").as_str();
+    let amended = run_amendment::read(Path::new(run_dir)).map_err(FileError)?;
+    let frozen = join(run_dir, &amended.pinned_by);
+    let pinned = amended.sha256();
     let executable = own_executable()?;
     if pinned == Some(sha256_file(&executable)?.as_str()) {
         return Ok(());
     }
-    let manifest = read_json_if(&join(run_dir, "manifest.json"))?;
-    let commit = at(&manifest, "freeze_commit").as_str().unwrap_or("unknown");
     let problem = match pinned {
         None => format!("{frozen} pins no bench-tools runtime"),
         Some(_) => format!("{executable} is not the bench-tools that {frozen} pins"),
     };
+    if let Some(commit) = &amended.commit {
+        return refuse(format!(
+            "{problem}; {action} it with that build, built from its run amendment commit {commit}"
+        ));
+    }
+    let manifest = read_json_if(&join(run_dir, "manifest.json"))?;
+    let commit = at(&manifest, "freeze_commit").as_str().unwrap_or("unknown");
     refuse(format!(
         "{problem}; {action} it from a checkout of its freeze commit {commit}"
     ))
@@ -2501,6 +2771,30 @@ fn file_attempt(arguments: &Arguments) -> Result<(Value, String)> {
         models = observed.models;
         efforts = observed.efforts;
         requests = observed.requests;
+    } else if kind == Arm::AntigravitySkill {
+        harness = Harness::Antigravity;
+        transcript_paths = antigravity_transcripts(&attempt_dir)?;
+        if transcript_paths.is_empty() {
+            if !stopped {
+                return refuse(format!(
+                    "no Antigravity transcripts under {attempt_dir}/home/.gemini/antigravity-cli/brain"
+                ));
+            }
+            notes.push("no Antigravity transcripts were produced".to_string());
+        }
+        meter_paths = transcript_paths.clone();
+        let observed = antigravity_observed(&transcript_paths)?;
+        models = observed.models;
+        efforts = observed.efforts;
+        requests = observed.requests;
+        if !matches!(skill_attempt, Value::Null) {
+            prompt_hash = at(&skill_attempt, "prompt_sha256").clone();
+            let runner_root = at(&skill_attempt, "root_session_id");
+            if runner_root.truthy() {
+                root = Some(runner_root.clone());
+            }
+        }
+        subagent_count = transcript_paths.len().saturating_sub(1);
     } else {
         harness = Harness::Claude;
         let subs;
@@ -2560,6 +2854,8 @@ fn file_attempt(arguments: &Arguments) -> Result<(Value, String)> {
     // a minimum and the total stays unknown.
     let captured = if harness == Harness::Codex {
         codex_responses(&transcript_paths)?
+    } else if harness == Harness::Antigravity {
+        requests.clone()
     } else {
         claude_observed(&meter_paths, true)?.requests
     };
@@ -2635,7 +2931,10 @@ fn file_attempt(arguments: &Arguments) -> Result<(Value, String)> {
         Some(_) if harness == Harness::Codex && !root_value.truthy() => {
             unmetered = Some("no root Codex session was observed".to_string());
         }
-        Some(_) if harness == Harness::Claude && meter_paths.is_empty() => {
+        Some(_)
+            if matches!(harness, Harness::Claude | Harness::Antigravity)
+                && meter_paths.is_empty() =>
+        {
             unmetered = Some("no metered transcript was observed".to_string());
         }
         Some(pricing) => {
@@ -2694,6 +2993,26 @@ fn file_attempt(arguments: &Arguments) -> Result<(Value, String)> {
             }
         }
     }
+    for repair in array(at(&completeness, "session_repairs")) {
+        let transcript = at(repair, "transcript").py_str();
+        for row in &mut requests {
+            let Value::Object(fields) = row else {
+                continue;
+            };
+            if at_object(fields, "request_id").py_eq(at(repair, "request"))
+                && is(at_object(fields, "transcript"), basename(&transcript))
+            {
+                fields.insert("output_tokens".to_string(), at(repair, "output_to").clone());
+                fields.insert(
+                    "repaired".to_string(),
+                    object(vec![
+                        ("session_totals", at(repair, "model").clone()),
+                        ("output_from", at(repair, "output_from").clone()),
+                    ]),
+                );
+            }
+        }
+    }
     let repaired: HashSet<String> = repairs
         .iter()
         .map(|repair| at(repair, "transcript").py_str())
@@ -2711,6 +3030,8 @@ fn file_attempt(arguments: &Arguments) -> Result<(Value, String)> {
         &silent,
         &repaired,
     )?;
+    let compaction_bound =
+        number(at(&completeness, "compaction_upper_usd")).filter(|_| gaps.is_empty());
     gaps.extend(
         array(at(&completeness, "problems"))
             .iter()
@@ -3041,6 +3362,12 @@ fn file_attempt(arguments: &Arguments) -> Result<(Value, String)> {
     if is_file(&a("home/.codex/config.toml")) {
         file(&a("home/.codex/config.toml"), &o("codex-config.toml"))?;
     }
+    if is_file(&a("antigravity-settings.json")) {
+        file(
+            &a("antigravity-settings.json"),
+            &o("antigravity-settings.json"),
+        )?;
+    }
     let mut native_name = basename(native_rel).to_string();
     let mut filed_native = None;
     let mut artifact_storage = Value::Null;
@@ -3161,10 +3488,12 @@ fn file_attempt(arguments: &Arguments) -> Result<(Value, String)> {
                 at(at(&read_json(native)?, "run"), "coverage"),
                 "complete",
             )),
-            (Some(_), Arm::ClaudeSkill | Arm::CodexSkill) if thermo(&normalizer) => {
+            (Some(_), Arm::ClaudeSkill | Arm::CodexSkill | Arm::AntigravitySkill)
+                if thermo(&normalizer) =>
+            {
                 Value::Bool(!at(&read_json(&a("skill-attempt.json"))?, "violations").truthy())
             }
-            (Some(native), Arm::ClaudeSkill | Arm::CodexSkill) => {
+            (Some(native), Arm::ClaudeSkill | Arm::CodexSkill | Arm::AntigravitySkill) => {
                 Value::Bool(is(at(&read_json(native)?, "status"), "complete"))
             }
             _ => Value::Null,
@@ -3195,13 +3524,22 @@ fn file_attempt(arguments: &Arguments) -> Result<(Value, String)> {
         ]),
         None => Value::Null,
     };
+    let bounds = if disposition == "valid completed"
+        && let Some(bound) = compaction_bound
+    {
+        notes.push("bounded estimate for the cap: metered requests plus the session shortfall with 1-hour cache writes".to_string());
+        object(vec![
+            ("low", low),
+            ("high", Value::Float(bound)),
+            ("estimate", text("claude-compaction")),
+        ])
+    } else {
+        object(vec![("low", low), ("high", high)])
+    };
     let mut usage_record = object(vec![
         ("requests", text("usage-requests.jsonl")),
         ("priced_total_usd", priced),
-        (
-            "cost_bounds_usd",
-            object(vec![("low", low), ("high", high)]),
-        ),
+        ("cost_bounds_usd", bounds),
         (
             "rates_as_of",
             rate.as_ref().map_or_else(|| text("n/a"), Pricing::as_of),
@@ -3544,6 +3882,40 @@ mod tests {
         fs::remove_dir_all(&base).expect("cleanup");
     }
 
+    #[test]
+    fn a_run_amendment_moves_the_bench_tools_a_run_runs_on() {
+        use crate::run_amendment::tests::{RUN, amendment, file, frozen, moving, pin};
+        let base = std::env::temp_dir().join(crate::evidence::random_name("amended-pin-"));
+        frozen(&base);
+        let run = base.to_string_lossy().into_owned();
+        let executable = own_executable().expect("the test binary");
+        file(
+            &base,
+            1,
+            &amendment(RUN, 1, &moving(&pin('0'), &"1".repeat(64)), ""),
+        );
+        assert_eq!(
+            check_pin(&run, "file"),
+            Err(format!(
+                "{executable} is not the bench-tools that {run}/deviations/run-amendment.v1.json pins; file it \
+                 with that build, built from its run amendment commit {}",
+                "c".repeat(40)
+            ))
+        );
+        let own = sha256_file(&executable).expect("sha");
+        file(&base, 1, &amendment(RUN, 1, &moving(&pin('0'), &own), ""));
+        assert_eq!(check_pin(&run, "file"), Ok(()));
+        file(&base, 1, &amendment(RUN, 1, &moving(&pin('1'), &own), ""));
+        assert_eq!(
+            check_pin(&run, "file"),
+            Err(format!(
+                "{run}/deviations/run-amendment.v1.json: runtime.bench-tools.from is not the pin in \
+                 runtimes.frozen.json"
+            ))
+        );
+        fs::remove_dir_all(&base).expect("cleanup");
+    }
+
     fn publish_directory(label: &str) -> PathBuf {
         let base = std::env::temp_dir().join(format!(
             "file-attempt-publish-{label}-{}",
@@ -3615,6 +3987,166 @@ mod tests {
         let first = found.lines().next().expect("a line").to_string();
         assert_eq!(found, format!("{first}\n").repeat(4096));
         assert_eq!(staged_files(&base), [] as [String; 0]);
+        fs::remove_dir_all(&base).expect("cleanup");
+    }
+
+    #[test]
+    fn antigravity_observed_reads_root_and_subagent_models_and_effort() {
+        let base = publish_directory("antigravity-observed");
+        let root_log =
+            base.join("home/.gemini/antigravity-cli/brain/conv-root/.system_generated/logs");
+        let child_log =
+            base.join("home/.gemini/antigravity-cli/brain/conv-child/.system_generated/logs");
+        fs::create_dir_all(&root_log).unwrap();
+        fs::create_dir_all(&child_log).unwrap();
+        fs::write(
+            root_log.join("transcript_full.jsonl"),
+            "{\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"step_index\":1,\"model\":\"gemini-4-neon-high\",\"input_tokens\":100,\"cache_read_tokens\":50,\"output_tokens\":20}\n",
+        )
+        .unwrap();
+        fs::write(
+            child_log.join("transcript_full.jsonl"),
+            "{\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"step_index\":1,\"model\":\"gemini-4-neon-high\",\"input_tokens\":200,\"cache_read_tokens\":0,\"output_tokens\":40}\n",
+        )
+        .unwrap();
+        let transcripts = antigravity_transcripts(base.to_str().unwrap()).unwrap();
+        assert_eq!(transcripts.len(), 2);
+        let observed = antigravity_observed(&transcripts).unwrap();
+        assert_eq!(observed.models, vec!["gemini-4-neon".to_string()]);
+        assert_eq!(observed.efforts, vec!["high".to_string()]);
+        assert_eq!(observed.requests.len(), 2);
+        fs::remove_dir_all(&base).expect("cleanup");
+    }
+
+    #[test]
+    fn antigravity_capture_gaps_detects_mid_loop_truncation_and_missing_nested_children() {
+        let base = publish_directory("antigravity-capture-gaps");
+        let root_log =
+            base.join("home/.gemini/antigravity-cli/brain/conv-root/.system_generated/logs");
+        let child_log =
+            base.join("home/.gemini/antigravity-cli/brain/conv-child/.system_generated/logs");
+        fs::create_dir_all(&root_log).unwrap();
+        fs::create_dir_all(&child_log).unwrap();
+        fs::write(
+            base.join("stdout.jsonl"),
+            "{\"event\":\"result\",\"conversation_id\":\"conv-root\",\"result\":{\"status\":\"SUCCESS\"}}\n",
+        )
+        .unwrap();
+        let attempt_str = base.to_str().unwrap();
+        let root_path = root_log.join("transcript_full.jsonl");
+        let child_path = child_log.join("transcript_full.jsonl");
+        let paths = vec![
+            root_path.to_str().unwrap().to_string(),
+            child_path.to_str().unwrap().to_string(),
+        ];
+
+        // 1. Clean completion + read_file mentioning "conversationId" + background task sender -> no gaps.
+        fs::write(
+            &root_path,
+            concat!(
+                "{\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"step_index\":1,\"tool_calls\":[{\"name\":\"read_file\",\"args\":{\"Path\":\"a.ts\"}}]}\n",
+                "{\"type\":\"GENERIC\",\"status\":\"DONE\",\"step_index\":2,\"content\":\"Created At: x\\nShowing lines 1-2\\n1: {\\\"conversationId\\\": \\\"not-a-subagent\\\"}\"}\n",
+                "{\"type\":\"SYSTEM_MESSAGE\",\"status\":\"DONE\",\"step_index\":3,\"content\":\"[Message] timestamp=2026-12-03T00:00:00Z sender=conv-root/task-1 priority=HIGH content=done sender=ignored\"}\n",
+                "{\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"step_index\":4,\"tool_calls\":[]}\n"
+            ),
+        )
+        .unwrap();
+        fs::write(
+            &child_path,
+            concat!(
+                "{\"type\":\"SYSTEM_MESSAGE\",\"status\":\"DONE\",\"step_index\":0,\"content\":\"[Message] timestamp=2026-12-03T00:00:00Z sender=conv-root priority=HIGH content=go\"}\n",
+                "{\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"step_index\":1}\n"
+            ),
+        )
+        .unwrap();
+        let gaps = capture_gaps(
+            Harness::Antigravity,
+            attempt_str,
+            true,
+            &paths,
+            &[],
+            &HashSet::new(),
+        )
+        .unwrap();
+        assert!(gaps.is_empty(), "expected no gaps, got {gaps:?}");
+
+        // 2. Child truncated mid-tool-loop on a DONE GENERIC tool output -> flagged as gap.
+        fs::write(
+            &child_path,
+            concat!(
+                "{\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"step_index\":1,\"tool_calls\":[{\"name\":\"run_command\"}]}\n",
+                "{\"type\":\"GENERIC\",\"status\":\"DONE\",\"step_index\":2,\"content\":\"output\"}\n"
+            ),
+        )
+        .unwrap();
+        let gaps = capture_gaps(
+            Harness::Antigravity,
+            attempt_str,
+            true,
+            &paths,
+            &[],
+            &HashSet::new(),
+        )
+        .unwrap();
+        assert!(
+            gaps.iter()
+                .any(|g| g
+                    .contains("conv-child does not end with a completed final PLANNER_RESPONSE")),
+            "expected mid-loop GENERIC gap, got {gaps:?}"
+        );
+
+        // 3. Child truncated on a DONE PLANNER_RESPONSE with non-empty tool_calls -> flagged as gap.
+        fs::write(
+            &child_path,
+            "{\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"step_index\":1,\"tool_calls\":[{\"name\":\"run_command\"}]}\n",
+        )
+        .unwrap();
+        let gaps = capture_gaps(
+            Harness::Antigravity,
+            attempt_str,
+            true,
+            &paths,
+            &[],
+            &HashSet::new(),
+        )
+        .unwrap();
+        assert!(
+            gaps.iter()
+                .any(|g| g
+                    .contains("conv-child does not end with a completed final PLANNER_RESPONSE")),
+            "expected non-empty tool_calls gap, got {gaps:?}"
+        );
+
+        // 4. Nested child conversationId in GENERIC invoke_subagent output and missing sender in SYSTEM_MESSAGE -> both flagged.
+        fs::write(
+            &child_path,
+            concat!(
+                "{\"type\":\"SYSTEM_MESSAGE\",\"status\":\"DONE\",\"step_index\":0,\"content\":\"[Message] timestamp=2026-12-03T00:00:00Z sender=conv-missing-parent priority=HIGH content=go\"}\n",
+                "{\"type\":\"GENERIC\",\"status\":\"DONE\",\"step_index\":1,\"content\":\"Created the following subagent:\\n{\\n  \\\"conversationId\\\": \\\"conv-grandchild\\\"\\n}\"}\n",
+                "{\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"step_index\":2,\"tool_calls\":[]}\n"
+            ),
+        )
+        .unwrap();
+        let gaps = capture_gaps(
+            Harness::Antigravity,
+            attempt_str,
+            true,
+            &paths,
+            &[],
+            &HashSet::new(),
+        )
+        .unwrap();
+        assert!(
+            gaps.iter()
+                .any(|g| g.contains("conv-grandchild is named by conv-child but was not captured")),
+            "expected missing grandchild gap, got {gaps:?}"
+        );
+        assert!(
+            gaps.iter()
+                .any(|g| g
+                    .contains("conv-missing-parent is named by conv-child but was not captured")),
+            "expected missing parent sender gap, got {gaps:?}"
+        );
         fs::remove_dir_all(&base).expect("cleanup");
     }
 }

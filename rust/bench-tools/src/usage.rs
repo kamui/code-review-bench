@@ -1,6 +1,7 @@
 //! Billed-usage meters: Claude transcripts (`usage claude`) and Codex rollouts (`usage codex`), priced at dollars per
 //! million tokens.
 
+pub mod antigravity;
 pub mod claude;
 pub mod codex;
 

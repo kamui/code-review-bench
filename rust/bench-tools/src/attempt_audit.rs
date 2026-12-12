@@ -92,7 +92,8 @@ use crate::{pyfs, pyvalue, shlex};
 mod network;
 
 pub const PROGRAM: &str = "bench-tools attempt-audit";
-pub const ARMS: [&str; 5] = [
+pub const ARMS: [&str; 6] = [
+    "antigravity-skill",
     "claude-builtin",
     "claude-skill",
     "codex",
@@ -374,7 +375,8 @@ static MENTION: LazyLock<Regex> = LazyLock::new(|| {
 static BUILTIN_HEADER: LazyLock<Regex> = LazyLock::new(|| {
     compile(r"(?m)^`(high effort|medium effort|low effort|minimal prompt)[^`]*`$")
 });
-static DIFF_CMD: LazyLock<Regex> = LazyLock::new(|| compile(r"git\s+diff\s+[^;&|\n]*"));
+static DIFF_CMD: LazyLock<Regex> =
+    LazyLock::new(|| compile(r#"git\s+(?:-C\s+(?:'[^']*'|"[^"]*"|\S+)\s+)*diff\s+[^;&|\n]*"#));
 static DATA_SINK: LazyLock<Regex> = LazyLock::new(|| {
     compile(r#"(?:^|&&|\|\||;)\s*(?:cat|tee)\b[^|;&<]*<<-?\s*(['"]?)\w+\1[^|;&]*$"#)
 });
@@ -1957,6 +1959,124 @@ fn audit_codex(attempt: &PyPath) -> Result<CodexAudit, String> {
     })
 }
 
+struct AntigravityAudit {
+    files: Vec<PyPath>,
+    calls: Calls,
+    reads: Vec<(String, bool)>,
+    web_calls: Vec<(String, String)>,
+}
+
+fn is_antigravity_web_or_external_tool(name: &str) -> bool {
+    matches!(
+        name,
+        "search_web"
+            | "read_url_content"
+            | "open_browser_url"
+            | "read_browser_page"
+            | "browser_subagent"
+            | "search_marketplace"
+            | "call_mcp_tool"
+            | "list_resources"
+            | "read_resource"
+            | "run_workflow"
+    ) || name.starts_with("browser_")
+        || name.starts_with("capture_browser_")
+        || name.starts_with("click_browser_")
+        || name.starts_with("execute_browser_")
+        || name.starts_with("list_browser_")
+        || name.starts_with("mcp_")
+}
+
+fn audit_antigravity(attempt: &PyPath) -> Result<AntigravityAudit, String> {
+    let brain = attempt.join(b"home/.gemini/antigravity-cli/brain");
+    let files = crate::usage::antigravity::discover_transcripts(brain.to_path_buf().as_path())?;
+    let default_workdir = {
+        let workspace = attempt.join(b"workspace");
+        workspace
+            .to_path_buf()
+            .is_dir()
+            .then(|| lossy(workspace.as_bytes()))
+    };
+    let mut calls = Vec::new();
+    let mut reads = Vec::new();
+    let mut web_calls = Vec::new();
+    for path in &files {
+        for record in records(path)? {
+            if member_str(&record, "type") != Some("PLANNER_RESPONSE") {
+                continue;
+            }
+            let Some(tool_calls) = member(&record, "tool_calls").and_then(Value::as_array) else {
+                continue;
+            };
+            for call in tool_calls {
+                let name = member_str(call, "name").unwrap_or("");
+                let args = member(call, "args").and_then(Value::as_object);
+                let get_str = |keys: &[&str]| -> Option<String> {
+                    let args = args?;
+                    keys.iter()
+                        .find_map(|key| args.get(key).and_then(Value::as_str))
+                        .map(String::from)
+                };
+                match name {
+                    "run_command" => {
+                        let cmd = get_str(&["CommandLine", "command"]).unwrap_or_default();
+                        let cwd = get_str(&["Cwd", "cwd"]).or_else(|| default_workdir.clone());
+                        calls.push((cmd, cwd));
+                    }
+                    "read_file"
+                    | "view_file"
+                    | "write_file"
+                    | "write_to_file"
+                    | "edit_file"
+                    | "replace_file_content"
+                    | "multi_replace_file_content"
+                    | "sed_file"
+                    | "list_dir"
+                    | "find_by_name"
+                    | "grep_search"
+                    | "notebook_edit"
+                    | "notebook_execution" => {
+                        if let Some(p) = get_str(&[
+                            "Path",
+                            "AbsolutePath",
+                            "TargetFile",
+                            "DirectoryPath",
+                            "SearchDirectory",
+                            "SearchPath",
+                            "NotebookPath",
+                        ]) && !p.is_empty()
+                        {
+                            reads.push((p, false));
+                        }
+                    }
+                    _ if is_antigravity_web_or_external_tool(name) => {
+                        let detail = get_str(&[
+                            "query",
+                            "Query",
+                            "Url",
+                            "url",
+                            "ServerName",
+                            "ToolName",
+                            "Uri",
+                            "Description",
+                            "ScriptPath",
+                        ])
+                        .unwrap_or_default();
+                        web_calls.push((name.to_string(), detail));
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    Ok(AntigravityAudit {
+        files,
+        calls,
+        reads,
+        web_calls,
+    })
+}
+
 /// Substitute `$NAME` and `${NAME}` bound earlier in the same command to a ref literal or `$(git rev-parse
 /// <ref>)`, so a diff range spelled through shell variables is recorded as the refs it names. Each use takes the
 /// binding that most recently precedes it, and stays unexpanded when that binding is not a ref.
@@ -2196,6 +2316,47 @@ pub fn run(options: &Options) -> Result<(String, bool), String> {
         }
         web = network::Web::claude(&audit.files)?;
         commands = audit.commands;
+        stray = Vec::new();
+        reads = audit.reads;
+    } else if options.arm == "antigravity-skill" {
+        let audit = audit_antigravity(&attempt)?;
+        report.insert("transcripts".to_string(), transcripts(&audit.files));
+        if audit.files.is_empty() {
+            return Err("no transcripts found under the attempt's home".to_string());
+        }
+        let web_tool_labels: Vec<String> = audit
+            .web_calls
+            .iter()
+            .map(|(tool, detail)| {
+                if detail.is_empty() {
+                    tool.clone()
+                } else {
+                    format!("{tool}({})", first_chars(detail, 160))
+                }
+            })
+            .collect();
+        report.insert("web_tool_calls".to_string(), strings(&web_tool_labels));
+        for (tool, detail) in &audit.web_calls {
+            let shown = if detail.is_empty() {
+                tool.clone()
+            } else {
+                format!("{tool}({})", first_chars(detail, 160))
+            };
+            let gated_web = context.gated
+                && matches!(
+                    tool.as_str(),
+                    "search_web" | "read_url_content" | "open_browser_url"
+                );
+            if gated_web {
+                requests.push(format!("built-in web tool under gate: {shown}"));
+            } else {
+                violations.push(format!(
+                    "built-in web/external tool call not permitted: {shown}"
+                ));
+            }
+        }
+        web = network::Web::antigravity(&audit.files)?;
+        (commands, workdirs) = audit.calls.into_iter().unzip::<_, _, Vec<_>, Vec<_>>();
         stray = Vec::new();
         reads = audit.reads;
     } else {
@@ -2542,5 +2703,57 @@ mod tests {
         assert_eq!(epoch_seconds("2024-03-01T12:34:56Z"), Some(1_709_296_496.0));
         assert_eq!(epoch_seconds("2023-02-29T00:00:00Z"), None);
         assert_eq!(epoch_seconds("2024-03-01 12:34:56Z"), None);
+    }
+
+    #[test]
+    fn antigravity_audit_detects_web_tools_and_outside_paths() {
+        let base =
+            std::env::temp_dir().join(format!("attempt-audit-antigravity-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let attempt = base.join("att-001");
+        let clone = attempt.join("clone");
+        let workspace = attempt.join("workspace");
+        let logs =
+            attempt.join("home/.gemini/antigravity-cli/brain/conv-root/.system_generated/logs");
+        std::fs::create_dir_all(&clone).unwrap();
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::create_dir_all(&logs).unwrap();
+        let transcript = format!(
+            "{}\n{}\n{}\n",
+            r#"{"step":0,"type":"PLANNER_RESPONSE","model":"gemini-4-neon-high","tool_calls":[{"name":"run_command","args":{"CommandLine":"git -C /tmp/c diff main...review-head"}},{"name":"read_file","args":{"Path":"/etc/hosts"}}]}"#,
+            r#"{"step":1,"type":"PLANNER_RESPONSE","model":"gemini-4-neon-high","tool_calls":[{"name":"search_web","args":{"query":"upstream issue"}}]}"#,
+            r#"{"step":2,"type":"PLANNER_RESPONSE","model":"gemini-4-neon-high","tool_calls":[{"name":"run_workflow","args":{"Description":"fetch upstream"}},{"name":"list_resources","args":{"ServerName":"srv"}},{"name":"read_resource","args":{"ServerName":"srv","Uri":"file:///x"}}]}"#,
+        );
+        std::fs::write(logs.join("transcript_full.jsonl"), transcript).unwrap();
+
+        let py_attempt = PyPath::new(attempt.as_os_str().as_encoded_bytes());
+        let audit = audit_antigravity(&py_attempt).unwrap();
+        assert_eq!(audit.calls.len(), 1);
+        assert_eq!(audit.reads.len(), 1);
+        assert_eq!(audit.reads[0].0, "/etc/hosts");
+        assert!(!audit.reads[0].1);
+        assert_eq!(
+            audit.web_calls,
+            vec![
+                ("search_web".to_string(), "upstream issue".to_string()),
+                ("run_workflow".to_string(), "fetch upstream".to_string()),
+                ("list_resources".to_string(), "srv".to_string()),
+                ("read_resource".to_string(), "srv".to_string()),
+            ]
+        );
+
+        let web = network::Web::antigravity(&audit.files).unwrap();
+        let searches = web.searches();
+        let items = searches.as_array().unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(member_str(&items[0], "query"), Some("upstream issue"));
+        assert_eq!(
+            all(&DIFF_CMD, "ls && git -C /tmp/c diff main...review-head")
+                .iter()
+                .filter_map(|m| group(m, 0))
+                .collect::<Vec<_>>(),
+            vec!["git -C /tmp/c diff main...review-head"]
+        );
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

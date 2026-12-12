@@ -127,6 +127,7 @@ impl Scratch {
                 .unwrap();
         bench_tools(cwd, arguments)
             .env("PATH", path)
+            .env("BENCH_EVIDENCE_CACHE", "local")
             .env("CONTRACT_GH_STATE", state)
             .output()
             .unwrap()

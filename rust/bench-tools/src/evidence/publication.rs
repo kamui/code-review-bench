@@ -28,7 +28,11 @@ use std::os::unix::fs::PermissionsExt;
 pub const PART_LIMIT: u64 = 1024 * 1024 * 1024;
 const SELECTION_KEYS: [&str; 4] = ["files", "repository", "subjects", "tag"];
 const FILE_KEYS: [&str; 3] = ["kind", "path", "source"];
-const CREDENTIALS: [&[u8]; 2] = [b"auth.json", b".credentials.json"];
+const CREDENTIALS: [&[u8]; 3] = [
+    b"auth.json",
+    b".credentials.json",
+    b"antigravity-oauth-token",
+];
 
 /// An input a selection names, with the identity it had when it was selected.
 #[derive(Clone, Debug)]
@@ -277,13 +281,7 @@ fn write_part(disk: &mut dyn Disk, output: &PyPath, part: &[Input]) -> Result<Va
         members: part.iter().map(|input| input.member.clone()).collect(),
         publication: None,
     };
-    unpack(
-        disk,
-        &archive,
-        &package,
-        &temp.path.join(b"restored"),
-        &HashSet::new(),
-    )?;
+    unpack(disk, &archive, &package, &temp.path.join(b"restored"), None)?;
     let destination = output.join(package.asset.as_bytes());
     match disk.link(&os_archive, &destination.to_path_buf()) {
         Ok(()) => {}
@@ -369,7 +367,7 @@ pub fn check_package(store: &mut Store<'_>, directory: &PyPath) -> Result<()> {
             &directory.join(package.asset.as_bytes()),
             package,
             &temp.path.join(b"restored"),
-            &HashSet::new(),
+            None,
         )?;
     }
     Ok(())

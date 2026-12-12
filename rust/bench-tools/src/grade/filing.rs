@@ -136,13 +136,14 @@ pub fn read_verdicts(work: &PyPath) -> R<(Vec<u8>, Value, Vec<String>)> {
 
 /// `bench-tools grade validate`.
 pub fn validate(work: &[u8]) -> R<Vec<u8>> {
-    let (_, _, problems) = read_verdicts(&PyPath::new(work))?;
+    let (_, verdicts, mut problems) = read_verdicts(&PyPath::new(work))?;
     if problems.is_empty() {
         return Ok(
             b"verdicts.json satisfies the blinded output contract; no judgment was checked\n"
                 .to_vec(),
         );
     }
+    problems.extend(grading_validation::duplicate_group_hints(&verdicts));
     inconsistent(problems.join("\n"))
 }
 
@@ -399,6 +400,47 @@ pub fn provenance_of(
         provenance.insert(name.clone(), value.clone());
     }
     Ok((Some(Value::Object(provenance)), Vec::new()))
+}
+
+/// The provenance of a batch's deterministic empty verdicts: no session, model or charge, only the running
+/// `bench-tools` that wrote and checked them.
+fn deterministic_provenance(
+    work: &PyPath,
+    runner: &Runner,
+    assessor: Option<&[u8]>,
+) -> R<(Option<Value>, Vec<String>)> {
+    if assessor.is_some() {
+        return Ok((
+            None,
+            vec!["deterministic empty verdicts name no assessor".to_string()],
+        ));
+    }
+    if pyvalue::exists(&work.join(b"dispatch.json")) || pyvalue::exists(&work.join(b"home")) {
+        return Ok((
+            None,
+            vec![
+                "WORK holds a dispatched session; deterministic empty verdicts cannot stand in for its receipt"
+                    .to_string(),
+            ],
+        ));
+    }
+    let pin = super::runtime::pin(&runner.executable)?;
+    let provenance = object(vec![
+        ("kind", text(super::DETERMINISTIC_EMPTY)),
+        ("identity", text("bench-tools")),
+        (
+            "method",
+            text(
+                "Every selected saved review is admitted, parsed and has no items, so the verdicts follow from the contract.",
+            ),
+        ),
+        ("bench_tools_sha256", pyvalue::item(&pin, "sha256")?.clone()),
+        (
+            "completed_at",
+            Value::Str(crate::normalize_review::utc_now()),
+        ),
+    ]);
+    Ok((Some(provenance), Vec::new()))
 }
 
 /// The fields of one safety check file, or `None` when Python's parse raises `ValueError`, `KeyError` or
@@ -1231,6 +1273,8 @@ pub struct Mapping<'a> {
     pub key: &'a [u8],
     pub assessor: Option<&'a [u8]>,
     pub safety_checks: &'a [Vec<u8>],
+    /// Map the deterministic verdicts of a batch whose reviews are all admitted, parsed and empty.
+    pub deterministic_empty: bool,
 }
 
 fn documents_with(documents: &Documents, replaced: &[(&str, Value)]) -> Documents {
@@ -1342,7 +1386,11 @@ pub fn map_verdicts(runner: &Runner, options: &Mapping) -> R<MappingOutcome> {
     let target = pyvalue::item(&key, "target")?;
     let fingerprint = pyvalue::item(&key, "input_fingerprint")?;
     let (selected, documents) = unchanged_inputs(&root, options.current, &key)?;
-    let (provenance, mut problems) = provenance_of(&work, &key, options.assessor)?;
+    let (provenance, mut problems) = if options.deterministic_empty {
+        deterministic_provenance(&work, runner, options.assessor)?
+    } else {
+        provenance_of(&work, &key, options.assessor)?
+    };
     let (run_text, target_text) = (string(run)?, string(target)?);
     let checked = check_attempts(
         &root,
@@ -1352,6 +1400,9 @@ pub fn map_verdicts(runner: &Runner, options: &Mapping) -> R<MappingOutcome> {
         &[("the key".to_string(), key_counts(&key)?)],
     )?;
     problems.extend(checked.problems);
+    if options.deterministic_empty {
+        problems.extend(super::not_empty(&checked.attempts, &checked.docs)?);
+    }
     problems.extend(check_prepared(
         &runner.checkout,
         &work,
@@ -1373,7 +1424,19 @@ pub fn map_verdicts(runner: &Runner, options: &Mapping) -> R<MappingOutcome> {
         return inconsistent(problems.join("\n"));
     }
     let provenance = provenance.expect("a missing provenance comes with a problem");
-    let (raw, verdicts, problems) = read_verdicts(&work)?;
+    let (raw, verdicts, mut problems) = read_verdicts(&work)?;
+    if options.deterministic_empty {
+        let mut tokens = Vec::new();
+        for review in pyvalue::iterate(pyvalue::item(&key, "reviews")?)? {
+            tokens.push(string(pyvalue::item(&review, "token")?)?.to_string());
+        }
+        if raw != super::empty_verdicts(tokens.iter().map(String::as_str)).into_bytes() {
+            problems.push(
+                "verdicts.json is not the deterministic verdicts of the key's empty reviews"
+                    .to_string(),
+            );
+        }
+    }
     if !problems.is_empty() {
         return inconsistent(problems.join("\n"));
     }
@@ -1726,6 +1789,45 @@ pub fn invalidate(root: &[u8], current_arg: &[u8]) -> R<Vec<u8>> {
 mod tests {
     use super::*;
     use crate::pyjson::{self, Duplicates};
+
+    #[test]
+    fn validate_names_both_claims_and_their_conflicting_canonical_links() {
+        let work = std::env::temp_dir().join(crate::evidence::random_name("grade-validate-"));
+        std::fs::create_dir_all(work.join("validator")).unwrap();
+        std::fs::write(
+            work.join("validator/inputs.json"),
+            r#"{"contract":"current-verdicts/v3","families":[],"pre_existing_problems":[],
+                "reviews":{"blind":{"items":[{"segments":["Use a lock."]},{"segments":["Use a lock."]}]}},
+                "links":{"blind":{"1":["CL-A"],"2":["CL-B"]}},"matches":{}}"#,
+        )
+        .unwrap();
+        let item = |id: &str, canonical: &str| {
+            format!(
+                r#"{{"kind":"finding","note":"","claims":[{{"id":"{id}","quote":"Use a lock.",
+                    "true":"yes","this_change":"yes","promised":"no","promise_source":[],"delivered":null,
+                    "outcome":"suggestion","kind":"improvement","known_problems":[],"canonical_claim_id":"{canonical}",
+                    "duplicate_group":"g","candidate":null,"open":null,"notes":"Optional improvement.",
+                    "evidence":["Read main.go."],"pre_existing_problems":[],"pre_existing_candidate":null}}]}}"#
+            )
+        };
+        let verdicts = format!(
+            r#"{{"reviews":{{"blind":{{"items":{{"1":{},"2":{}}},"recommendations":[],
+                "remedy_inventory":{{"state":"complete","reason":""}}}}}},"new_candidates":[],"link_disputes":[]}}"#,
+            item("c1", "CL-A"),
+            item("c2", "CL-B")
+        );
+        std::fs::write(work.join("verdicts.json"), verdicts).unwrap();
+        let result = validate(pytext::os_bytes(work.as_os_str()));
+        std::fs::remove_dir_all(work).unwrap();
+        let Err(Failure::Inconsistent(message)) = result else {
+            panic!("expected a duplicate group conflict, got {result:?}");
+        };
+        assert_eq!(
+            String::from_utf8(message).unwrap(),
+            r#"blind: duplicate group g has conflicting verdicts
+blind: duplicate group g: canonical_claim_id differs: item 1 claim "c1" has "CL-A"; item 2 claim "c2" has "CL-B"; give every claim in the group one value"#
+        );
+    }
 
     #[test]
     fn a_dispatch_that_ran_another_prompt_names_both_prefixes() {

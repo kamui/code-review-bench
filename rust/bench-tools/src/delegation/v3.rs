@@ -30,7 +30,7 @@ const TERMS: &str = r#"{"written": "before-question",
 const ADOPTION: [&str; 4] = ["version", "status", "receipt", "adoption_scope"];
 const OWNER: &str = "owner";
 const AFTER_ADMISSION: &str = "after-admission";
-const NEVER_NEEDED: &str = "not-applicable";
+pub(crate) const NEVER_NEEDED: &str = "not-applicable";
 const GATE_KEYS: [&str; 3] = ["blind_answers", "recommender_confidence", "asked"];
 const GAP_NAMES: [&str; 2] = ["gap", "conflict"];
 
@@ -274,14 +274,14 @@ impl Policy {
     }
 }
 
-fn refused<T>(what: impl AsRef<str>) -> Py<T> {
+pub(crate) fn refused<T>(what: impl AsRef<str>) -> Py<T> {
     Err(Raised::Value(format!(
         "unsupported replay policy: {}",
         what.as_ref()
     )))
 }
 
-fn whole(value: &Value, name: &str) -> Py<u64> {
+pub(crate) fn whole(value: &Value, name: &str) -> Py<u64> {
     match value {
         Value::Int(digits) => digits
             .parse()
@@ -290,7 +290,7 @@ fn whole(value: &Value, name: &str) -> Py<u64> {
     }
 }
 
-fn gate(name: &str, blind: usize, rule: &Value) -> Py<Option<Gate>> {
+pub(crate) fn gate(name: &str, blind: usize, rule: &Value) -> Py<Option<Gate>> {
     if pyvalue::is(rule, OWNER) {
         return Ok(None);
     }
@@ -531,7 +531,7 @@ pub fn count(
     })
 }
 
-fn settled_by_agents(pair: &Pair) -> Py<bool> {
+pub(crate) fn settled_by_agents(pair: &Pair) -> Py<bool> {
     Ok(pyvalue::is(get(&pair.after, "settled_by")?, "agents"))
 }
 

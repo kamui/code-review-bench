@@ -4,16 +4,16 @@
 //! The queue runs only in the `bench-tools` its authorization pins under `runtimes`: another installed runtime
 //! hands the run to the pinned one. One controller holds the queue's `controller.lock` and alone writes status,
 //! reservations, settlements and current grades. Each worker thread waits on one reserved `grade dispatch` in its
-//! own neutral workspace.
+//! own neutral workspace, while background threads prepare the next batches and archive mapped attempts.
 
 use crate::current_grading;
 use crate::grade::client::{self, Kind};
-use crate::grade::runtime;
+use crate::grade::{runtime, transient};
 use crate::pyjson::{self, Duplicates, Object, Value};
 use crate::pytext::{self, PyPath};
 use crate::subscription_meters::{self, Pinned, Unreadable};
 use crate::{child, clean_context, grading_reports, sha256};
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::io::Write;
@@ -26,6 +26,11 @@ const BLOCKED_CHECK: &str = "blocked-check";
 const QUOTA_STOP_PERCENT: f64 = 95.0;
 const QUOTA_MAX_AGE_SECONDS: f64 = 300.0;
 const DEFAULT_TIMEOUT_SECONDS: u64 = 900;
+/// The `grade prepare` steps, and apart from them the archive steps, that run at once beside the paid sessions.
+const BACKGROUND_STEPS: usize = 2;
+const RETRIES_PER_BATCH: usize = 1;
+const MAX_RETRIES: usize = 8;
+const SIGN_IN_POLL_SECONDS: f64 = 300.0;
 const CONTRACT: &str = "current-reconciliation/v1";
 pub(crate) const HANDED_OVER: &str = "BENCH_REGRADE_PINNED_RUNTIME";
 
@@ -97,7 +102,7 @@ impl Usd {
         Usd(self.0 + other.0)
     }
 
-    fn minus(self, other: Usd) -> Usd {
+    pub(crate) fn minus(self, other: Usd) -> Usd {
         Usd(self.0 - other.0)
     }
 }
@@ -344,10 +349,13 @@ pub trait Effects: Sync {
     fn now(&self) -> f64;
     /// Seconds since this run started, on a clock that never goes back.
     fn elapsed(&self) -> f64;
+    fn sleep(&self, seconds: f64);
 }
 
 /// The effects of a real run, whose steps run `executable`.
 pub struct Host {
+    #[cfg(target_os = "linux")]
+    pub(crate) bases: Option<crate::grade::base::snapshot::Controller>,
     pub root: PathBuf,
     pub executable: PathBuf,
     pub started: std::time::Instant,
@@ -359,15 +367,22 @@ impl Effects for Host {
             .write(true)
             .create_new(true)
             .open(log)?;
-        let status = std::process::Command::new(&self.executable)
+        let mut command = std::process::Command::new(&self.executable);
+        command
             .args(args)
             .current_dir(&self.root)
             .stdin(std::process::Stdio::null())
             .stdout(output.try_clone()?)
             .stderr(output)
             .env("PATH", path)
-            .env_remove(HANDED_OVER)
-            .status()?;
+            .env_remove(HANDED_OVER);
+        #[cfg(target_os = "linux")]
+        if let Some(bases) = &self.bases
+            && args.first().is_some_and(|arg| arg == "grade")
+        {
+            return bases.run(&mut command).map(child::exit_code);
+        }
+        let status = command.status()?;
         Ok(child::exit_code(status))
     }
 
@@ -436,6 +451,10 @@ impl Effects for Host {
 
     fn elapsed(&self) -> f64 {
         self.started.elapsed().as_secs_f64()
+    }
+
+    fn sleep(&self, seconds: f64) {
+        std::thread::sleep(Duration::from_secs_f64(seconds.max(0.0)));
     }
 }
 
@@ -583,6 +602,8 @@ fn start(options: &Options) -> R<u8> {
             )
         })?;
     let host = Host {
+        #[cfg(target_os = "linux")]
+        bases: Some(Default::default()),
         root: root.clone(),
         executable: running,
         started: std::time::Instant::now(),
@@ -651,6 +672,16 @@ pub(crate) fn quota_stop_percent(authorization: &Value, default: f64) -> R<f64> 
     percent
         .filter(|percent| *percent > 0.0 && *percent <= 100.0)
         .ok_or_else(|| "quotaStopPercent must be a number above 0 and at most 100".into())
+}
+
+/// The authorization's count `key`, `default` when it names none.
+fn optional_count(authorization: &Value, key: &str, default: usize) -> R<usize> {
+    match authorization.as_object().and_then(|object| object.get(key)) {
+        None => Some(default),
+        Some(Value::Int(digits)) => digits.parse().ok(),
+        Some(_) => None,
+    }
+    .ok_or_else(|| format!("{key} must be a non-negative integer"))
 }
 
 /// The grader an authorization names.
@@ -857,6 +888,8 @@ impl QuotaGate {
             .map_err(|message| Unreadable {
                 message,
                 sign_in: false,
+                transient: false,
+                rejected_expiry: None,
             })?;
         Ok((stop, subscription_meters::sign_in_expiring(&usage, moment)))
     }
@@ -876,7 +909,7 @@ impl QuotaGate {
                 Some((stop, false)) => Ok(stop),
                 _ => {
                     let usage = effects.meters(&self.clients, path)?;
-                    let (stop, _) = self.verdict(&usage, moment)?;
+                    let (stop, _) = self.verdict(&usage, effects.now())?;
                     self.reading = Some(usage);
                     self.read_at = moment;
                     Ok(stop)
@@ -890,6 +923,13 @@ impl QuotaGate {
             ))
         })
     }
+}
+
+/// A background step that finished.
+enum Event {
+    Prepared(usize, std::io::Result<i32>),
+    Dispatched(PathBuf, std::io::Result<i32>),
+    Archived(usize, PathBuf, R<Value>),
 }
 
 /// What `launch` did with the row at the head of the queue.
@@ -944,11 +984,24 @@ struct Controller<'e> {
     groups: HashMap<Batch, Vec<Value>>,
     planned: HashMap<Batch, String>,
     context: Vec<OsString>,
+    replacements: Vec<OsString>,
+    plain_targets: BTreeSet<String>,
     rows: Vec<Object>,
     previous: Vec<Value>,
     invocation: Object,
     active: BTreeMap<PathBuf, usize>,
     queue: VecDeque<usize>,
+    /// Rows whose latest attempt `grade prepare` is preparing, and rows whose latest attempt has its key.
+    preparing: BTreeSet<usize>,
+    prepared: HashSet<usize>,
+    deterministic: HashSet<usize>,
+    /// Mapped or blocked attempts waiting for their archive, and the number being archived.
+    unarchived: VecDeque<(usize, PathBuf)>,
+    archiving: usize,
+    retries_per_batch: usize,
+    max_retries: usize,
+    /// How long launches wait for a person to renew an expiring Claude sign-in before the queue stops.
+    sign_in_wait: Option<f64>,
     stopped: Option<Stop>,
     completed: usize,
 }
@@ -958,7 +1011,7 @@ struct Controller<'e> {
 /// and 5 when batches wait on blocked checks.
 pub fn execute(effects: &dyn Effects, run: &Run) -> R<u8> {
     let mut controller = Controller::new(effects, run)?;
-    controller.resume(run.limit)?;
+    controller.resume(run.limit, run.workers)?;
     controller.drive(run.limit, run.workers)
 }
 
@@ -976,6 +1029,13 @@ impl<'e> Controller<'e> {
         }
         let cap = authorized_cap(value)?;
         let stop_percent = quota_stop_percent(value, QUOTA_STOP_PERCENT)?;
+        let retries_per_batch =
+            optional_count(value, "transientRetriesPerBatch", RETRIES_PER_BATCH)?;
+        let max_retries = optional_count(value, "maxTransientRetries", MAX_RETRIES)?;
+        let sign_in_wait = match optional(value, "signInWaitSeconds") {
+            None => None,
+            Some(_) => Some(optional_count(value, "signInWaitSeconds", 0)? as f64),
+        };
         let grader = Grader::of(value)?;
         let (cli_version, client_path) = pin_client(
             effects,
@@ -1043,8 +1103,21 @@ impl<'e> Controller<'e> {
         if let Some(reference) = optional(value, "claimEvidence") {
             context.extend(["--claim-evidence".into(), checked(&root, reference)?.into()]);
         }
+        let mut plain_targets = BTreeSet::new();
+        if optional(value, "plainCacheTargets").is_some() {
+            field(value, "cacheReplacements")?;
+            for target in list(value, "plainCacheTargets")? {
+                let name = target.as_str().ok_or("expected a plain target name")?;
+                if !plan_order.iter().any(|(_, t)| t == name)
+                    || !plain_targets.insert(name.to_owned())
+                {
+                    return Err(format!("unknown or repeated plain cache target {name}"));
+                }
+            }
+        }
+        let mut replacements = Vec::new();
         if let Some(reference) = optional(value, "cacheReplacements") {
-            context.extend([
+            replacements.extend([
                 "--cache-replacements".into(),
                 checked(&root, reference)?.into(),
             ]);
@@ -1114,10 +1187,20 @@ impl<'e> Controller<'e> {
             groups,
             planned,
             context,
+            replacements,
+            plain_targets,
             rows,
             invocation,
             active: BTreeMap::new(),
             queue: VecDeque::new(),
+            preparing: BTreeSet::new(),
+            prepared: HashSet::new(),
+            deterministic: HashSet::new(),
+            unarchived: VecDeque::new(),
+            archiving: 0,
+            retries_per_batch,
+            max_retries,
+            sign_in_wait,
             stopped: None,
             completed: 0,
         })
@@ -1142,6 +1225,14 @@ impl<'e> Controller<'e> {
 
     fn set(&mut self, index: usize, key: &str, value: Value) {
         self.rows[index].insert(key.to_string(), value);
+    }
+
+    fn unset(&mut self, index: usize, key: &str) {
+        self.rows[index] = self.rows[index]
+            .iter()
+            .filter(|(name, _)| *name != key)
+            .map(|(name, value)| (name.clone(), value.clone()))
+            .collect();
     }
 
     fn relative(&self, attempt: &Path) -> R<String> {
@@ -1334,21 +1425,84 @@ impl<'e> Controller<'e> {
         stop
     }
 
-    fn within_quota(&mut self) -> R<bool> {
-        match self.quota() {
-            Some(reason) => {
-                say(&format!("Stopped at the plan's quota: {reason}"));
-                self.block(QUOTA_STOPPED, reason, 4)?;
-                Ok(false)
-            }
-            None => Ok(true),
+    /// Whether the last reading stops launches only because the stored Claude sign-in is about to expire.
+    fn only_the_sign_in_stops(&self) -> bool {
+        let Some(reading) = &self.gate.reading else {
+            return false;
+        };
+        let moment = self.effects.now();
+        let mut renewed = reading.clone();
+        if let Value::Object(object) = &mut renewed {
+            object.insert("claude_sign_in_expires_at".into(), Value::Null);
         }
+        subscription_meters::sign_in_expiring(reading, moment)
+            && matches!(self.gate.verdict(&renewed, moment), Ok((None, _)))
+    }
+
+    /// False when the plan's meters stop launches. With `signInWaitSeconds`, an expiring sign-in that is the only
+    /// stop holds launches without stopping the queue: once no session runs, the coordinator reads the meters every
+    /// five minutes until a person renews the sign-in or the wait runs out.
+    fn within_quota(&mut self) -> R<bool> {
+        let Some(mut reason) = self.quota() else {
+            return Ok(true);
+        };
+        let deadline = self.effects.elapsed() + self.sign_in_wait.unwrap_or_default();
+        let mut announced = false;
+        while self.only_the_sign_in_stops() {
+            let remaining = deadline - self.effects.elapsed();
+            if remaining <= 0.0 {
+                break;
+            }
+            if !self.active.is_empty() {
+                return Ok(false);
+            }
+            if !announced {
+                say(&format!(
+                    "Waiting for a renewed Claude sign-in: {reason}; checking every 5 minutes"
+                ));
+                announced = true;
+            }
+            self.effects.sleep(SIGN_IN_POLL_SECONDS.min(remaining));
+            if self.effects.elapsed() >= deadline {
+                break;
+            }
+            match self.quota() {
+                Some(stop) => reason = stop,
+                None if self.effects.elapsed() < deadline => return Ok(true),
+                None => break,
+            }
+        }
+        say(&format!("Stopped at the plan's quota: {reason}"));
+        self.block(QUOTA_STOPPED, reason, 4)?;
+        Ok(false)
     }
 
     fn reviews(&self, index: usize) -> &[Value] {
         self.groups
             .get(&self.batch(index))
             .map_or(&[], Vec::as_slice)
+    }
+
+    fn eligible_for_empty(&self, index: usize) -> bool {
+        let reviews = self.reviews(index);
+        !reviews.is_empty() && reviews.iter().all(|review| {
+            if !matches!(optional(review, "items"), Some(Value::Int(n)) if n == "0")
+                || !matches!(optional(review, "parseStatus").and_then(Value::as_str), Some("parsed" | "empty"))
+                || optional(review, "admission")
+                    .and_then(|admission| optional(admission, "state"))
+                    .and_then(Value::as_str) != Some("admitted")
+            {
+                return false;
+            }
+            optional(review, "review")
+                .and_then(|pin| optional(pin, "path"))
+                .and_then(Value::as_str)
+                .and_then(|path| read_json(&self.root.join(path)).ok())
+                .is_some_and(|doc| {
+                    crate::grade::clean_parse(&doc)
+                        && matches!(optional(&doc, "items"), Some(Value::Array(items)) if items.is_empty())
+                })
+        })
     }
 
     fn check_inputs(&self, index: usize) -> R<()> {
@@ -1399,6 +1553,9 @@ impl<'e> Controller<'e> {
             || !field(&record, "verdicts_present")?.truthy()
             || field(&record, "audit_violations")?.truthy();
         if failed {
+            if self.retried(index, attempt, &record)? {
+                return Ok(());
+            }
             self.set(index, "state", string("dispatch-failed"));
             return self.block(
                 "failed",
@@ -1477,7 +1634,8 @@ impl<'e> Controller<'e> {
         } else {
             self.set(index, "blockedChecks", Value::Array(Vec::new()));
         }
-        let evidence = self.archive(attempt)?;
+        self.unset(index, "evidence");
+        self.unarchived.push_back((index, attempt.to_path_buf()));
         if blocked {
             self.set(index, "blockedAttempt", string(self.relative(attempt)?));
         } else {
@@ -1500,7 +1658,6 @@ impl<'e> Controller<'e> {
             field(field(&record, "usage")?, "high")?.clone(),
         );
         self.set(index, "dispatchSha256", string(digest(&receipt)?));
-        self.set(index, "evidence", evidence);
         for (name, value) in identity {
             self.set(index, name, value);
         }
@@ -1528,63 +1685,206 @@ impl<'e> Controller<'e> {
         Ok(())
     }
 
-    fn archive(&self, attempt: &Path) -> R<Value> {
-        let bytes = |path: &Path| PyPath::new(pytext::os_bytes(path.as_os_str()));
-        grading_reports::archive_attempt(
-            &bytes(&self.root),
-            &bytes(attempt),
-            &bytes(&self.archives),
-        )
-        .map_err(|failure| format!("archiving {} failed: {}", shown(attempt), failure.line()))
+    /// Whether a failed session is one known to pass and gets its next attempt: the session exited with an error,
+    /// left no verdicts and no access violation, and its output shows an overloaded or failing provider, a dropped
+    /// connection or the plan's usage limit, within the authorization's retries. The failed attempt and its charge or
+    /// reservation stay; its `disposition.json` records the evidence.
+    fn retried(&mut self, index: usize, attempt: &Path, record: &Value) -> R<bool> {
+        let disposition = attempt.join("disposition.json");
+        if exists(&disposition)? {
+            if !retry_recorded(attempt)? {
+                return Ok(false);
+            }
+        } else {
+            let errored =
+                matches!(field(record, "exit_code")?, Value::Int(digits) if digits != "0");
+            if !errored
+                || field(record, "verdicts_present")?.truthy()
+                || field(record, "audit_violations")?.truthy()
+            {
+                return Ok(false);
+            }
+            let work = resolved(&attempt.join("work"))?;
+            let mut output = String::new();
+            for name in ["stdout.txt", "stdout.jsonl", "stderr.txt"] {
+                let path = work.join(name);
+                if path.is_file() {
+                    let read = std::fs::read(&path)
+                        .map_err(|error| format!("cannot read {}: {error}", shown(&path)))?;
+                    output += &transient::last_characters(&String::from_utf8_lossy(&read), 20_000);
+                }
+            }
+            let Some((kind, evidence)) = transient::classify(&output) else {
+                return Ok(false);
+            };
+            let (mut tried, mut total) = (0, 0);
+            for reservation in reservations(&self.directory)? {
+                let earlier = reservation.parent().unwrap_or(&self.directory);
+                if retry_recorded(earlier)? {
+                    total += 1;
+                    tried += usize::from(earlier.parent() == attempt.parent());
+                }
+            }
+            let label = format!(
+                "{} {}",
+                self.label(index),
+                shown(Path::new(attempt.file_name().unwrap_or_default()))
+            );
+            if tried >= self.retries_per_batch || total >= self.max_retries {
+                say(&format!(
+                    "{label} failed ({kind}) and the retries are spent"
+                ));
+                return Ok(false);
+            }
+            let recorded: Object = [
+                ("decision", "retry".to_string()),
+                ("kind", kind.to_string()),
+                ("evidence", transient::first_characters(&evidence, 600)),
+                ("at", iso_now(self.effects.now())),
+                ("by", "bench-tools regrade run".to_string()),
+                (
+                    "note",
+                    "The failure is one known to pass; the batch gets its next attempt and this attempt's charge \
+                     or reservation stays in the total."
+                        .to_string(),
+                ),
+            ]
+            .into_iter()
+            .map(|(name, value)| (name.to_string(), string(value)))
+            .collect();
+            create_new(&disposition, &indented(&Value::Object(recorded)))?;
+            if kind == transient::USAGE_LIMIT {
+                self.gate.reading = None;
+            }
+            say(&format!(
+                "Retrying {label} ({kind}): {}",
+                transient::first_characters(&evidence, 200)
+            ));
+        }
+        let number = attempt_number(attempt)
+            .ok_or_else(|| format!("{} is not a numbered attempt", shown(attempt)))?;
+        let next = attempt.with_file_name(format!("attempt-{}", number + 1));
+        std::fs::create_dir_all(&next)
+            .map_err(|error| format!("cannot create {}: {error}", shown(&next)))?;
+        self.set(index, "state", string("pending"));
+        self.prepared.remove(&index);
+        self.queue.push_back(index);
+        self.save_running()?;
+        Ok(true)
     }
 
-    fn preflight(&mut self) -> R<()> {
-        let mut runs: Vec<(String, Vec<String>)> = Vec::new();
+    /// Record an archive a background step made, once its receipt and archive still hash to their pins.
+    fn archived(&mut self, index: usize, attempt: &Path, outcome: R<Value>) -> R<()> {
+        let evidence = outcome?;
+        let receipt = read_json(&checked(&self.root, &evidence)?)?;
+        checked(&self.root, field(&receipt, "archive")?)?;
+        if self.relative(attempt)? == self.row_text(index, "workspace") {
+            self.set(index, "evidence", evidence);
+        }
+        self.save_running()
+    }
+
+    fn preflight(&mut self, workers: usize) -> R<()> {
+        let mut runs: Vec<(String, bool, Vec<String>)> = Vec::new();
         for index in self.queue.clone() {
             self.check_inputs(index)?;
+            if self.deterministic.contains(&index) {
+                continue;
+            }
             let (run, target) = self.batch(index);
-            match runs.iter_mut().find(|(name, _)| *name == run) {
-                Some((_, targets)) => targets.push(target),
-                None => runs.push((run, vec![target])),
+            let plain = self.plain_targets.contains(&target);
+            match runs
+                .iter_mut()
+                .find(|(name, p, _)| *name == run && *p == plain)
+            {
+                Some((_, _, targets)) => targets.push(target),
+                None => runs.push((run, plain, vec![target])),
+            }
+        }
+        // Each process loads the current inventory and may build a toolchain. Bound their
+        // memory even when a larger host requests more concurrent grader sessions.
+        let width = workers.clamp(1, 4);
+        let total = runs
+            .iter()
+            .map(|(_, _, targets)| targets.len())
+            .sum::<usize>();
+        let per_step = total.div_ceil(width);
+        let mut groups = Vec::new();
+        for (run, plain, targets) in runs {
+            let parts = targets.len().div_ceil(per_step);
+            let mut split = vec![Vec::new(); parts];
+            for (i, target) in targets.into_iter().enumerate() {
+                split[i % parts].push(target);
+            }
+            for targets in split {
+                groups.push((run.clone(), plain, targets));
             }
         }
         let logs = self.directory.join("preflight");
         std::fs::create_dir_all(&logs)
             .map_err(|error| format!("cannot create {}: {error}", shown(&logs)))?;
-        for (run, targets) in runs {
-            let scratch = self.workspaces.join(hex_id()?);
-            let mut args: Vec<OsString> = vec![
-                "grade".into(),
-                "preflight".into(),
-                "--run".into(),
-                run.clone().into(),
-                "--work-root".into(),
-                scratch.join("work").into(),
-                "--key-root".into(),
-                scratch.join("keys").into(),
-                "--model".into(),
-                self.grader.model.clone().into(),
-                "--expected-cli-version".into(),
-                self.cli_version.clone().into(),
-            ];
-            args.extend(self.context.iter().cloned());
-            for target in targets {
-                args.extend(["--target".into(), target.into()]);
-            }
-            if self.cap.is_none() {
-                args.push("--allow-unbounded".into());
-            }
-            let log = unused_log(&logs.join(format!("{}.log", run_name(&run))))?;
-            let code = self.step(args, &log)?;
-            if code != 0 {
-                return self.block(
-                    "failed",
-                    format!("Queue preflight failed for {run}"),
-                    exit(code),
-                );
+        for wave in groups.chunks(width) {
+            let results = std::thread::scope(|scope| {
+                let controller = &*self;
+                let mut steps = Vec::new();
+                for (slot, (run, plain, targets)) in wave.iter().enumerate() {
+                    let name = if width == 1 {
+                        format!("{}.log", run_name(run))
+                    } else {
+                        format!("{slot}-{}.log", run_name(run))
+                    };
+                    let log = unused_log(&logs.join(name))?;
+                    steps.push(
+                        scope.spawn(move || controller.preflight_step(run, *plain, targets, &log)),
+                    );
+                }
+                steps
+                    .into_iter()
+                    .map(|step| step.join().unwrap())
+                    .collect::<R<Vec<_>>>()
+            })?;
+            for ((run, _, _), code) in wave.iter().zip(results) {
+                if code != 0 {
+                    return self.block(
+                        "failed",
+                        format!("Queue preflight failed for {run}"),
+                        exit(code),
+                    );
+                }
             }
         }
         Ok(())
+    }
+
+    fn preflight_step(&self, run: &str, plain: bool, targets: &[String], log: &Path) -> R<i32> {
+        let scratch = self.workspaces.join(hex_id()?);
+        let mut args: Vec<OsString> = vec![
+            "grade".into(),
+            "preflight".into(),
+            "--run".into(),
+            run.into(),
+            "--work-root".into(),
+            scratch.join("work").into(),
+            "--key-root".into(),
+            scratch.join("keys").into(),
+            "--model".into(),
+            self.grader.model.clone().into(),
+            "--expected-cli-version".into(),
+            self.cli_version.clone().into(),
+            "--probe-cache".into(),
+            self.directory.join("client-probe").into(),
+        ];
+        args.extend(self.context.iter().cloned());
+        if !plain {
+            args.extend(self.replacements.iter().cloned());
+        }
+        for target in targets {
+            args.extend(["--target".into(), target.into()]);
+        }
+        if self.cap.is_none() {
+            args.push("--allow-unbounded".into());
+        }
+        self.step(args, log)
     }
 
     /// What the cap allows the row now.
@@ -1662,13 +1962,74 @@ impl<'e> Controller<'e> {
             Some(budget) => args.extend(["--max-budget-usd".into(), budget.cents().into()]),
         }
         args.extend(["--timeout".into(), self.grader.timeout.to_string().into()]);
+        args.extend([
+            "--probe-cache".into(),
+            self.directory.join("client-probe").into(),
+        ]);
         Ok(args)
     }
 
-    fn launch(&mut self, index: usize) -> R<Launched> {
+    /// The `grade prepare` step the row's latest attempt still needs, once its workspace pointer exists; `None` when
+    /// the attempt already has its key.
+    fn stage(&mut self, index: usize) -> R<Option<Job>> {
         let (run, target) = self.batch(index);
         self.check_inputs(index)?;
         let attempt = self.latest_attempt(index)?;
+        std::fs::create_dir_all(&attempt)
+            .map_err(|error| format!("cannot create {}: {error}", shown(&attempt)))?;
+        let work = self.workspace(&attempt)?;
+        let key = attempt.join("key.json");
+        let workspace = self.relative(&attempt)?;
+        self.set(index, "workspace", string(workspace));
+        if exists(&key)? {
+            self.prepared.insert(index);
+            return Ok(None);
+        }
+        let plain = self.plain_targets.contains(&target);
+        let step = if self.deterministic.contains(&index) {
+            "prepare-empty"
+        } else {
+            "prepare"
+        };
+        let mut args: Vec<OsString> = vec![
+            "grade".into(),
+            step.into(),
+            "--run".into(),
+            run.into(),
+            "--target".into(),
+            target.into(),
+            "--work".into(),
+            work.into(),
+            "--key".into(),
+            key.into(),
+        ];
+        args.extend(self.context.iter().cloned());
+        if !plain {
+            args.extend(self.replacements.iter().cloned());
+        }
+        Ok(Some(Job {
+            log: attempt.join("prepare.log"),
+            attempt,
+            args,
+        }))
+    }
+
+    /// Settle a background `grade prepare`; a failed one stops new launches.
+    fn prepared_with(&mut self, index: usize, code: std::io::Result<i32>) -> R<()> {
+        self.preparing.remove(&index);
+        let code =
+            code.map_err(|error| format!("cannot run bench-tools grade prepare: {error}"))?;
+        if code != 0 {
+            let label = self.label(index);
+            self.set(index, "state", string("prepare-failed"));
+            return self.block("failed", format!("Prepare failed for {label}"), exit(code));
+        }
+        self.prepared.insert(index);
+        Ok(())
+    }
+
+    /// Reserve and start the dispatch of a row whose latest attempt is prepared.
+    fn launch(&mut self, index: usize) -> R<Launched> {
         let Quote {
             budget,
             settled,
@@ -1687,37 +2048,11 @@ impl<'e> Controller<'e> {
         if !self.within_quota()? {
             return Ok(Launched::Waits);
         }
-        std::fs::create_dir_all(&attempt)
-            .map_err(|error| format!("cannot create {}: {error}", shown(&attempt)))?;
-        let work = self.workspace(&attempt)?;
+        let (run, target) = self.batch(index);
+        self.check_inputs(index)?;
+        let attempt = self.latest_attempt(index)?;
+        let work = resolved(&attempt.join("work"))?;
         let key = attempt.join("key.json");
-        let workspace = self.relative(&attempt)?;
-        self.set(index, "workspace", string(workspace));
-        if !exists(&key)? {
-            let mut prepare: Vec<OsString> = vec![
-                "grade".into(),
-                "prepare".into(),
-                "--run".into(),
-                run.clone().into(),
-                "--target".into(),
-                target.clone().into(),
-                "--work".into(),
-                work.clone().into(),
-                "--key".into(),
-                key.clone().into(),
-            ];
-            prepare.extend(self.context.iter().cloned());
-            let code = self.step(prepare, &attempt.join("prepare.log"))?;
-            if code != 0 {
-                self.set(index, "state", string("prepare-failed"));
-                self.block(
-                    "failed",
-                    format!("Prepare failed for {run}/{target}"),
-                    exit(code),
-                )?;
-                return Ok(Launched::Left(None));
-            }
-        }
         let prepared = read_json(&key)?;
         if optional(&prepared, "input_fingerprint").and_then(Value::as_str)
             != self.planned.get(&(run, target)).map(String::as_str)
@@ -1727,7 +2062,9 @@ impl<'e> Controller<'e> {
                 shown(&attempt)
             ));
         }
-        if let Some(reference) = optional(&self.authorization.value, "cacheReplacements") {
+        if !self.plain_targets.contains(&self.batch(index).1)
+            && let Some(reference) = optional(&self.authorization.value, "cacheReplacements")
+        {
             checked(&self.root, reference)?;
             let consumed = ["runner_deviation", "provisioning", "manifest", "sha256"]
                 .iter()
@@ -1743,9 +2080,6 @@ impl<'e> Controller<'e> {
         let args = self.dispatch_arguments(&work, &key, budget)?;
         if digest(&self.authorization.path)? != self.authorization.sha256 {
             return Err("authorization changed before reservation".into());
-        }
-        if !self.within_quota()? {
-            return Ok(Launched::Waits);
         }
         let reservation: Object = [
             (
@@ -1786,12 +2120,70 @@ impl<'e> Controller<'e> {
         })))
     }
 
+    /// File a prepared empty batch's deterministic verdicts: no reservation, quota reading or session.
+    fn file_empty(&mut self, index: usize) -> R<()> {
+        let (run, target) = self.batch(index);
+        self.check_inputs(index)?;
+        let attempt = self.latest_attempt(index)?;
+        let work = resolved(&attempt.join("work"))?;
+        let key = attempt.join("key.json");
+        let fingerprint = self
+            .planned
+            .get(&(run.clone(), target.clone()))
+            .cloned()
+            .unwrap_or_default();
+        if optional(&read_json(&key)?, "input_fingerprint").and_then(Value::as_str)
+            != Some(fingerprint.as_str())
+        {
+            return Err(format!(
+                "prepared inputs differ from the authorized plan: {}",
+                shown(&attempt)
+            ));
+        }
+        let map_log = unused_log(&attempt.join("map.log"))?;
+        let code = self.step(
+            vec![
+                "grade".into(),
+                "map-empty".into(),
+                "--root".into(),
+                self.root.clone().into(),
+                "--work".into(),
+                work.into(),
+                "--key".into(),
+                key.into(),
+            ],
+            &map_log,
+        )?;
+        if code != 0 {
+            self.set(index, "state", string("mapping-failed"));
+            say(&tail(&map_log, 2400));
+            return self.block(
+                "failed",
+                format!("Mapping failed for {run}/{target}"),
+                exit(code),
+            );
+        }
+        self.set(index, "blockedChecks", Value::Array(Vec::new()));
+        self.set(index, "blockedAttempt", Value::Null);
+        self.set(index, "assessor", string(crate::grade::DETERMINISTIC_EMPTY));
+        self.set(index, "state", string("mapped"));
+        self.set(index, "inputFingerprint", string(fingerprint));
+        self.unset(index, "evidence");
+        self.unarchived.push_back((index, attempt));
+        self.completed += 1;
+        self.save_running()?;
+        say(&format!(
+            "Mapped {run}/{target} without a grader: every review is admitted, parsed and empty"
+        ));
+        Ok(())
+    }
+
     fn limited(&self, limit: Option<usize>, extra: usize) -> bool {
         limit.is_some_and(|limit| limit > 0 && self.completed + extra >= limit)
     }
 
     /// Settle every reserved attempt a stopped run left and queue every row with no reservation.
-    fn resume(&mut self, limit: Option<usize>) -> R<()> {
+    fn resume(&mut self, limit: Option<usize>, workers: usize) -> R<()> {
         for reservation in reservations(&self.directory)? {
             let saved = read_json(&reservation)?;
             if text(&saved, "authorizationSha256")? != self.authorization.sha256 {
@@ -1802,16 +2194,29 @@ impl<'e> Controller<'e> {
             }
         }
         for index in 0..self.rows.len() {
+            if self.rows[index].get("evidence").is_some() {
+                continue;
+            }
+            let field = match self.row_text(index, "state").as_str() {
+                BLOCKED_CHECK => "blockedAttempt",
+                "mapped" => "workspace",
+                _ => continue,
+            };
+            let attempt = self.root.join(self.row_text(index, field));
+            self.unarchived.push_back((index, attempt));
+        }
+        if !self.unarchived.is_empty() {
+            self.run_steps(None, 0)?;
+            if self.stopped.is_some() {
+                return Ok(());
+            }
+        }
+        for index in 0..self.rows.len() {
             if self.row_text(index, "state") == "mapped"
                 || (self.row_text(index, "state") == BLOCKED_CHECK
                     && self.row_text(index, "blockedAttempt")
                         == self.relative(&self.latest_attempt(index)?)?)
             {
-                if self.rows[index].get("evidence").is_none() {
-                    let attempt = self.root.join(self.row_text(index, "workspace"));
-                    let evidence = self.archive(&attempt)?;
-                    self.set(index, "evidence", evidence);
-                }
                 continue;
             }
             let attempt = self.latest_attempt(index)?;
@@ -1826,68 +2231,183 @@ impl<'e> Controller<'e> {
         if self.queue.is_empty() || self.stopped.is_some() || self.limited(limit, 0) {
             return Ok(());
         }
-        let quoted = self.quote(self.queue[0]);
+        for &index in &self.queue {
+            if self.eligible_for_empty(index) {
+                self.deterministic.insert(index);
+            }
+        }
+        let Some(&first_paid) = self
+            .queue
+            .iter()
+            .find(|index| !self.deterministic.contains(*index))
+        else {
+            return Ok(());
+        };
+        let quoted = self.quote(first_paid);
         let funded = match quoted {
             Ok(quote) => self.fundable(quote.budget, quote.settled),
             Err(error) => Err(error),
         };
         if self.guarded("Queue budget", funded)? == Some(true) && self.within_quota()? {
-            let outcome = self.preflight();
+            let started = self.effects.elapsed();
+            let outcome = self.preflight(workers);
+            let seconds = self.effects.elapsed() - started;
+            self.invocation.insert(
+                "preflightSeconds".into(),
+                Value::Float((seconds * 1000.0).round() / 1000.0),
+            );
             self.guarded("Queue preflight", outcome)?;
         }
         Ok(())
     }
 
-    fn drive(&mut self, limit: Option<usize>, workers: usize) -> R<u8> {
-        let effects = self.effects;
-        let (sender, finished) = mpsc::channel::<(PathBuf, std::io::Result<i32>)>();
-        std::thread::scope(|scope| -> R<()> {
-            loop {
-                while let Some(&index) = self.queue.front() {
-                    if self.stopped.is_some()
-                        || self.active.len() >= workers
-                        || self.limited(limit, self.active.len())
-                    {
-                        break;
-                    }
-                    let outcome = self.launch(index);
-                    let label = self.label(index);
-                    match self.guarded(&label, outcome)? {
-                        Some(Launched::Waits) => break,
-                        Some(Launched::Left(job)) => {
-                            self.queue.pop_front();
-                            if let Some(job) = job {
-                                let sender = sender.clone();
-                                let path = self.client_path.clone();
-                                scope.spawn(move || {
-                                    let code = effects.step(&job.args, &job.log, &path);
-                                    let _ = sender.send((job.attempt, code));
-                                });
-                            }
-                        }
-                        None => {
-                            self.queue.pop_front();
-                        }
-                    }
+    /// Stage the rows at the head of the queue, as many as `workers` and the limit allow, so each has a prepared
+    /// workspace waiting when a dispatch slot frees; the `grade prepare` steps to start, at most `BACKGROUND_STEPS` at
+    /// once.
+    fn prefetch(&mut self, limit: Option<usize>, workers: usize) -> R<Vec<(usize, Job)>> {
+        let room = match limit.filter(|limit| *limit > 0) {
+            Some(limit) => limit.saturating_sub(self.completed + self.active.len()),
+            None => usize::MAX,
+        };
+        let ahead: Vec<usize> = self.queue.iter().copied().take(workers.min(room)).collect();
+        let mut jobs = Vec::new();
+        for index in ahead {
+            if self.stopped.is_some() || self.preparing.len() >= BACKGROUND_STEPS {
+                break;
+            }
+            if self.preparing.contains(&index) || self.prepared.contains(&index) {
+                continue;
+            }
+            let outcome = self.stage(index);
+            let label = self.label(index);
+            if let Some(Some(job)) = self.guarded(&label, outcome)? {
+                self.preparing.insert(index);
+                jobs.push((index, job));
+            }
+        }
+        Ok(jobs)
+    }
+
+    /// The dispatches to start for prepared rows at the head of the queue.
+    fn launches(&mut self, limit: Option<usize>, workers: usize) -> R<Vec<Job>> {
+        let mut jobs = Vec::new();
+        while let Some(&index) = self.queue.front() {
+            if self.stopped.is_some()
+                || self.limited(limit, self.active.len())
+                || !self.prepared.contains(&index)
+            {
+                break;
+            }
+            if self.deterministic.contains(&index) {
+                self.queue.pop_front();
+                self.prepared.remove(&index);
+                let outcome = self.file_empty(index);
+                let label = self.label(index);
+                self.guarded(&label, outcome)?;
+                continue;
+            }
+            if self.active.len() >= workers {
+                break;
+            }
+            let outcome = self.launch(index);
+            let label = self.label(index);
+            match self.guarded(&label, outcome)? {
+                Some(Launched::Waits) => break,
+                Some(Launched::Left(job)) => {
+                    self.queue.pop_front();
+                    self.prepared.remove(&index);
+                    jobs.extend(job);
                 }
-                if self.active.is_empty() {
-                    return Ok(());
-                }
-                let first = finished.recv().map_err(|error| error.to_string())?;
-                let mut done = vec![first];
-                done.extend(finished.try_iter());
-                for (attempt, code) in done {
-                    let Some(index) = self.active.remove(&attempt) else {
-                        continue;
-                    };
-                    let outcome = code
-                        .map_err(|error| format!("dispatch did not run: {error}"))
-                        .and_then(|code| self.settle(index, &attempt, code));
-                    let label = self.label(index);
-                    self.guarded(&label, outcome)?;
+                None => {
+                    self.queue.pop_front();
                 }
             }
-        })?;
+        }
+        Ok(jobs)
+    }
+
+    fn finish(&mut self, event: Event) -> R<()> {
+        match event {
+            Event::Prepared(index, code) => {
+                let outcome = self.prepared_with(index, code);
+                let label = self.label(index);
+                self.guarded(&label, outcome)?;
+            }
+            Event::Dispatched(attempt, code) => {
+                let Some(index) = self.active.remove(&attempt) else {
+                    return Ok(());
+                };
+                let outcome = code
+                    .map_err(|error| format!("dispatch did not run: {error}"))
+                    .and_then(|code| self.settle(index, &attempt, code));
+                let label = self.label(index);
+                self.guarded(&label, outcome)?;
+            }
+            Event::Archived(index, attempt, evidence) => {
+                self.archiving -= 1;
+                let outcome = self.archived(index, &attempt, evidence);
+                let label = self.label(index);
+                self.guarded(&label, outcome)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Run the queue: the coordinator alone reserves, maps and writes status, while background threads prepare the
+    /// next batches, run the reserved dispatches and archive mapped attempts. It returns once nothing is left in
+    /// flight, so every archive has been made and checked.
+    fn run_steps(&mut self, limit: Option<usize>, workers: usize) -> R<()> {
+        let effects = self.effects;
+        let (sender, events) = mpsc::channel::<Event>();
+        std::thread::scope(|scope| -> R<()> {
+            loop {
+                loop {
+                    for (index, job) in self.prefetch(limit, workers)? {
+                        let (sender, path) = (sender.clone(), self.client_path.clone());
+                        scope.spawn(move || {
+                            let code = effects.step(&job.args, &job.log, &path);
+                            let _ = sender.send(Event::Prepared(index, code));
+                        });
+                    }
+                    let filed = self.completed;
+                    let launched = self.launches(limit, workers)?;
+                    if launched.is_empty() && self.completed == filed {
+                        break;
+                    }
+                    for job in launched {
+                        let (sender, path) = (sender.clone(), self.client_path.clone());
+                        scope.spawn(move || {
+                            let code = effects.step(&job.args, &job.log, &path);
+                            let _ = sender.send(Event::Dispatched(job.attempt, code));
+                        });
+                    }
+                }
+                while self.archiving < BACKGROUND_STEPS
+                    && let Some((index, attempt)) = self.unarchived.pop_front()
+                {
+                    self.archiving += 1;
+                    let sender = sender.clone();
+                    let (root, archives) = (self.root.clone(), self.archives.clone());
+                    scope.spawn(move || {
+                        let evidence = archive(&root, &attempt, &archives);
+                        let _ = sender.send(Event::Archived(index, attempt, evidence));
+                    });
+                }
+                if self.active.is_empty() && self.preparing.is_empty() && self.archiving == 0 {
+                    return Ok(());
+                }
+                let first = events.recv().map_err(|error| error.to_string())?;
+                let mut done = vec![first];
+                done.extend(events.try_iter());
+                for event in done {
+                    self.finish(event)?;
+                }
+            }
+        })
+    }
+
+    fn drive(&mut self, limit: Option<usize>, workers: usize) -> R<u8> {
+        self.run_steps(limit, workers)?;
         if let Some(code) = self.stopped.as_ref().map(|stop| stop.code) {
             self.save_running()?;
             return Ok(code);
@@ -1910,6 +2430,20 @@ impl<'e> Controller<'e> {
         self.save("mapped", Some("Awaiting the declared evaluator audit"))?;
         Ok(0)
     }
+}
+
+/// Whether `attempt` holds a `disposition.json` that gave its batch another attempt.
+fn retry_recorded(attempt: &Path) -> R<bool> {
+    let path = attempt.join("disposition.json");
+    Ok(exists(&path)?
+        && optional(&read_json(&path)?, "decision").and_then(Value::as_str) == Some("retry"))
+}
+
+/// Archive an attempt's evidence under `archives`; the reference to its `evidence.json`.
+fn archive(root: &Path, attempt: &Path, archives: &Path) -> R<Value> {
+    let bytes = |path: &Path| PyPath::new(pytext::os_bytes(path.as_os_str()));
+    grading_reports::archive_attempt(&bytes(root), &bytes(attempt), &bytes(archives))
+        .map_err(|failure| format!("archiving {} failed: {}", shown(attempt), failure.line()))
 }
 
 /// The current input fingerprint of each planned batch. Stale saved grades are refused here, before any dispatch,

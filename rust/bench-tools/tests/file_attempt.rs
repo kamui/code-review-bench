@@ -1620,6 +1620,70 @@ fn truncated_child_repaired_from_its_receipt_files_the_receipt_output_and_where_
     );
 }
 
+fn session_repair_attempt(f: &Fixture, request: Option<&str>) -> PathBuf {
+    let attempt = f.attempt("att-001", Harness::Claude, Some(0));
+    let unfinished = Reply {
+        request,
+        stop_reason: None,
+        output: 20,
+        ..Reply::default()
+    };
+    let last = Reply {
+        request: Some("r2"),
+        ..Reply::default()
+    };
+    write(
+        &attempt.join("home/.claude/projects/p/s1/subagents/agent-a1.jsonl"),
+        lines(&[
+            review_target("main...review-head high"),
+            unfinished.json(),
+            last.json(),
+        ]),
+    );
+    write(
+        &attempt.join("home/.claude/projects/p/s1.jsonl"),
+        session_totals(2),
+    );
+    attempt
+}
+
+#[test]
+fn an_unnamed_request_cannot_be_completed_from_session_totals() {
+    let f = Fixture::new("session-unnamed");
+    let attempt = session_repair_attempt(&f, None);
+    let missing_output_cost = (50.0 - 20.0) * 10.0 / 1e6;
+    assert_unknown_total(
+        &f.filed(&attempt, Harness::Claude),
+        Some(2.0 * captured() - missing_output_cost),
+    );
+}
+
+#[test]
+fn unfinished_request_the_session_totals_pin_files_their_output_and_where_it_came_from() {
+    let f = Fixture::new("session-repaired");
+    let attempt = session_repair_attempt(&f, Some("r1"));
+    assert_complete(&f.filed(&attempt, Harness::Claude), 2.0 * captured());
+    let rows: Vec<String> = f
+        .requests(&attempt)
+        .iter()
+        .map(|row| {
+            format!(
+                "{} {} {}",
+                text(field(row, "request_id")),
+                text(field(row, "output_tokens")),
+                pyjson::dumps(field(row, "repaired"), &Dumps::default())
+            )
+        })
+        .collect();
+    assert_eq!(
+        rows,
+        [
+            r#"r1 50 {"session_totals": "m-1", "output_from": 20}"#,
+            "r2 50 null"
+        ]
+    );
+}
+
 /// A `claude-skill` attempt whose arm maps `haiku` to `m-2` and `sonnet` to `m-3`: the root on `step_root` starts
 /// one subagent with an Agent call whose `model` is the JSON `call`, the subagent runs `step_sub`, the session
 /// totals cover both, and `rates` is the attempt's rates file.
@@ -1974,6 +2038,68 @@ fn partial_parent_stream_prices_only_a_minimum() {
             .map(|row| text(field(row, "request_id")))
             .collect();
         assert_eq!(ids, ["r1"]);
+    }
+}
+
+#[test]
+fn only_valid_compaction_alone_gets_a_bounded_estimate() {
+    let f = Fixture::new("compaction");
+    for (case, totals, stop, exit) in [
+        ("bounded", session_totals(2), Some("end_turn"), 0),
+        ("empty-id", session_totals(2), Some("end_turn"), 0),
+        (
+            "other-session",
+            format!("{{\"sessionId\":\"other\"}}\n{}", session_totals(2)),
+            Some("end_turn"),
+            0,
+        ),
+        ("unfinished", session_totals(2), None, 0),
+        ("truncated", session_totals(2), Some("tool_use"), 0),
+        (
+            "negative",
+            session_totals(2).replace("20,", "9,"),
+            Some("end_turn"),
+            0,
+        ),
+        (
+            "missing",
+            session_totals(2).replace("inputTokens", "absent"),
+            Some("end_turn"),
+            0,
+        ),
+        ("stopped", session_totals(2), Some("end_turn"), 1),
+    ] {
+        let attempt = f.attempt(&f.next_id(), Harness::Claude, Some(exit));
+        let project = attempt.join("home/.claude/projects/p");
+        write(
+            &project.join("s1.jsonl"),
+            format!(
+                "{}{}",
+                lines(&[r#"{"type":"system","subtype":"compact_boundary"}"#.to_string()]),
+                totals
+            ),
+        );
+        write(
+            &project.join("s1/subagents/agent-a1.jsonl"),
+            claude_transcript(stop, if case == "empty-id" { "" } else { "r1" }),
+        );
+        let record = f.filed(&attempt, Harness::Claude);
+        if case == "bounded" {
+            assert_eq!(text(field(&record, "usage.metering_status")), "incomplete");
+            assert_eq!(
+                text(field(&record, "usage.cost_bounds_usd.estimate")),
+                "claude-compaction"
+            );
+            assert_amount(field(&record, "usage.priced_total_usd"), None, &record);
+            assert_amount(
+                field(&record, "usage.cost_bounds_usd.high"),
+                Some(0.00209),
+                &record,
+            );
+            assert_eq!(f.requests(&attempt).len(), 1);
+        } else {
+            assert_unknown_total(&record, Some(captured()));
+        }
     }
 }
 

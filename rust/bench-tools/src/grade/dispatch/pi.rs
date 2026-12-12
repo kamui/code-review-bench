@@ -5,8 +5,8 @@ use super::{
     Dispatch, Outcome, SignIn, already_dispatched, append_charge, check_effort, checked_batch,
     client, client_preflight, enforcement, exclusive, exit_value, field_models, get, hold,
     identities, inconsistent, indented, input, insert, json, named, now, object, path_text,
-    problems_after, rate_for, read_bytes, record_logs, released, resolved_work, session, shown,
-    start_directory, strings, text, write_file,
+    problems_after, publish_receipt, rate_for, read_bytes, record_logs, released, resolved_work,
+    session, shown, start_directory, strings, text, write_file,
 };
 use crate::current_grading::R;
 use crate::grade::Runner;
@@ -176,7 +176,13 @@ pub(super) fn dispatch(runner: &Runner, options: &Dispatch) -> R<Outcome> {
     if !shown_package.is_empty() {
         return inconsistent(shown_package.join("\n"));
     }
-    let mut enforcement = enforcement(runner, &work, &options.key, model)?;
+    let mut enforcement = enforcement(
+        runner,
+        &work,
+        &options.key,
+        model,
+        options.client.probe_cache.as_deref(),
+    )?;
     let rate = rate_for(runner, model)?.unwrap_or(Value::Null);
     let session_id = clean_context::uuid4().map_err(input)?;
     let held = hold(runner)?;
@@ -213,10 +219,7 @@ pub(super) fn dispatch(runner: &Runner, options: &Dispatch) -> R<Outcome> {
     ] {
         insert(&mut record, name, value);
     }
-    write_file(
-        &work.join("dispatch.json"),
-        format!("{}\n", indented(&record)),
-    )?;
+    publish_receipt(&work, &record)?;
 
     let field = |name: &str| get(&result, name).cloned().unwrap_or(Value::Null);
     let usage = field("usage");

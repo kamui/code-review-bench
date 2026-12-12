@@ -8,6 +8,7 @@ mod grading_fixture;
 #[path = "support/runtime_store.rs"]
 mod runtime_store;
 
+use bench_tools::grading_tools::{self, Host, Tools};
 use bench_tools::pyjson::{self, Dumps, Duplicates, Value};
 use bench_tools::sha256;
 use grading_fixture::{RUN, TARGET, Variant};
@@ -161,6 +162,7 @@ struct Replacements {
 
 impl Drop for Replacements {
     fn drop(&mut self) {
+        let _ = fs::remove_dir(self.work.join("cache-ovlwork/work"));
         let _ = Command::new("chmod")
             .arg("-R")
             .arg("u+w")
@@ -378,10 +380,29 @@ fn replacement_restores_without_changing_frozen_target_and_pins_private_provenan
     assert!(fs::read_dir(&f.work).map_or(true, |mut entries| entries.next().is_none()));
     let done = f.prepare(&["--cache-replacements", s(&f.manifest)]);
     assert!(done.status.success(), "{}", both(&done));
-    assert_eq!(
-        fs::read_to_string(f.work.join("clone-cache/source")).unwrap(),
-        "package main\n"
-    );
+    let tools = Tools {
+        work: f.work.clone(),
+        policy: read(&f.work.join("command-policy.json")),
+        protected: vec![f.key.clone()],
+        bench_tools: None,
+        host: Host::current(),
+    };
+    let command = grading_tools::sandbox(
+        &tools,
+        &["cat".into(), "clone-cache/source".into()],
+        ".",
+        &[],
+        None,
+    )
+    .unwrap();
+    let source = Command::new(&command[0])
+        .args(&command[1..])
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .output()
+        .unwrap();
+    assert!(source.status.success(), "{}", both(&source));
+    assert_eq!(source.stdout, b"package main\n");
     assert_eq!(fs::read(&f.target_path).unwrap(), f.original);
     let key = read(&f.key);
     let snapshot = field(&key, "runner_deviation.provisioning");

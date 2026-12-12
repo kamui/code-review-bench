@@ -19,6 +19,7 @@
 //! stopped or finished, later starts do nothing until an operator removes `stopped` from launcher.json.
 
 use super::{Batch, Config, Effects, LaunchPolicy, attempts, joined, number, rounded, saved, utc};
+use crate::grade::transient::{self, first_characters, last_characters};
 use crate::pyjson::{Object, Value};
 use crate::regrade::{exists, field, indented, list, optional, read_json, say, shown, text};
 use crate::subscription_meters::Pinned;
@@ -28,18 +29,6 @@ use std::path::{Path, PathBuf};
 
 type R<T> = Result<T, String>;
 
-/// The failures known to pass, tried in order against the end of the session's output.
-const TRANSIENT: [(&str, &str); 3] = [
-    ("overloaded", r"(?i)overloaded|API Error: 529"),
-    (
-        "server-error",
-        r"(?i)API Error: 5\d\d|Internal server error|Connection error|ECONNRESET",
-    ),
-    (
-        "usage-limit",
-        r"(?i)usage limit|rate_limit_error|limit reached",
-    ),
-];
 const SIGN_IN_POLL_SECONDS: f64 = 300.0;
 const METER_RETRY_SECONDS: f64 = 600.0;
 
@@ -149,15 +138,6 @@ pub fn general(value: f64) -> String {
         let sign = if exponent < 0 { '-' } else { '+' };
         format!("{}e{sign}{:02}", trimmed(mantissa), exponent.abs())
     }
-}
-
-fn first_characters(text: &str, count: usize) -> String {
-    text.chars().take(count).collect()
-}
-
-fn last_characters(text: &str, count: usize) -> String {
-    let skip = text.chars().count().saturating_sub(count);
-    text.chars().skip(skip).collect()
 }
 
 fn get_f64(value: Option<&Value>, key: &str) -> Option<f64> {
@@ -596,14 +576,8 @@ impl<'e> Launcher<'e> {
                 output += &last_characters(&String::from_utf8_lossy(&read), 20_000);
             }
         }
-        for (kind, pattern) in TRANSIENT {
-            let pattern = regex::Regex::new(pattern).map_err(|error| error.to_string())?;
-            if let Some(found) = pattern.find(&output) {
-                let before = last_characters(&output[..found.start()], 120);
-                let after = first_characters(&output[found.end()..], 120);
-                let evidence = format!("{before}{}{after}", found.as_str()).replace('\n', " ");
-                return Ok((Some(kind), evidence));
-            }
+        if let Some((kind, evidence)) = transient::classify(&output) {
+            return Ok((Some(kind), evidence));
         }
         let log = std::fs::read(attempt.join("audit.log")).unwrap_or_default();
         let tail = last_characters(&String::from_utf8_lossy(&log), 400).replace('\n', " ");
@@ -697,7 +671,7 @@ impl<'e> Launcher<'e> {
                 "Retrying {name} after {attempt_name} failed ({kind}): {}",
                 first_characters(&evidence, 200)
             ))?;
-            wait_for_window |= kind == "usage-limit";
+            wait_for_window |= kind == transient::USAGE_LIMIT;
         }
         self.save()?;
         if wait_for_window
