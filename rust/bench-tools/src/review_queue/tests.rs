@@ -813,7 +813,7 @@ fn a_waiting_queue_outlasts_weekly_and_model_limits_and_a_sign_in_expiry() {
         r#"{"at": "2027-01-15T08:00:00Z", "claude": {"five_hour": {"utilization": 10}, "seven_day": {"utilization": 95}}}"#,
     ));
     let code = run_waiting(&fx, |wait| {
-        assert!(fx.launched().is_empty());
+        assert_eq!(fx.launched(), [] as [String; 0]);
         *fx.meters.borrow_mut() = Ok(match wait {
             1 => fable_meters(95.0),
             2 => claude_meters(10.0, START),
