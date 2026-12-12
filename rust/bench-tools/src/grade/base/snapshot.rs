@@ -17,9 +17,10 @@ const CHANNEL: &str = "BENCH_REGRADE_CONTROLLER";
 fn roots(clone: &Path) -> io::Result<Vec<(PathBuf, u64, u64)>> {
     let base = clone
         .parent()
-        .ok_or_else(|| io::Error::other("missing base"))?;
+        .ok_or_else(|| io::Error::other("missing base"))?
+        .canonicalize()?;
     let mounts = fs::read_to_string("/proc/self/mountinfo")?;
-    if mounts.is_empty() || !base.is_absolute() || base.to_str().is_none() {
+    if mounts.is_empty() || base.to_str().is_none() {
         return Err(io::Error::other("cannot verify base mounts"));
     }
     for line in mounts.lines() {
@@ -27,7 +28,7 @@ fn roots(clone: &Path) -> io::Result<Vec<(PathBuf, u64, u64)>> {
             .split_ascii_whitespace()
             .nth(4)
             .ok_or_else(|| io::Error::other("invalid mountinfo"))?;
-        if Path::new(&crate::skill_runner::unescape_mount(point)).starts_with(base) {
+        if Path::new(&crate::skill_runner::unescape_mount(point)).starts_with(&base) {
             return Err(io::Error::other("mount inside shared base"));
         }
     }
@@ -400,7 +401,9 @@ mod tests {
     use std::process::Command;
 
     fn base(label: &str) -> (Scratch, PathBuf) {
-        let scratch = Scratch::new(label);
+        let scratch = nix::unistd::mkdtemp(Path::new("/dev/shm/bench-watch-XXXXXX"))
+            .map(Scratch)
+            .unwrap_or_else(|_| Scratch::new(label));
         let clone = scratch.0.join("clone");
         fs::create_dir_all(clone.join("node modules")).unwrap();
         fs::write(clone.join("node modules/dep"), "old").unwrap();
@@ -456,7 +459,10 @@ mod tests {
             );
             return;
         }
-        let (scratch, clone) = base("nested-mount");
+        let (scratch, _) = base("nested-mount");
+        let store = scratch.0.join("store");
+        std::os::unix::fs::symlink(".", &store).unwrap();
+        let clone = store.join("clone");
         protect(&clone).unwrap();
         let watch = Watch::start(&clone).unwrap();
         let replacement = scratch.0.join("replacement");
