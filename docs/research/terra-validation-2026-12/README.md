@@ -1,6 +1,35 @@
 # Terra grading validation, 2026-12-12
 
-All 16 Terra batches passed no-charge preflight. **No grader ran and no money was reserved.** The weekly subscription meter was at 99%, above the 95% stop. The [original hold](../terra-builtin-2026-11-13/grading/coordination-hold.v1.json) recorded no prior dispatch or reservation. The checked regrading archives and local queue records showed no later Terra grading charge. Recheck outstanding reservations before starting.
+**All 16 control batches mapped.** The four-worker queue used 48.3 active seconds per batch, down 68.8% from the historical average. Effective parallelism reached 1.90×, short of the 3× target. The policy v4 pipeline produced an empty digest and awaits owner ratification. The staged grades remain outside the published scorecard.
+
+## Live controls
+
+The [live measurements](live.v1.json) cover the original and matched Terra runs. The [original hold](../terra-builtin-2026-11-13/grading/coordination-hold.v1.json) and local records showed no earlier charge or outstanding reservation. The first invocation stopped at 99% weekly usage before launching a grader. After the weekly meter reset to 0%, the controller resumed with four workers, the 95% quota stop and a $38 cap. It used Claude Code 2.1.346 with Opus 5.5 at high effort.
+
+| Queue measurement | Result |
+| --- | ---: |
+| First invocation, stopped before dispatch | 18.409 s |
+| Resumed invocation, including preflight and filing | 754.473 s |
+| Total active queue time | 772.882 s |
+| Summed grader session time | 1,465 s |
+| Peak simultaneous sessions | 4 |
+| Settled list-price equivalent | $10.600214 |
+| Outstanding reservations | $0 |
+| Evidence archives and receipts | 2,550,607 bytes |
+
+The [rule-v6 run](../rule-v6-regrade-2026-11-06/README.md) used 8.35 active hours for 194 batches, or 154.9 s each. This comparison uses the same queue boundary and includes the quota-stopped invocation. It is a historical comparison across different workloads. The Terra slice has three empty batches and 69 admitted items. It does not measure the cost of a separate second-pass audit.
+
+The first session began about 237 s after the pipeline resumed. All 13 nonempty batches reused a single 5.444 s local client probe and ran with read-only base snapshots and overlay caches. The repeats reused a separate 5.372 s probe. Each dispatch records the original probe duration. Concurrent work prevents interpreting the sum as elapsed time saved. The last session finished about 15 s before the final queue status was written. The controller records `startedAt` after setup, while `wallSeconds` includes setup. The elapsed time from the first queue lock to the final status was about 3 h 47 min including the overnight pause, or 0.11× effective parallelism.
+
+Dividing session time by active queue time gives 1.90×. Excluding the stopped invocation gives 1.94×. Perfect scheduling of 1,465 session seconds on four workers would require 366.25 s after startup. With 237 s before dispatch, the queue could reach at most 2.43×. Reaching 3× on this workload leaves at most 122.1 s for startup and all other time outside four fully occupied workers. The host also prepared a separate review checkout during preflight. No other benchmark controller ran alongside grading.
+
+Each control batch has a `wallSeconds` estimate in the [measurement file](live.v1.json), from creation of its workspace link through writing its archive receipt. These intervals include time waiting for dispatch or filing and overlap across batches. Shared preflight is outside those intervals. Free space on the host fell by 13.93 GiB during the resumed pipeline, including shared bases and concurrent checkout activity. Only the archive and receipt sizes above measure retained grading evidence directly.
+
+### Integrity and adjudication
+
+All 16 input fingerprints matched. The 13 grader sessions had separate clean contexts, no audit violations, no retries and verified workspace cleanup receipts. The other three batches mapped as `deterministic-empty` without dispatch or reservation. All 449 archived files matched their receipt hashes. Of 50 assessed reviews, 48 were admitted. The two excluded tRPC predecessors received no recovery credit.
+
+The resumed pipeline took 898.6 s through digest generation, including the queue. No new candidates, link disputes or stale batches required action. No second-pass audit was configured. There were zero registered rulings and zero settlements to review. The adjudication automation rate is undefined, so this run cannot establish the 90% target in [#587](https://github.com/kamui/code-review-bench/issues/587).
 
 ## Inputs
 
@@ -8,7 +37,7 @@ The isolated checkout at `8034f25e3d` restored the two `2026-11-13-codex-builtin
 
 Claude Code 2.1.346 passed its local probe for `claude-opus-5-5`. Preflight used the [replacement archives](../terra-builtin-2026-11-13/cache-replacements.v1.json) except on Bokeh and ripgrep. Five pinned toolchain supplements were restored. The three sequential preflight commands took 286.88 s with a mix of existing and newly built bases. This includes all three empty batches that the controller can skip.
 
-`grade prepare-empty` produced complete remedy inventories with no items, recommendations, disputes or candidates for the nine admitted reviews of `m-grpc-go-7390`, `q-soba-195` and `x-kubernetes-141463`. Each batch kept its input fingerprint and created no clone, cache or dispatch record. No grade was mapped.
+`grade prepare-empty` produced complete remedy inventories with no items, recommendations, disputes or candidates for the nine admitted reviews of `m-grpc-go-7390`, `q-soba-195` and `x-kubernetes-141463`. Each batch kept its input fingerprint and created no clone, cache or dispatch record. The subsequent live controller mapped these inputs.
 
 ## Offline timing for [#572](https://github.com/kamui/code-review-bench/issues/572)
 
@@ -36,7 +65,7 @@ The [second comparison](standalone.v1.json) used the installed releases below. T
 | Preparation | 263.985 | 220.964 |
 | Combined | 292.442 | 440.757 |
 
-Preparation took 16.3% less time. **Standalone preflight and preparation together took 50.7% longer.** Rechecking shared bases in separate processes outweighed the preparation savings. The controller uses a different read-only base layout and can reuse verification while filesystem watches remain active. This was a single pass on a shared host with concurrent build and test activity. Live controller timing remains open.
+Preparation took 16.3% less time. **Standalone preflight and preparation together took 50.7% longer.** Rechecking shared bases in separate processes outweighed the preparation savings. The controller uses a different read-only base layout and can reuse verification while filesystem watches remain active. This was a single pass on a shared host with concurrent build and test activity.
 
 ### Reconstructing the 179 pending batches
 
@@ -81,12 +110,29 @@ The projection uses the [rule-v6 regrade](../rule-v6-regrade-2026-11-06/README.m
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | Projected seconds | 298 | 225 | 204 | 175 | 147 | 145 | 125 | 121 | 99 | 88 | 87 | 75 | 59 |
 
-The four workers would spend 437, 437, 480 and 494 s in sessions. This gives **3.74× before overhead** from 1,848 session seconds divided by 494 s. To reach 3× overall, the controller must finish in 616 s, leaving 122 s for all overhead outside the sessions. Preflight, empty batches, preparation, mapping, retries and archiving all count toward measured wall time. Verify against the controller's `invocations[].wallSeconds` and check disk usage and archived grade integrity on the live run.
+The four workers would spend 437, 437, 480 and 494 s in sessions. This gives **3.74× before overhead** from 1,848 session seconds divided by 494 s. To reach 3× overall, the controller must finish in 616 s, leaving 122 s for all overhead outside the sessions. Preflight, empty batches, preparation, mapping, retries and archiving all count toward measured wall time. The live queue recorded 772.882 s across its two invocations. At the observed 1,465 session seconds, it would have needed to finish within 488.3 s to reach 3×.
 
-If preflight takes the measured 219.793 s before the first launch, the projection falls to **2.59×** (1,848 ÷ 713.793) even before preparation, mapping and archiving. That scenario misses the 3× target. Measure the controller's own preflight before attributing this cost to live grading.
+If preflight takes the measured 219.793 s before the first launch, the projection falls to **2.59×** (1,848 ÷ 713.793) even before preparation, mapping and archiving. That scenario misses the 3× target. The live time to first dispatch includes setup and preparation as well as preflight.
 
 ## Claim evidence for [#581](https://github.com/kamui/code-review-bench/issues/581)
 
 Requests, Base UI and GraphQL JS 3457 cover 19 items in nine reviews. Their enriched preflights passed in 57.85 s. Preparing the three pairs with and without the [extracts](../../../bench/claims/evidence-extracts.selected-pr.v1.json) preserved the batch fingerprints, task packets, references, rubric, execution policy and validator inputs after matching blind tokens by review hash. The eight evidence files matched the independently generated packets byte for byte. The controls had no evidence files.
 
-The owner approved a split of the same $50 ceiling with $38 for the 16 control batches and $12 for three enriched repeats, including retries. Use the same Opus High grader and pinned client. Keep enriched assessments in a separate copy of the staged records. Compare claim decomposition, recovery, fix sufficiency, unresolved findings, cost and session duration for each pair before considering a default change. No quality or cost comparison is available yet.
+The same pinned Opus High grader assessed the three repeats in fresh sessions in a separate checkout. The table pairs each control with its repeat by input fingerprint and saved review hash. Times measure grader sessions from dispatch through completion. Costs are list-price equivalents.
+
+| Target | Claims, control → enriched | Session seconds | Cost |
+| --- | ---: | ---: | ---: |
+| Requests | 15 → 15 | 260 → 309 | $1.495295 → $1.646921 |
+| Base UI | 10 → 8 | 140 → 116 | $0.985218 → $0.819031 |
+| GraphQL JS 3457 | 3 → 3 | 78 → 93 | $0.627896 → $0.783407 |
+| Total | 28 → 26 | 478 → 518 | $3.108409 → $3.249359 |
+
+All 72 family recovery decisions matched. Each of the nine reviews retained its recommendation count. Neither arm had unresolved claims, new candidates or link disputes. Three reviews differed on decomposition or fix sufficiency. The identifiers below are saved review hash prefixes.
+
+- Base UI `8d5350e3`, item 1. The control split an invalid date value into three suggestions about the filled flag, validation and registration. The repeat grouped the effects into one suggestion. Neither credited a defect for this item.
+- Requests `4d9376ca`, GT-i7. A recommendation and the family judgment changed from sufficient to partial. The control read the fix as isolating both ways an adapter can set a CA. The repeat questioned whether checking pool settings covers a later `cert_verify` override. The [reference](../../../bench/grading/current/references.json) requires isolation on both paths.
+- Requests `8d7ec649`, GT-i6. One recommendation changed from sufficient to partial. The control considered injection before first use. The repeat also considered injection after a context had been cached. The family stayed missed with sufficiency unassessed.
+
+**Keep claim evidence opt-in.** The repeats used 8.4% more session time and cost 4.5% more. One repeat per target cannot separate the effect of the extracts from ordinary grader variation or establish which judgment was better. No decisions were ratified.
+
+The repeat queue took 418.825 s with three simultaneous sessions. All 100 archived files passed verification. Its archives and receipts used 658,569 bytes. The 16 controls used $10.600214 of $38 and the three repeats used $3.249359 of $12, for $13.849573 of the combined $50. Both queues finished with zero retries and zero outstanding reservations. The paired controls in the table count only once in that total.
