@@ -1771,6 +1771,9 @@ struct CalibrationArgs {
     /// The current record directory under the root.
     #[arg(long, default_value = current_grading::CURRENT, allow_negative_numbers = true)]
     current: OsString,
+    /// Read proposed records and queue here, keeping impact card pins relative to --current.
+    #[arg(long)]
+    proposed: Option<OsString>,
     /// The new card directory for `cards`, or where `queue` writes the queue instead of printing it.
     #[arg(long, allow_negative_numbers = true)]
     out: Option<OsString>,
@@ -5819,6 +5822,10 @@ fn run_calibration(arguments: &CalibrationArgs) -> Result<ExitCode, ExitCode> {
         pytext::os_bytes(&arguments.root),
         &arguments.operation,
         pytext::os_bytes(&arguments.current),
+        arguments
+            .proposed
+            .as_ref()
+            .map(|path| pytext::os_bytes(path)),
         arguments.out.as_ref().map(|out| pytext::os_bytes(out)),
         arguments.key.as_ref().map(|key| pytext::os_bytes(key)),
     );

@@ -58,20 +58,15 @@ impl Pipeline {
         let directory = root.join("audit").join(seed);
         let comparison = directory.join("comparison.json");
         let sample = directory.join("sample.json");
-        if directory.join("conclusion.json").exists() {
-            if text(&audits, "state")? != "assessed" {
-                return Err("audit concluded without passing, inspect tolerances".into());
+        for candidate in list(&read_json(&root.join("candidates.json"))?, "candidates")? {
+            if crate::evaluator_audit::pending_admission(candidate)
+                .map_err(|e| format!("invalid admission: {e:?}"))?
+            {
+                return Err("pending pre-existing candidates block audit".into());
             }
-            return self.refresh();
         }
-        if list(&read_json(&root.join("candidates.json"))?, "candidates")?
-            .iter()
-            .any(|v| {
-                text(v, "kind") == Ok("pre-existing-problem")
-                    && matches!(optional(v, "decision"), Some(Value::Null))
-            })
-        {
-            return Err("pending pre-existing candidates block audit".into());
+        if directory.join("conclusion.json").exists() && text(&audits, "state")? == "assessed" {
+            return self.refresh();
         }
         self.tool(&["evaluator-audit", "check"])?;
         if !sample.exists() {

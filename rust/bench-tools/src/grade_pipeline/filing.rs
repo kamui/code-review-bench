@@ -38,6 +38,9 @@ impl Pipeline {
         io(fs::create_dir_all(&stage))?;
         for entry in io(fs::read_dir(root))? {
             let entry = io(entry)?;
+            if entry.file_name() == "decision-queue.json" {
+                continue;
+            }
             if entry.file_name() == "grades.json"
                 && changes.iter().any(|(name, _)| *name == "claims.json")
             {
@@ -63,6 +66,9 @@ impl Pipeline {
                 .map_err(|e| format!("invalid proposed claim links: {e:?}"))?;
         }
         self.tool(&["current-grading", "check", "--current", &shown(&stage)])?;
+        let queue = self.tool(&["calibration", "queue", "--proposed", &shown(&stage)])?;
+        save(&stage.join("decision-queue.json"), &queue)?;
+        self.tool(&["calibration", "check", "--proposed", &shown(&stage)])?;
         save(
             &self.dir.join("publishing.json"),
             &indented(&Value::Array(files)),

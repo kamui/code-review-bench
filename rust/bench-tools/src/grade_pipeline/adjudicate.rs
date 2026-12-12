@@ -398,10 +398,14 @@ impl Pipeline {
                 continue;
             }
             let id = local(text(row, "id")?)?;
-            let kind = if text(row, "kind")? == "pre-existing-problem" {
-                "pre-existing-admission"
-            } else {
-                "candidate"
+            let kind = match row
+                .as_object()
+                .and_then(|o| o.get("kind"))
+                .map(Value::as_str)
+            {
+                None | Some(Some("ordinary")) => "candidate",
+                Some(Some("pre-existing-problem")) => "pre-existing-admission",
+                _ => return Err("invalid candidate kind".into()),
             };
             let facts = obj([
                 ("claim", field(row, "claim")?.clone()),

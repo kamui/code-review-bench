@@ -1224,6 +1224,11 @@ fn units_of(selected: &Value, batches: &Value, tasks: &Value) -> R<(Map<Value>, 
     Ok((Map(found), excluded))
 }
 
+pub(crate) fn pending_admission(candidate: &Value) -> R<bool> {
+    Ok(is(pyvalue::get(candidate, "kind")?, "pre-existing-problem")
+        && matches!(at(candidate, "decision")?, Value::Null))
+}
+
 fn draw(root: &Root, current: &[u8]) -> R<Done> {
     let (selected, documents, problems) = checked(root, current)?;
     let plan = at(documents.get("audit"), "plan")?;
@@ -1279,9 +1284,7 @@ fn draw(root: &Root, current: &[u8]) -> R<Done> {
     }
     let mut pending = Vec::new();
     for candidate in each(at(documents.get("candidate"), "candidates")?)?.iter() {
-        if is(pyvalue::get(candidate, "kind")?, "pre-existing-problem")
-            && matches!(at(candidate, "decision")?, Value::Null)
-        {
+        if pending_admission(candidate)? {
             pending.push(text(&format!(
                 "{} on {}",
                 at(candidate, "id")?.py_str(),
@@ -2782,30 +2785,63 @@ fn conclude(root: &Root, current_arg: &[u8], reconciliation_path: &[u8]) -> R<Do
         ));
     }
     let copy = directory.join(b"grades.json");
-    let copied = !pyvalue::exists(&copy);
-    if copied {
-        save_drawn_grades(root, &sample, &copy)?;
-    }
     let saved = directory.join(b"reconciliation.json");
-    let concluded = write_new(&saved, &raw).and_then(|()| {
-        save_new(
-            &directory.join(b"conclusion.json"),
-            &object(vec![
-                ("contract", text("evaluator-audit-conclusion/v2")),
-                ("concluded_at", now()),
-                (
-                    "comparison",
-                    root.pin_file(&directory.join(b"comparison.json"))?,
-                ),
-                ("reconciliation", root.pin_file(&saved)?),
-                ("strata", Value::Array(strata.clone())),
-            ]),
-        )
-    });
-    if concluded.is_err() && copied {
-        std::fs::remove_file(copy.to_path_buf()).map_err(|error| os_failure(&error, &copy))?;
+    let path = directory.join(b"conclusion.json");
+    if pyvalue::exists(&saved) {
+        if !pyvalue::exists(&copy) || !is(at(&audit, "state")?, "unassessed") {
+            return Err(written_once(&saved));
+        }
+        if read_bytes(&saved)? != raw {
+            return Err(Failure::Inconsistent(
+                b"saved reconciliation differs from the proposed decisions".to_vec(),
+            ));
+        }
+    } else {
+        if pyvalue::exists(&path) {
+            return Err(written_once(&path));
+        }
+        if !pyvalue::exists(&copy) {
+            save_drawn_grades(root, &sample, &copy)?;
+        }
+        write_new(&saved, &raw)?;
     }
-    concluded?;
+    let previous = if pyvalue::exists(&path) {
+        Some(current_grading::read_json(&path)?)
+    } else {
+        None
+    };
+    let time = match &previous {
+        Some(record) => {
+            let stamp = at(record, "concluded_at")?;
+            if stamp
+                .as_str()
+                .and_then(crate::usage::timestamp_micros)
+                .is_none()
+            {
+                return Err(Failure::Inconsistent(
+                    b"invalid conclusion timestamp".to_vec(),
+                ));
+            }
+            stamp.clone()
+        }
+        None => now(),
+    };
+    let expected = object(vec![
+        ("contract", text("evaluator-audit-conclusion/v2")),
+        ("concluded_at", time),
+        ("comparison", compared),
+        ("reconciliation", root.pin_file(&saved)?),
+        ("strata", Value::Array(strata.clone())),
+    ]);
+    if let Some(record) = previous {
+        if current_grading::dumps(&record) != current_grading::dumps(&expected) {
+            return Err(Failure::Inconsistent(
+                b"saved conclusion differs from the comparison or reconciliation".to_vec(),
+            ));
+        }
+    } else {
+        save_new(&path, &expected)?;
+    }
     let mut failed = Vec::new();
     for stratum in &strata {
         if matches!(at(stratum, "within_tolerance")?, Value::Bool(false)) {
