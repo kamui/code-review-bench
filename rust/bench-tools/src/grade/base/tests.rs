@@ -232,3 +232,88 @@ fn refuses_changed_ignored_dependencies() {
 fn refuses_changed_restored_cache() {
     refuse_drift("cache", "echo bad > ../clone-cache/dep.js");
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn controller_checks_each_step_and_restarts_cold() {
+    const STEP: &str = "BENCH_TEST_SHARED_STEP";
+    if let Some(root) = std::env::var_os(STEP) {
+        snapshot::connect_controller().unwrap();
+        assert!(snapshot::enabled());
+        let root = Path::new(&root);
+        let wanted = recipe(&target("aa"), &policy());
+        let result = ensure(root, &wanted, |clone| {
+            let record = build(&Cell::new(0))(clone)?;
+            if root.join("external").is_file() {
+                std::fs::hard_link(root.join("external"), clone.join("node_modules/link")).unwrap();
+            }
+            Ok(record)
+        });
+        if root.join("changed").exists() {
+            assert!(result.is_err());
+        } else {
+            std::fs::write(
+                root.join("source"),
+                result.unwrap().clone.as_os_str().as_bytes(),
+            )
+            .unwrap();
+        }
+        return;
+    }
+    for fallback in [false, true] {
+        let scratch = Scratch::new("controller");
+        if fallback {
+            std::fs::write(scratch.0.join("external"), "dep").unwrap();
+        }
+        let run = |controller: &snapshot::Controller| {
+            let mut command = Command::new(std::env::current_exe().unwrap());
+            let log = scratch.0.join("step.log");
+            command
+                .args([
+                    "--exact",
+                    "grade::base::tests::controller_checks_each_step_and_restarts_cold",
+                    "--nocapture",
+                ])
+                .env(STEP, &scratch.0)
+                .stderr(std::fs::File::create(&log).unwrap());
+            let status = controller.run(&mut command).unwrap();
+            let output = std::fs::read_to_string(log).unwrap();
+            assert!(status.success(), "{output}");
+            output
+        };
+        let first = snapshot::Controller::default();
+        let initial = run(&first);
+        let watched = initial.contains("with host watches");
+        assert!(initial.contains("full verification"), "{initial}");
+        if fallback {
+            assert!(!watched);
+            assert!(
+                !scratch
+                    .0
+                    .join("external")
+                    .metadata()
+                    .unwrap()
+                    .permissions()
+                    .readonly()
+            );
+        }
+        assert_eq!(run(&first).contains("verified snapshot"), watched);
+        let second = snapshot::Controller::default();
+        assert!(run(&second).contains("full verification"));
+        let clone = PathBuf::from(std::fs::read_to_string(scratch.0.join("source")).unwrap());
+        let receipt = clone.with_file_name(RECEIPT);
+        let saved = std::fs::read(&receipt).unwrap();
+        std::fs::write(scratch.0.join("changed"), "").unwrap();
+        std::fs::remove_file(&receipt).unwrap();
+        run(&first);
+        assert!(!receipt.exists());
+        std::fs::write(&receipt, &saved).unwrap();
+        sh(
+            &clone,
+            "chmod u+w node_modules/dep.js && echo bad > node_modules/dep.js && chmod a-w node_modules/dep.js",
+        );
+        run(&second);
+        run(&second);
+        run(&snapshot::Controller::default());
+    }
+}

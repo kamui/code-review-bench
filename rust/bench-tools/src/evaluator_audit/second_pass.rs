@@ -1842,6 +1842,8 @@ fn start(root: &Path, config: &Path, operation: Operation) -> R<u8> {
         return Err("run from the repository root".into());
     }
     let host = |executable: PathBuf| regrade::Host {
+        #[cfg(target_os = "linux")]
+        bases: None,
         root: root.clone(),
         executable,
         started: std::time::Instant::now(),
