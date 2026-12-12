@@ -1265,8 +1265,12 @@ fn restore_package(
     let temp = TempDir::new(&work, "tmp")?;
     let select: HashSet<&str> = missing.iter().map(|member| member.path.as_str()).collect();
     let _lock = cache.lock(package)?;
-    let restored = temp.path.join(b"restored");
     let cached = inspect(&archive_path)?;
+    let restored = temp.path.join(if matches!(cached, Found::Missing) {
+        b"download-check"
+    } else {
+        b"restored"
+    });
     let download = match &cached {
         Found::Missing => true,
         Found::Regular { bytes, sha256, .. }
