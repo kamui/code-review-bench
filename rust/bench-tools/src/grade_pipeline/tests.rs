@@ -444,6 +444,30 @@ fn v4_digest_veto_and_regrade() -> R<()> {
     assert!(pipeline.veto(first, "problem", "unchanged").is_err());
     assert!(pipeline.ratify("wrong", "yes").is_err());
     save(Path::new("first"), "")?;
+    save(Path::new("refuse"), "")?;
+    let failure = pipeline
+        .veto(first, "refuted", "The \"trace\" is wrong.")
+        .unwrap_err();
+    assert!(
+        failure.contains("invalid proposed calibration"),
+        "{failure}"
+    );
+    assert!(
+        pipeline
+            .veto(second, "refuted", "The change is safe.")
+            .unwrap_err()
+            .contains("interrupted veto")
+    );
+    assert!(
+        pipeline
+            .ratify("no", "answer")
+            .unwrap_err()
+            .contains("interrupted veto")
+    );
+    assert!(pipeline.digest_v4().is_err());
+    assert_eq!(read(&root.join("digest.md"))?, original);
+    io(fs::remove_file("refuse"))?;
+    pipeline.state = read_json(&pipeline.dir.join("pipeline-state.json"))?;
     pipeline.veto(first, "refuted", "The \"trace\" is wrong.")?;
     pipeline.veto(first, "refuted", "The \"trace\" is wrong.")?;
     assert!(pipeline.veto(first, "suggestion", "different").is_err());
@@ -475,6 +499,39 @@ fn v4_digest_veto_and_regrade() -> R<()> {
         pipeline
             .veto(second, "refuted", "The change is safe.")
             .is_err()
+    );
+    Ok(())
+}
+
+#[test]
+fn label_changes_refresh_the_decision_queue_before_the_next_publication() -> R<()> {
+    if !isolated("label_changes_refresh_the_decision_queue_before_the_next_publication")? {
+        return Ok(());
+    }
+    let mut auth = fixture()?;
+    put(
+        &mut auth,
+        "opening",
+        pin(Path::new("docs/research/fixture/opening.json"))?,
+    )?;
+    let pipeline = Pipeline {
+        dir: ".local/test".into(),
+        executable: io(Path::new("tools").canonicalize())?,
+        auth,
+        state: obj([]),
+    };
+    let root = Path::new(CURRENT);
+    save(&root.join("references.json"), "{}")?;
+    for band in ["serious", "other-material"] {
+        save(&root.join("decision-queue.json"), "outdated")?;
+        pipeline.publish(&[("references.json", &obj([("band", s(band))]))])?;
+        assert_eq!(read(&root.join("decision-queue.json"))?, "{}\n");
+    }
+    assert_eq!(
+        read(Path::new("calls"))?
+            .matches("calibration queue\n")
+            .count(),
+        2
     );
     Ok(())
 }

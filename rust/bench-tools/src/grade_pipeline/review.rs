@@ -62,6 +62,11 @@ impl Pipeline {
         if self.round()?.join("ratification.json").exists() {
             return Err("a ratified decision requires a review of the saved ruling".into());
         }
+        if optional(&self.state, "applyingVeto")
+            .is_some_and(|n| n.truthy() && n.as_str() != Some(ruling))
+        {
+            return Err("finish the interrupted veto before another review".into());
+        }
         self.recover_filing()?;
         let path = self.veto_path(ruling)?;
         let (_, manifest) = self.verified_digest()?;
@@ -113,10 +118,21 @@ impl Pipeline {
             ("reason", s(reason)),
             ("target", field(row, "target")?.clone()),
         ]);
+        if path.exists() && read(&path)? != indented(&review) {
+            return Err("cannot change an existing veto".into());
+        }
+        put(&mut self.state, "applyingVeto", s(ruling))?;
+        self.checkpoint()?;
         once(&path, &indented(&review))?;
         self.apply_review(row, &path)?;
         self.queue_for(&format!("veto-{ruling}"), true, Some(text(row, "target")?))?;
+        put(
+            &mut self.state,
+            &format!("appliedVeto-{ruling}"),
+            pin(&path)?,
+        )?;
         self.digest_v4()?;
+        put(&mut self.state, "applyingVeto", Value::Null)?;
         self.checkpoint()
     }
     fn apply_review(&self, row: &Value, path: &Path) -> R<()> {
@@ -133,6 +149,9 @@ impl Pipeline {
     }
     pub(super) fn ratify(&mut self, expected: &str, answer: &str) -> R<()> {
         self.ready_for_review()?;
+        if optional(&self.state, "applyingVeto").is_some_and(Value::truthy) {
+            return Err("finish the interrupted veto before ratification".into());
+        }
         self.recover_filing()?;
         let (path, manifest) = self.verified_digest()?;
         if answer.trim().is_empty() || digest(&path)? != expected {
@@ -210,13 +229,11 @@ impl Pipeline {
                 let before = read_json(&checked(Path::new("."), field(row, "before")?)?)?;
                 let subject = text(field(&before, "filing")?, "subject")?;
                 self.file_candidate(subject, &checked(Path::new(""), after)?)?;
-                if matches!(text(row, "outcome")?, "problem" | "admitted") {
-                    self.queue_for(
-                        &format!("admit-{}", text(row, "name")?),
-                        true,
-                        Some(text(row, "target")?),
-                    )?;
-                }
+                self.queue_for(
+                    &format!("file-{}", text(row, "name")?),
+                    true,
+                    Some(text(row, "target")?),
+                )?;
             }
         }
         self.bands()?;

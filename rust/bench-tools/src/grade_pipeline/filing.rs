@@ -38,7 +38,11 @@ impl Pipeline {
         io(fs::create_dir_all(&stage))?;
         let invalidate = changes.iter().any(|(name, _)| {
             *name == "claims.json"
-                || self.v4() && matches!(*name, "references.json" | "credits.json")
+                || self.v4()
+                    && matches!(
+                        *name,
+                        "references.json" | "credits.json" | "candidates.json"
+                    )
         });
         for entry in io(fs::read_dir(root))? {
             let entry = io(entry)?;
@@ -63,6 +67,7 @@ impl Pipeline {
                 ("new", pin(&staged)?),
             ]));
         }
+        let invalidate = invalidate && stage.join("grades.json").is_file();
         if invalidate {
             crate::grade::invalidate(b".", stage.as_os_str().as_encoded_bytes())
                 .map_err(|e| format!("invalid proposed claim links: {e:?}"))?;
@@ -104,7 +109,7 @@ impl Pipeline {
     fn finish_filing(&self) -> R<()> {
         let journal = self.dir.join("publishing.json");
         let changes = read_json(&journal)?;
-        let mut links = false;
+        let mut regrade = false;
         for change in changes.as_array().ok_or("bad filing journal")? {
             let old = field(change, "old")?;
             let new = field(change, "new")?;
@@ -123,15 +128,15 @@ impl Pipeline {
             {
                 return Err("unexpected filing path".into());
             }
-            links |= path.ends_with("claims.json")
+            regrade |= path.ends_with("claims.json")
                 || path.ends_with("credits.json")
-                || (self.v4() && path.ends_with("references.json"));
+                || (self.v4() && path.ends_with("candidates.json"));
             if digest(path)? != text(new, "sha256")? {
                 checked(Path::new("."), old)?;
                 save(path, &read(&checked(Path::new("."), new)?)?)?;
             }
         }
-        if !links {
+        if !regrade {
             self.refresh()?
         }
         io(fs::remove_file(journal))

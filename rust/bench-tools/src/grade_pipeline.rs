@@ -395,7 +395,9 @@ impl Pipeline {
                         &shown(&self.dir.join("inventory.json")),
                     ])?;
                     self.tool(&["grading", "check-host"])?;
-                    self.score("before")?;
+                    if !self.v4() {
+                        self.score("before")?;
+                    }
                 }
                 "claim-intake" => {
                     for target in list(&self.auth, "targets")? {

@@ -2561,8 +2561,28 @@ pub fn grading_fingerprint(
     )?))
 }
 
-/// `(fingerprint, state)`: `current` when a saved grade matches the batch's inputs and was graded under the selected
-/// remedy policy, `stale` when either changed after it was graded, `missing` when no grade is saved.
+fn names_decided_candidate(grade: &Value, candidates: &Value) -> R<bool> {
+    let candidates = each(item(candidates, "candidates")?)?;
+    for review in each(item(grade, "reviews")?)?.iter() {
+        for claim in each(item(review, "claims")?)?.iter() {
+            for key in ["candidate_id", "pre_existing_candidate_id"] {
+                let id = get(claim, key)?;
+                if none(id) {
+                    continue;
+                }
+                for candidate in candidates.iter() {
+                    if eq(item(candidate, "id")?, id) && !none(item(candidate, "decision")?) {
+                        return Ok(true);
+                    }
+                }
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// A saved grade goes stale when its inputs or remedy policy change, or a candidate it names is decided.
+/// Candidate references are grading outputs and therefore absent from the input fingerprint.
 pub fn batch_state(
     root: &Root,
     batch: &Value,
@@ -2591,6 +2611,7 @@ pub fn batch_state(
         && documents.remedy_policy_unchanged(&read_json(
             &root.resolve_pin(item(item(saved[0], "assessor")?, "receipt")?)?,
         )?)?
+        && !names_decided_candidate(saved[0], documents.get("candidate"))?
     {
         "current"
     } else {
@@ -4235,6 +4256,31 @@ pub fn write_out(out: &[u8], text: &str) -> R<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_decision_on_a_named_candidate_invalidates_a_grade() {
+        let candidates = pyvalue::loads(
+            r#"{"candidates":[{"id":"pending","decision":null},{"id":"resolved","decision":"AD-1"}]}"#,
+        )
+        .unwrap();
+        for key in ["candidate_id", "pre_existing_candidate_id"] {
+            for (id, stale) in [
+                (Value::Null, false),
+                (s("missing"), false),
+                (s("pending"), false),
+                (s("resolved"), true),
+            ] {
+                let claims = Value::Array(vec![obj(vec![]), obj(vec![(key, id.clone())])]);
+                let review = obj(vec![("claims", claims)]);
+                let grade = obj(vec![("reviews", Value::Array(vec![review]))]);
+                assert_eq!(
+                    names_decided_candidate(&grade, &candidates).unwrap(),
+                    stale,
+                    "{key}={id:?}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn the_embedded_schemas_are_the_repository_schemas() {

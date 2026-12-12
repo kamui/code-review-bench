@@ -221,12 +221,20 @@ impl Pipeline {
             let name = text(row, "name")?;
             let veto = self.veto_path(name)?;
             if veto.exists() {
+                let applied = pin(&veto)?;
+                if !optional(&self.state, &format!("appliedVeto-{name}"))
+                    .is_some_and(|p| p.py_eq(&applied))
+                {
+                    return Err(format!(
+                        "veto {name} has not completed filing and regrading"
+                    ));
+                }
                 let saved = read_json(&veto)?;
                 if !field(&saved, "settlement")?.py_eq(field(row, "after")?) {
                     return Err("veto names another settlement".into());
                 }
                 vetoed.insert(name);
-                reviews.push(pin(&veto)?);
+                reviews.push(applied);
                 *vetoes.entry(text(row, "type")?).or_insert(0usize) += 1;
             }
         }
