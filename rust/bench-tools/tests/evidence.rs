@@ -674,8 +674,7 @@ fn collection_refuses_an_archive_that_changes_while_it_is_copied() {
 }
 
 #[test]
-fn shared_cache_links_verified_members_across_checkouts_and_prunes_only_the_archive() {
-    use std::os::unix::fs::MetadataExt;
+fn shared_cache_isolates_checkout_writes_and_prunes_only_the_archive() {
     let root = scratch("shared");
     let archive = package();
     let document = manifest(&archive);
@@ -695,13 +694,17 @@ fn shared_cache_links_verified_members_across_checkouts_and_prunes_only_the_arch
             .unwrap();
         assert_restored(checkout);
     }
+    let cached = root
+        .join("cache")
+        .join(format!("{}.tar.gz", sha256::hex_digest(&archive)));
+    let edited = first.join(MEMBERS[1].0);
+    std::fs::write(&edited, "edited").unwrap();
+    assert_restored(&second);
+    assert_eq!(std::fs::read(&cached).unwrap(), archive);
+    std::fs::remove_file(edited).unwrap();
+    evidence::materialize_in(&mut store, &document, &py(&first), None, true, &cache).unwrap();
+    assert_restored(&first);
     assert_eq!(remote.downloads.get(), 1);
-    for (path, _, _) in MEMBERS {
-        assert_eq!(
-            std::fs::metadata(first.join(path)).unwrap().ino(),
-            std::fs::metadata(second.join(path)).unwrap().ino()
-        );
-    }
     let removed = evidence::prune_cache(&cache, &document, None).unwrap();
     assert_eq!(
         removed,
@@ -710,6 +713,33 @@ fn shared_cache_links_verified_members_across_checkouts_and_prunes_only_the_arch
     assert!(!root.join("cache").join(&removed[0]).exists());
     assert_restored(&first);
     assert_restored(&second);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn a_corrupt_shared_archive_fails_offline_and_is_repaired_online() {
+    let root = scratch("repair");
+    let archive = package();
+    let document = manifest(&archive);
+    let mut remote = FakeRemote::new(&archive);
+    let directory = root.join("cache");
+    std::fs::create_dir(&directory).unwrap();
+    let cache = evidence::Cache::at(py(&directory));
+    let cached = directory.join(format!("{}.tar.gz", sha256::hex_digest(&archive)));
+    std::fs::write(&cached, vec![0; archive.len()]).unwrap();
+    let mut store = Store {
+        remote: &mut remote,
+        disk: &mut System,
+        now: &fixed_clock,
+        temporary: py(&scratch_temporary()),
+    };
+    assert!(
+        evidence::materialize_in(&mut store, &document, &py(&root), None, true, &cache).is_err()
+    );
+    evidence::materialize_in(&mut store, &document, &py(&root), None, false, &cache).unwrap();
+    assert_eq!(remote.downloads.get(), 1);
+    assert_eq!(std::fs::read(cached).unwrap(), archive);
+    assert_restored(&root);
     std::fs::remove_dir_all(root).unwrap();
 }
 

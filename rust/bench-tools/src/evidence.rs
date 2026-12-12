@@ -618,6 +618,16 @@ fn unpack(
     select: Option<&HashSet<&str>>,
 ) -> Result<()> {
     checked_file(archive_path, &package.sha256, package.bytes, None)?;
+    unpack_verified(disk, archive_path, package, destination, select)
+}
+
+fn unpack_verified(
+    disk: &mut dyn Disk,
+    archive_path: &PyPath,
+    package: &Package,
+    destination: &PyPath,
+    select: Option<&HashSet<&str>>,
+) -> Result<()> {
     check_gzip_header(archive_path)?;
     let expected: HashMap<&[u8], &Member> = package
         .members
@@ -1255,15 +1265,25 @@ fn restore_package(
     let temp = TempDir::new(&work, "tmp")?;
     let select: HashSet<&str> = missing.iter().map(|member| member.path.as_str()).collect();
     let _lock = cache.lock(package)?;
-    let cached = exists(&archive_path) || is_symlink(&archive_path);
-    let restored = temp.path.join(if cached {
-        b"restored"
-    } else {
-        b"download-check"
-    });
-    if cached {
-        unpack(store.disk, &archive_path, package, &restored, Some(&select))?;
-    } else {
+    let restored = temp.path.join(b"restored");
+    let cached = inspect(&archive_path)?;
+    let download = match &cached {
+        Found::Missing => true,
+        Found::Regular { bytes, sha256, .. }
+            if *bytes == package.bytes && *sha256 == package.sha256 =>
+        {
+            unpack_verified(store.disk, &archive_path, package, &restored, Some(&select))?;
+            false
+        }
+        Found::Regular { .. } if cache.shared && !offline => true,
+        _ => {
+            return Err(violation(format!(
+                "missing or changed evidence: {}",
+                archive_path.display()
+            )));
+        }
+    };
+    if download {
         if offline {
             return Err(violation(format!(
                 "archive unavailable offline: {}",
@@ -1273,11 +1293,17 @@ fn restore_package(
         let staging = TempDir::new(&cache.directory, "tmp")?;
         let downloaded = staging.path.join(package.asset.as_bytes());
         download_package(store, manifest, package, &downloaded, true)?;
-        unpack(store.disk, &downloaded, package, &restored, Some(&select))?;
-        match store
-            .disk
-            .link(&downloaded.to_path_buf(), &archive_path.to_path_buf())
-        {
+        unpack_verified(store.disk, &downloaded, package, &restored, Some(&select))?;
+        let published = if matches!(cached, Found::Regular { .. }) {
+            store
+                .disk
+                .rename(&downloaded.to_path_buf(), &archive_path.to_path_buf())
+        } else {
+            store
+                .disk
+                .link(&downloaded.to_path_buf(), &archive_path.to_path_buf())
+        };
+        match published {
             Ok(()) => {
                 store
                     .disk
@@ -1298,24 +1324,7 @@ fn restore_package(
                 .iter()
                 .map(|created| parent(created).as_bytes().to_vec()),
         );
-        let mut source = restored.join(member.path.as_bytes());
-        if cache.shared {
-            let blob = cache
-                .directory
-                .join(format!("{}-{:o}.blob", member.sha256, member.mode).as_bytes());
-            match store.disk.link(&source.to_path_buf(), &blob.to_path_buf()) {
-                Ok(()) => {
-                    changed.insert(cache.directory.as_bytes().to_vec());
-                    source = blob;
-                }
-                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-                    checked_file(&blob, &member.sha256, member.bytes, Some(member.mode))?;
-                    source = blob;
-                }
-                Err(error) if error.kind() == io::ErrorKind::CrossesDevices => {}
-                Err(error) => return Err(os_failure(&error, blob.as_bytes())),
-            }
-        }
+        let source = restored.join(member.path.as_bytes());
         match store.disk.link(&source.to_path_buf(), &path.to_path_buf()) {
             Ok(()) => {
                 changed.insert(directory.as_bytes().to_vec());
