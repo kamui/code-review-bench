@@ -1084,8 +1084,10 @@ mod tests {
                 format!(
                     "#!/bin/sh\necho \"$HOME\" >> '{homes}'\n[ \"$*\" = 'usage --json' ] || exit 9\n\
                      cd \"$HOME\" && [ \"$(find . | sort | tr '\\n' ' ')\" = '. ./.gemini ./.gemini/antigravity-cli ./.gemini/antigravity-cli/antigravity-oauth-token ' ] || exit 8\n\
-                     [ \"$(stat -c %a .gemini/antigravity-cli/antigravity-oauth-token)\" = 600 ] || exit 7\n\
-                     [ \"$(cat .gemini/antigravity-cli/antigravity-oauth-token)\" = sign-in ] || exit 6\n\
+                     token=.gemini/antigravity-cli/antigravity-oauth-token\n\
+                     mode=$(stat -c %a \"$token\" 2>/dev/null || stat -f %Lp \"$token\") || exit 7\n\
+                     [ \"$mode\" = 600 ] || exit 7\n\
+                     [ \"$(cat \"$token\")\" = sign-in ] || exit 6\n\
                      cat '{output}'\nexit {exit}\n",
                     homes = homes.display(),
                     output = output.display(),
