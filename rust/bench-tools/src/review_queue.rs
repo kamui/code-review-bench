@@ -2,7 +2,7 @@
 //!
 //! ```text
 //! bench-tools queue check --queue QUEUE.json
-//! bench-tools queue run --queue QUEUE.json [--count N] [--detach]
+//! bench-tools queue run --queue QUEUE.json [--count N] [--detach] [--wait-for-reset]
 //! bench-tools queue status --queue QUEUE.json [--snapshot]
 //! bench-tools queue status --queue QUEUE.json --acknowledge SNAPSHOT --note TEXT
 //! bench-tools queue recover --queue QUEUE.json
@@ -25,6 +25,27 @@
 //! `work_root` (default `~/.t3/bench-runs`) and `state_dir` (default `~/.t3/bench-queues/<queue_id>`) may be set
 //! too. `{repo}` is expanded in paths and environment values, and `~` in paths. `environment` may not name a client
 //! executable, its hash, its version or its companion list. Every run uses one client.
+//!
+//! These optional fields change when the queue stops and what it does then:
+//!
+//! - `five_hour_stop_percent` and `weekly_stop_percent` set the stop for the Claude `five_hour` and `seven_day`
+//!   windows, and `scoped_limit_stop_percent` the stop for a limit the plan sets for one model. Each defaults to
+//!   `quota_stop_percent`.
+//! - `sign_in_buffer_minutes` is how long the stored Claude sign-in must still last before a launch. It defaults to 30.
+//! - `wait_on_quota: true`, or `run --wait-for-reset`, makes the queue wait at a quota stop, a model limit or a sign-in
+//!   inside its buffer instead of stopping. It records a `waiting` event with the windows' reset times, or a
+//!   `waiting-for-signin` event, waits `quota_wait_minutes`, 15 by default, and reads the meters again. The queue also
+//!   waits on a Claude usage endpoint that still answers HTTP 429 or 5xx after its retries. A queue that does not wait
+//!   is blocked by it, as before.
+//! - `sign_in_renewal_command`, a list of words, runs once in each `waiting-for-signin` wait and only while no attempt
+//!   of any run is in flight, since a renewal invalidates the credentials a running reviewer copied. Only its exit code
+//!   is recorded.
+//! - `incomplete_usage_policy: "keep-and-continue"`, with `incomplete_usage_ruling` naming the owner's ruling, applies
+//!   that ruling to a valid attempt with incomplete metering whose charge stays within its reservation.
+//!   The queue writes `deviations/incomplete-usage-reconcile.<attempt>.v1.json`
+//!   and a 0-dollar `charges.jsonl` line that reconciles the attempt. The run then counts the charge the filed record
+//!   carries: its priced total, the Claude compaction upper bound or the whole reservation. The queue then
+//!   prunes the workspace and goes on. The default, `"stop"`, leaves the attempt for a person.
 //!
 //! A client pin may also list `companions`, the files a client installs beside its executable, each as its path
 //! relative to the executable's directory and its SHA-256. A file the pin does not list is not checked.
@@ -182,6 +203,8 @@ const NORMALIZER_CRATE: &str = "rust/bench-tools";
 const MEMORY_FILESYSTEMS: [&str; 3] = ["tmpfs", "ramfs", "devtmpfs"];
 pub const SNAPSHOT_SECONDS: f64 = 1800.0;
 const QUOTA_MAX_AGE_SECONDS: f64 = 3600.0;
+/// How long a queue that waits on a quota stop or a sign-in waits before it reads the meters again.
+const QUOTA_WAIT_SECONDS: f64 = 900.0;
 const HEARTBEAT_SECONDS: f64 = 60.0;
 pub const POLL_SECONDS: f64 = 5.0;
 pub const SCAN_GAP_SECONDS: f64 = 0.2;
@@ -503,7 +526,12 @@ pub struct Queue {
     environment: Vec<(String, String)>,
     runtimes: Vec<RuntimePin>,
     runtime_store: PathBuf,
-    quota_stop: f64,
+    stops: subscription_meters::Stops,
+    scoped_stop: f64,
+    wait_on_quota: bool,
+    wait_seconds: f64,
+    renewal: Option<Vec<String>>,
+    keep_incomplete_usage: Option<String>,
     work_root: PathBuf,
     state: PathBuf,
 }
@@ -600,6 +628,70 @@ impl Queue {
                 number(found).ok_or_else(|| wrong("quota_stop_percent is not a number".into()))?
             }
         };
+        let percent = |key: &str| -> Q<Option<f64>> {
+            optional(key)
+                .map(|found| number(found).ok_or_else(|| wrong(format!("{key} is not a number"))))
+                .transpose()
+        };
+        let stops = subscription_meters::Stops {
+            quota: quota_stop,
+            five_hour: percent("five_hour_stop_percent")?.unwrap_or(quota_stop),
+            weekly: percent("weekly_stop_percent")?.unwrap_or(quota_stop),
+            sign_in_margin: percent("sign_in_buffer_minutes")?
+                .map_or(subscription_meters::SIGN_IN_MARGIN_SECONDS, |minutes| {
+                    minutes * 60.0
+                }),
+        };
+        let scoped_stop = percent("scoped_limit_stop_percent")?.unwrap_or(quota_stop);
+        let wait_seconds =
+            percent("quota_wait_minutes")?.map_or(QUOTA_WAIT_SECONDS, |minutes| minutes * 60.0);
+        if wait_seconds <= 0.0 {
+            return Err(wrong("quota_wait_minutes is not above 0".into()));
+        }
+        let wait_on_quota = match optional("wait_on_quota") {
+            None => false,
+            Some(Value::Bool(wait)) => *wait,
+            Some(_) => return Err(wrong("wait_on_quota is not true or false".into())),
+        };
+        let renewal = match optional("sign_in_renewal_command") {
+            None => None,
+            Some(found) => Some(
+                found
+                    .as_array()
+                    .filter(|words| !words.is_empty())
+                    .and_then(|words| {
+                        words
+                            .iter()
+                            .map(|word| word.as_str().map(str::to_string))
+                            .collect()
+                    })
+                    .ok_or_else(|| {
+                        wrong("sign_in_renewal_command is not a non-empty list of strings".into())
+                    })?,
+            ),
+        };
+        let keep_incomplete_usage = match optional("incomplete_usage_policy").map(Value::py_str).as_deref() {
+            None | Some("stop") => None,
+            Some("keep-and-continue") => Some(
+                optional("incomplete_usage_ruling")
+                    .and_then(Value::as_str)
+                    .filter(|ruling| !pytext::strip(ruling).is_empty())
+                    .ok_or_else(|| {
+                        wrong(
+                            "incomplete_usage_policy keep-and-continue needs incomplete_usage_ruling, the owner's \
+                             ruling it applies"
+                                .into(),
+                        )
+                    })?
+                    .to_string(),
+            ),
+            Some(other) => {
+                return Err(wrong(format!(
+                    "incomplete_usage_policy is {}, not stop or keep-and-continue",
+                    pytext::repr_str(other)
+                )));
+            }
+        };
         let queue = Self {
             runtime_store: effects.located(&text_or("runtime_store", "~/.t3/bench-runtime".into())),
             work_root: effects.located(&text_or("work_root", "~/.t3/bench-runs".into())),
@@ -611,7 +703,12 @@ impl Queue {
             ceilings,
             environment,
             runtimes,
-            quota_stop,
+            stops,
+            scoped_stop,
+            wait_on_quota,
+            wait_seconds,
+            renewal,
+            keep_incomplete_usage,
         };
         let shown = queue.path.display();
         if !QUEUE_ID.is_match(&queue.id) || queue.run_dirs.is_empty() {
@@ -1746,6 +1843,8 @@ struct Session<'q, 'e> {
     launcher: Launcher,
     usage: Option<Value>,
     usage_read: f64,
+    /// Wait for the meters, the model limits and the sign-in to allow a launch, instead of stopping.
+    wait: bool,
     beat: f64,
     id: String,
     path: PathBuf,
@@ -1784,6 +1883,7 @@ impl<'q, 'e> Session<'q, 'e> {
             launcher: Launcher::default(),
             usage: None,
             usage_read: 0.0,
+            wait: false,
             beat,
             id,
             path,
@@ -1834,7 +1934,11 @@ impl<'q, 'e> Session<'q, 'e> {
             Some(usage) => {
                 moment - self.usage_read > QUOTA_MAX_AGE_SECONDS
                     || (self.usage_read != moment
-                        && subscription_meters::sign_in_expiring(usage, moment))
+                        && subscription_meters::sign_in_expires_within(
+                            usage,
+                            moment,
+                            self.queue.stops.sign_in_margin,
+                        ))
             }
         };
         let pinned = self.queue.pinned();
@@ -1844,7 +1948,28 @@ impl<'q, 'e> Session<'q, 'e> {
             .filter(|client| stale || client.name == "antigravity")
             .collect();
         if !due.is_empty() {
-            let reading = read_meters(&due, &self.launcher.env, self.effects)?;
+            if self.wait
+                && due.iter().any(|client| client.name == "claude")
+                && let Some(expiry) = subscription_meters::stored_expiry(&self.launcher.env)
+                && expiry <= moment
+            {
+                return Ok(Some(self.expired_sign_in(expiry)));
+            }
+            let reading = match reading(&due, &self.launcher.env, self.effects) {
+                Err(Unreadable {
+                    rejected_expiry: Some(expiry),
+                    ..
+                }) if self.wait && expiry <= (self.effects.clock)() => {
+                    return Ok(Some(self.expired_sign_in(expiry)));
+                }
+                Err(unreadable) if self.wait && unreadable.transient => {
+                    return Ok(Some(format!(
+                        "the subscription meters could not be read for now: {}",
+                        unreadable.message
+                    )));
+                }
+                read => unreadable_failure(read)?,
+            };
             let usage = match self.usage.take() {
                 Some(Value::Object(mut kept)) if due.len() < clients => {
                     kept.insert("antigravity".into(), get(&reading, "antigravity").clone());
@@ -1861,15 +1986,101 @@ impl<'q, 'e> Session<'q, 'e> {
             self.usage = Some(usage);
         }
         let usage = self.usage.as_ref().unwrap_or(&Value::Null);
-        subscription_meters::quota_stop(usage, self.queue.quota_stop, moment, "review")
+        subscription_meters::quota_stops(usage, &self.queue.stops, (self.effects.clock)(), "review")
             .map_err(Failure::Input)
+    }
+
+    fn expired_sign_in(&mut self, expiry: f64) -> String {
+        self.usage = Some(object(vec![(
+            "claude_sign_in_expires_at",
+            Value::Float(expiry * 1000.0),
+        )]));
+        "the stored Claude sign-in has expired".into()
+    }
+
+    /// Stop the queue for `reason`, or, when it waits, record the wait and come back to read the meters again. A
+    /// sign-in about to expire is renewed by the queue's renewal command, which runs only while no attempt of any
+    /// run is in flight, since a renewal invalidates the credentials a running reviewer copied.
+    fn pause(&mut self, reason: &str) -> Q<bool> {
+        if !self.wait {
+            emit(self.queue, vec![("stopped", text(reason))])?;
+            return Ok(false);
+        }
+        let moment = (self.effects.clock)();
+        let signing_in = self.usage.as_ref().is_some_and(|usage| {
+            subscription_meters::sign_in_expires_within(
+                usage,
+                moment,
+                self.queue.stops.sign_in_margin,
+            )
+        });
+        let next = text(&stamp(moment + self.queue.wait_seconds));
+        if signing_in {
+            emit(
+                self.queue,
+                vec![
+                    ("waiting-for-signin", text(reason)),
+                    ("next_check_at", next),
+                ],
+            )?;
+            if let Some(command) = &self.queue.renewal {
+                let busy: Vec<String> = self
+                    .queue
+                    .runs()?
+                    .iter()
+                    .flat_map(|run| {
+                        run.in_flight()
+                            .into_iter()
+                            .map(|attempt| format!("{}/{attempt}", run.id))
+                    })
+                    .collect();
+                if !busy.is_empty() {
+                    return blocked(format!(
+                        "the sign-in renewal command does not run while {} is in flight",
+                        busy.join(", ")
+                    ));
+                }
+                let done = Command::new(&command[0])
+                    .args(&command[1..])
+                    .current_dir(&self.effects.repo)
+                    .env_clear()
+                    .envs(self.launcher.env.iter().map(|(key, value)| (key, value)))
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status()
+                    .map_err(|error| {
+                        Failure::Input(format!("cannot run {}: {error}", command[0]))
+                    })?;
+                emit(self.queue, vec![("sign_in_renewal", int(exit_code(done)))])?;
+            }
+        } else {
+            let resets = self.usage.as_ref().map_or(Value::Null, resets);
+            emit(
+                self.queue,
+                vec![
+                    ("waiting", text(reason)),
+                    ("resets", resets),
+                    ("next_check_at", next),
+                ],
+            )?;
+        }
+        let steps = (self.queue.wait_seconds / HEARTBEAT_SECONDS)
+            .ceil()
+            .max(1.0);
+        for _ in 0..steps as u64 {
+            self.tick()?;
+            (self.effects.sleep)(self.queue.wait_seconds / steps);
+        }
+        self.usage = None;
+        Ok(true)
     }
 
     /// The reason the plan's limit scoped to the model of `arm` stops a launch, from the reading `quota` kept.
     fn model_limit(&self, run: &Run, arm: &str) -> Q<Option<String>> {
         let model = model_of(run, arm)?;
         Ok(self.usage.as_ref().and_then(|usage| {
-            subscription_meters::model_limit_stop(usage, self.queue.quota_stop, &model)
+            subscription_meters::model_limit_stop(usage, self.queue.scoped_stop, &model)
         }))
     }
 
@@ -1889,15 +2100,48 @@ impl<'q, 'e> Session<'q, 'e> {
 
 // --- quota and spend -------------------------------------------------------------------------
 
+/// When each Claude window and each limit the plan scopes to a model resets, by name.
+fn resets(usage: &Value) -> Value {
+    let mut found = Object::default();
+    if let Some(windows) = get(usage, "claude").as_object() {
+        for (name, window) in windows.iter() {
+            if has(window, "resets_at") {
+                found.insert(name.clone(), get(window, "resets_at").clone());
+            }
+        }
+    }
+    for entry in get(usage, "claude_limits").as_array().unwrap_or(&[]) {
+        let model = get(get(get(entry, "scope"), "model"), "display_name");
+        if model.truthy() && has(entry, "resets_at") {
+            found.insert(
+                format!("{} {}", get(entry, "kind").py_str(), model.py_str()),
+                get(entry, "resets_at").clone(),
+            );
+        }
+    }
+    Value::Object(found)
+}
+
+fn reading(
+    pinned: &[Pinned],
+    env: &[(String, String)],
+    effects: &Effects<'_>,
+) -> Result<Value, Unreadable> {
+    (effects.meters)(pinned, env).and_then(|usage| subscription_meters::checked(pinned, usage))
+}
+
 /// A reading that says how much of each pinned client's quota is used, or no launch.
 fn read_meters(pinned: &[Pinned], env: &[(String, String)], effects: &Effects<'_>) -> Q<Value> {
-    match (effects.meters)(pinned, env)
-        .and_then(|usage| subscription_meters::checked(pinned, usage))
-    {
+    unreadable_failure(reading(pinned, env, effects))
+}
+
+fn unreadable_failure(read: Result<Value, Unreadable>) -> Q<Value> {
+    match read {
         Ok(usage) => Ok(usage),
         Err(Unreadable {
             message,
             sign_in: true,
+            ..
         }) => input(message),
         Err(Unreadable { message, .. }) => blocked(format!(
             "the subscription meters could not be read, and no launch starts on a reading older than \
@@ -2012,6 +2256,14 @@ fn arm_of(record: &Value) -> String {
     get(get(record, "cell"), "arm").py_str()
 }
 
+fn pruned(workspace: &Path) -> Q<bool> {
+    let receipt = workspace.join("workspace-pruned.json");
+    Ok(is_file(&receipt)?
+        && matches!(get(&read_json(&receipt)?, "applied"), Value::Bool(true))
+        && !exists(&workspace.join("clone"))?
+        && !exists(&workspace.join("clone-cache"))?)
+}
+
 /// Filed valid attempts whose clone or cache remains, or whose cleanup receipt is missing. An attempt whose audit
 /// flag awaits a ruling keeps its clone on purpose, so it blocks nothing.
 fn unpruned(run: &Run) -> Q<Vec<String>> {
@@ -2024,12 +2276,7 @@ fn unpruned(run: &Run) -> Q<Vec<String>> {
         {
             continue;
         }
-        let receipt = workspace.join("workspace-pruned.json");
-        if !is_file(&receipt)?
-            || !matches!(get(&read_json(&receipt)?, "applied"), Value::Bool(true))
-            || exists(&workspace.join("clone"))?
-            || exists(&workspace.join("clone-cache"))?
-        {
+        if !pruned(&workspace)? {
             left.push(attempt.clone());
         }
     }
@@ -2394,6 +2641,157 @@ fn settle(
     Ok(action.to_string())
 }
 
+fn awaits_reconcile(run: &Run, attempt: &str) -> Q<bool> {
+    let Some(record) = run.filed.get(attempt) else {
+        return Ok(false);
+    };
+    let usage = get(record, "usage");
+    Ok(is_valid(record)
+        && get(usage, "metering_status").as_str() != Some("complete")
+        && !run.reconciled(attempt)
+        && run.charged(attempt)? <= run.reserved(attempt)? + 1e-9)
+}
+
+/// Reconcile such an attempt at the charge its filed record carries, under the owner's ruling the queue file names:
+/// a deviation that records why, and a `charges.jsonl` line of 0 dollars, so the run goes on counting that charge.
+/// The attempt record is not touched.
+fn reconcile(queue: &Queue, run: &Run, attempt: &str, ruling: &str) -> Q<()> {
+    let record_path = run.dir.join("attempts").join(attempt).join("attempt.json");
+    let record = &run.filed[attempt];
+    let usage = get(record, "usage");
+    let reservation = run.reserved(attempt)?;
+    let charged = run.charged(attempt)?;
+    let basis = if matches!(run_cell::cap_charge(record), Value::Null) {
+        "the whole reservation, or the captured usage when that is higher, since the usage total is unknown"
+    } else if matches!(get(usage, "priced_total_usd"), Value::Null) {
+        "the Claude compaction upper bound in cost_bounds_usd.high"
+    } else {
+        "the priced total the filed record carries"
+    };
+    let name = format!("incomplete-usage-reconcile.{attempt}.v1.json");
+    let deviation = run.dir.join("deviations").join(&name);
+    let now = utc_now();
+    let row = object(vec![
+        ("schema_version", text("1")),
+        ("recorded_at", text(&now)),
+        ("kind", text("accounting reconciliation, no tool change")),
+        ("ruling", text(ruling)),
+        (
+            "applied_by",
+            text(&format!(
+                "bench-tools queue {}, whose queue file (sha256 {}) sets incomplete_usage_policy keep-and-continue",
+                queue.id,
+                sha256_file(&queue.path)?
+            )),
+        ),
+        (
+            "reason",
+            text(&format!(
+                "{attempt} filed as valid completed, but its usage capture is not proven complete (metering_status \
+                 {}, priced_total_usd {}).",
+                get(usage, "metering_status").py_repr(),
+                get(usage, "priced_total_usd").py_repr()
+            )),
+        ),
+        (
+            "accounting",
+            object(vec![
+                ("priced_total_usd", get(usage, "priced_total_usd").clone()),
+                (
+                    "captured_lower_bound_usd",
+                    get(get(usage, "cost_bounds_usd"), "low").clone(),
+                ),
+                ("reservation_usd", Value::Float(reservation)),
+                ("charge_kept_usd", Value::Float(charged)),
+                ("charge_basis", text(basis)),
+                (
+                    "charge_line",
+                    text(&format!("charges.jsonl, usd 0, reconciles {attempt}")),
+                ),
+                (
+                    "note",
+                    text(
+                        "The attempt record is unchanged. With usd 0 the run keeps counting the attempt at \
+                         charge_kept_usd, the same charge as before the reconcile.",
+                    ),
+                ),
+            ]),
+        ),
+        (
+            "affected_attempts",
+            object(vec![(
+                attempt,
+                object(vec![("cell", get(record, "cell").clone())]),
+            )]),
+        ),
+        (
+            "tool_change",
+            text("none; the frozen runner's own charges.jsonl rule"),
+        ),
+        ("reviewer_inputs_changed", Value::Bool(false)),
+        ("reviewer_invocations_added", int(0)),
+        (
+            "verification",
+            object(vec![(
+                "attempt_record_sha256",
+                text(&sha256_file(&record_path)?),
+            )]),
+        ),
+    ]);
+    fs::create_dir_all(deviation.parent().unwrap_or(&run.dir)).map_err(os_failure(&run.dir))?;
+    let staged = deviation.with_extension(crate::evidence::random_name("partial-"));
+    write(&staged, &row)?;
+    let published = fs::hard_link(&staged, &deviation);
+    fs::remove_file(&staged).map_err(os_failure(&staged))?;
+    match published {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+            let mut existing = read_json(&deviation).map_err(|error| {
+                Failure::Blocked(vec![format!(
+                    "cannot verify {}: {error:?}",
+                    deviation.display()
+                )])
+            })?;
+            if get(&existing, "recorded_at").as_str().is_none() {
+                return blocked(format!("{} has no recorded_at", deviation.display()));
+            }
+            put(&mut existing, "recorded_at", text(&now));
+            if !existing.py_eq(&row) {
+                return blocked(format!(
+                    "{} does not match this reconciliation",
+                    deviation.display()
+                ));
+            }
+        }
+        Err(error) => return Err(os_failure(&deviation)(error)),
+    }
+    let line = object(vec![
+        ("at", text(&now)),
+        (
+            "step",
+            text(&format!(
+                "reconcile {attempt}: valid review with incomplete usage; its charge stands"
+            )),
+        ),
+        ("usd", int(0)),
+        ("reconciles", text(attempt)),
+        ("reason", text(&format!("deviations/{name}"))),
+    ]);
+    append(
+        &run.dir.join("charges.jsonl"),
+        &pyjson::dumps(&line, &Dumps::default()),
+    )?;
+    emit(
+        queue,
+        vec![
+            ("reconciled", text(attempt)),
+            ("run", text(&run.id)),
+            ("charge_kept_usd", Value::Float(charged)),
+            ("deviation", text(&name)),
+        ],
+    )
+}
+
 struct Assessed {
     blocked: Vec<String>,
     failed: Vec<Failed>,
@@ -2551,6 +2949,12 @@ fn assess(queue: &Queue, launcher: &Launcher, act: bool, effects: &Effects<'_>) 
     let mut failed = Vec::new();
     for run in &current {
         for attempt in unpruned(run)? {
+            if act
+                && let Some(ruling) = &queue.keep_incomplete_usage
+                && awaits_reconcile(run, &attempt)?
+            {
+                reconcile(queue, run, &attempt, ruling)?;
+            }
             let pruned = if act {
                 run_cell::filing(&run.work.join(&attempt), &|| {}).and_then(|_held| {
                     let target = get(get(&run.filed[&attempt], "cell"), "target").py_str();
@@ -2780,6 +3184,25 @@ fn launch(
         ],
     )?;
     match (filed, attempt) {
+        (Some(filed), Some(attempt))
+            if queue.keep_incomplete_usage.is_some()
+                && awaits_reconcile(&after, &attempt)?
+                && !crate::prune_workspace::awaits_ruling(&filed)
+                && !pruned(&after.work.join(&attempt))? =>
+        {
+            let assessed = assess(queue, &session.launcher, true, effects)?;
+            if !assessed.blocked.is_empty() {
+                return Err(Failure::Blocked(assessed.blocked));
+            }
+            let current = Run::open(&run.dir, &run.work)?;
+            if !current.reconciled(&attempt) || !pruned(&current.work.join(&attempt))? {
+                return blocked(format!(
+                    "{}/{attempt}: reconciliation or cleanup incomplete",
+                    run.id
+                ));
+            }
+            Ok((attempt, filed))
+        }
         (Some(filed), Some(attempt)) if code == 0 => Ok((attempt, filed)),
         (filed, _) => blocked(format!(
             "{}: run-cell exit {code}{} ({launch_id}): {}",
@@ -2794,25 +3217,18 @@ fn launch(
     }
 }
 
-/// What the queue does after a launch filed `attempt`: go on after a valid review, stop at the plan's model limit,
-/// or wait for a diagnosis.
-fn after_launch(queue: &Queue, run: &Run, attempt: &str, filed: &Value, what: &str) -> Q<bool> {
+/// What stops the queue after a launch filed `attempt`: nothing after a valid review, the plan's model limit after a
+/// review it refused, and otherwise the diagnosis the failure needs.
+fn after_launch(run: &Run, attempt: &str, filed: &Value, what: &str) -> Q<Option<String>> {
     if is_valid(filed) {
-        return Ok(true);
+        return Ok(None);
     }
     if disposition(filed).starts_with("stopped") && model_limit_refusal(run, attempt)?.is_some() {
-        emit(
-            queue,
-            vec![(
-                "stopped",
-                text(&format!(
-                    "{}/{attempt}: the client stopped at the plan's model limit ({MODEL_LIMIT_ERROR}); the queue \
-                     replaces it once the limit reads under the quota stop",
-                    run.id
-                )),
-            )],
-        )?;
-        return Ok(false);
+        return Ok(Some(format!(
+            "{}/{attempt}: the client stopped at the plan's model limit ({MODEL_LIMIT_ERROR}); the queue replaces it \
+             once the limit reads under the quota stop",
+            run.id
+        )));
     }
     blocked(format!(
         "{}: {what} filed as {}; save a diagnosis before the queue goes on",
@@ -2909,7 +3325,9 @@ fn run_queue(session: &mut Session<'_, '_>, count: Option<u64>) -> Q<u8> {
             return Ok(0);
         }
         if let Some(stop) = session.quota()? {
-            emit(queue, vec![("stopped", text(&stop))])?;
+            if session.pause(&stop)? {
+                continue;
+            }
             return Ok(0);
         }
         let mut limits = Vec::new();
@@ -2930,7 +3348,9 @@ fn run_queue(session: &mut Session<'_, '_>, count: Option<u64>) -> Q<u8> {
             let arguments = replacement(session, run, &row.attempt, Verdict::ModelLimit)?;
             let (attempt, filed) = launch(session, run, "replace", &arguments)?;
             launched += 1;
-            if !after_launch(queue, run, &attempt, &filed, "the replacement")? {
+            if let Some(stop) = after_launch(run, &attempt, &filed, "the replacement")?
+                && !session.pause(&stop)?
+            {
                 return Ok(0);
             }
             continue;
@@ -2944,7 +3364,9 @@ fn run_queue(session: &mut Session<'_, '_>, count: Option<u64>) -> Q<u8> {
             }
         }
         if open.is_empty() {
-            emit(queue, vec![("stopped", text(&limits.join("; ")))])?;
+            if session.pause(&limits.join("; "))? {
+                continue;
+            }
             return Ok(0);
         }
         // Every run files one valid review before any run goes on to its second.
@@ -2961,7 +3383,9 @@ fn run_queue(session: &mut Session<'_, '_>, count: Option<u64>) -> Q<u8> {
             &strings(&["--cell", key, "--quota", &note]),
         )?;
         launched += 1;
-        if !after_launch(queue, run, &attempt, &filed, "the review")? {
+        if let Some(stop) = after_launch(run, &attempt, &filed, "the review")?
+            && !session.pause(&stop)?
+        {
             return Ok(0);
         }
     }
@@ -3012,7 +3436,9 @@ fn replace(session: &mut Session<'_, '_>, run_id: &str, attempt: &str) -> Q<u8> 
     fits(queue, &runs, run, &arm)?;
     let arguments = replacement(session, run, attempt, kind)?;
     let (replacement, filed) = launch(session, run, "replace", &arguments)?;
-    after_launch(queue, run, &replacement, &filed, "the replacement")?;
+    if let Some(stop) = after_launch(run, &replacement, &filed, "the replacement")? {
+        emit(queue, vec![("stopped", text(&stop))])?;
+    }
     Ok(0)
 }
 
@@ -3240,15 +3666,14 @@ fn check(queue: &Queue, effects: &Effects<'_>) -> Q<Outcome> {
         }
     }
     let usage = read_meters(&queue.pinned(), &launcher.env, effects)?;
-    let stop =
-        subscription_meters::quota_stop(&usage, queue.quota_stop, (effects.clock)(), "review")
-            .map_err(Failure::Input)?;
+    let stop = subscription_meters::quota_stops(&usage, &queue.stops, (effects.clock)(), "review")
+        .map_err(Failure::Input)?;
     let mut limits = Object::default();
     for run in &assessed.runs {
         let mut check_arm = |key: String, arm: &str| -> Q<()> {
             let model = model_of(run, arm)?;
             if let Some(why) =
-                subscription_meters::model_limit_stop(&usage, queue.quota_stop, &model)
+                subscription_meters::model_limit_stop(&usage, queue.scoped_stop, &model)
             {
                 limits.insert(key, text(&why));
             }
@@ -3279,7 +3704,7 @@ fn check(queue: &Queue, effects: &Effects<'_>) -> Q<Outcome> {
     })
 }
 
-fn detach(queue: &Queue, count: Option<u64>, effects: &Effects<'_>) -> Q<Outcome> {
+fn detach(queue: &Queue, count: Option<u64>, wait: bool, effects: &Effects<'_>) -> Q<Outcome> {
     if let Some(problem) = volatile(&queue.state, &effects.proc_root) {
         return blocked(format!(
             "the state directory is not persistent storage: {problem}"
@@ -3301,6 +3726,9 @@ fn detach(queue: &Queue, count: Option<u64>, effects: &Effects<'_>) -> Q<Outcome
     ];
     if let Some(count) = count {
         command.extend(["--count".to_string(), count.to_string()]);
+    }
+    if wait {
+        command.push("--wait-for-reset".to_string());
     }
     let output = OpenOptions::new()
         .write(true)
@@ -3396,6 +3824,7 @@ pub enum Action {
     Run {
         count: Option<u64>,
         detach: bool,
+        wait: bool,
     },
     Status {
         snapshot: bool,
@@ -3435,11 +3864,16 @@ pub fn command(queue: &Path, action: Action, effects: &Effects<'_>) -> Result<Ou
         Action::Run {
             count,
             detach: true,
-        } => detach(&queue, count, effects),
+            wait,
+        } => detach(&queue, count, wait, effects),
         Action::Run {
             count,
             detach: false,
-        } => controlled(&queue, "run", effects, |session| run_queue(session, count)),
+            wait,
+        } => controlled(&queue, "run", effects, |session| {
+            session.wait = wait || queue.wait_on_quota;
+            run_queue(session, count)
+        }),
         Action::Recover => controlled(&queue, "recover", effects, recover),
         Action::Replace { run, attempt } => controlled(&queue, "replace", effects, |session| {
             replace(session, &run, &attempt)

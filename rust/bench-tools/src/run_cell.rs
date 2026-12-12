@@ -698,6 +698,13 @@ impl Run {
         self.attempt_bound(&arm.py_str())
     }
 
+    /// Whether a line of `charges.jsonl` reconciles the attempt.
+    pub(crate) fn reconciled(&self, attempt: &str) -> bool {
+        self.charges
+            .iter()
+            .any(|row| pyvalue_is(get(row, "reconciles"), attempt))
+    }
+
     /// Filed attempts whose captured usage exceeds what was reserved for them, until a charge line reconciles each.
     pub(crate) fn over_reservation(&self) -> R<Vec<String>> {
         let mut over = Vec::new();
@@ -707,12 +714,8 @@ impl Run {
             if matches!(observed, Value::Null) {
                 observed = get(get(usage, "cost_bounds_usd"), "low");
             }
-            let reconciled = self
-                .charges
-                .iter()
-                .any(|row| pyvalue_is(get(row, "reconciles"), attempt));
             if !matches!(observed, Value::Null)
-                && !reconciled
+                && !self.reconciled(attempt)
                 && required_number(observed, "priced_total_usd")? > self.reserved(attempt)? + 1e-9
             {
                 over.push(attempt.clone());
@@ -721,23 +724,28 @@ impl Run {
         Ok(over)
     }
 
+    /// Spend counts the priced total or compaction bound. Other unpriced attempts keep at least the reservation.
+    pub(crate) fn charged(&self, attempt: &str) -> R<f64> {
+        let record = self.filed.get(attempt).unwrap_or(&Value::Null);
+        let usage = get(record, "usage");
+        let priced = cap_charge(record);
+        if !matches!(priced, Value::Null) {
+            return required_number(priced, "priced_total_usd");
+        }
+        // A reservation is not a billing ceiling: captured usage above it was still spent.
+        let low = get(get(usage, "cost_bounds_usd"), "low");
+        let low = if low.truthy() {
+            required_number(low, "cost_bounds_usd.low")?
+        } else {
+            0.0
+        };
+        Ok(self.reserved(attempt)?.max(low))
+    }
+
     pub(crate) fn spend(&self) -> R<Spend> {
         let mut attempts = 0.0;
-        for (attempt, record) in &self.filed {
-            let usage = get(record, "usage");
-            let priced = cap_charge(record);
-            attempts += if matches!(priced, Value::Null) {
-                // A reservation is not a billing ceiling: captured usage above it was still spent.
-                let low = get(get(usage, "cost_bounds_usd"), "low");
-                let low = if low.truthy() {
-                    required_number(low, "cost_bounds_usd.low")?
-                } else {
-                    0.0
-                };
-                self.reserved(attempt)?.max(low)
-            } else {
-                required_number(priced, "priced_total_usd")?
-            };
+        for attempt in self.filed.keys() {
+            attempts += self.charged(attempt)?;
         }
         let mut reserved = 0.0;
         for attempt in self.in_flight() {

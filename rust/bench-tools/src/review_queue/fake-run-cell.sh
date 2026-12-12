@@ -33,10 +33,18 @@ file() {
     exit 3
   fi
   mkdir -p "$run/attempts/$1"
-  printf '{"cell": %s, "disposition": "%s", "predecessor": %s, "usage": {"priced_total_usd": %s}}' \
-    "$(cat "$work/$1/cell.txt")" "$2" "$(cat "$work/$1/predecessor.txt")" "$3" > "$run/attempts/$1/attempt.json"
+  usage="{\"priced_total_usd\": $3}"
+  case ${4:-} in
+  '') ;;
+  compact:*) usage="{\"priced_total_usd\": null, \"metering_status\": \"incomplete\", \"cost_bounds_usd\": {\"low\": 2.0, \"high\": ${4#compact:}, \"estimate\": \"claude-compaction\"}}" ;;
+  *) usage="{\"priced_total_usd\": null, \"metering_status\": \"incomplete\", \"cost_bounds_usd\": {\"low\": $4}}" ;;
+  esac
+  printf '{"cell": %s, "disposition": "%s", "predecessor": %s, "usage": %s}' \
+    "$(cat "$work/$1/cell.txt")" "$2" "$(cat "$work/$1/predecessor.txt")" "$usage" > "$run/attempts/$1/attempt.json"
   printf '%s\n' "$1" >> "$root/filed.log"
-  if [ "$2" = "valid completed" ]; then
+  if [ -n "${4:-}" ]; then
+    mkdir -p "$work/$1/clone"
+  elif [ "$2" = "valid completed" ]; then
     printf '{"applied": true}' > "$work/$1/workspace-pruned.json"
   fi
 }
@@ -60,7 +68,12 @@ review() {
   if [ "$crash" = after_return ]; then exit 9; fi
   disposition=$(take disposition)
   usd=$(take usd)
-  file "$attempt" "${disposition:-valid completed}" "${usd:-1.0}"
+  metering=$(take metering)
+  file "$attempt" "${disposition:-valid completed}" "${usd:-1.0}" "$metering"
+  if [ -n "$metering" ]; then
+    echo "run-cell: $attempt: evidence filed, but workspace cleanup failed: usage is incomplete" >&2
+    exit 2
+  fi
 }
 case $1 in
 --cell)

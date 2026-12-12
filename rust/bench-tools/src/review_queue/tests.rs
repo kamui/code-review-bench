@@ -65,8 +65,11 @@ struct Fixture {
     state: PathBuf,
     real_proc: bool,
     clock: Cell<f64>,
+    meter_delay: Cell<f64>,
     uid: Cell<u32>,
     meters: RefCell<Result<Value, (String, bool)>>,
+    /// Marks an unreadable reading as one the endpoint may answer later (HTTP 429 or 5xx).
+    transient: Cell<bool>,
     cleanup_refusal: RefCell<Option<String>>,
     runner: RefCell<Option<Vec<String>>>,
 }
@@ -128,6 +131,8 @@ impl Fixture {
             meters: RefCell::new(Ok(json(
                 r#"{"at": "2027-01-15T08:00:00Z", "claude": {"five_hour": {"utilization": 10}}}"#,
             ))),
+            transient: Cell::new(false),
+            meter_delay: Cell::new(0.0),
             cleanup_refusal: RefCell::new(None),
             runner: RefCell::new(Some(vec!["/bin/sh".to_string(), display(&script)])),
             base,
@@ -229,6 +234,19 @@ impl Fixture {
         if let Some(why) = self.cleanup_refusal.borrow().clone() {
             return Err(prune_workspace::Failure::Refused(why));
         }
+        let attempt = PathBuf::from(OsStr::from_bytes(arguments.attempt));
+        let record = read_json(&attempt.join("attempt.json")).expect("record");
+        let id = attempt.file_name().expect("a name").to_string_lossy();
+        let charges = fs::read_to_string(attempt.join("../../charges.jsonl")).unwrap_or_default();
+        let metering = get(get(&record, "usage"), "metering_status");
+        if metering.truthy()
+            && metering.py_str() != "complete"
+            && !charges.contains(&format!("\"reconciles\": \"{id}\""))
+        {
+            return Err(prune_workspace::Failure::Refused(
+                "usage is incomplete and no charges.jsonl line reconciles the attempt".into(),
+            ));
+        }
         let _ = fs::remove_file(workspace.join("clone-cache"));
         let _ = fs::remove_dir_all(workspace.join("clone"));
         fs::write(
@@ -246,12 +264,22 @@ impl Fixture {
                 std::thread::sleep(Duration::from_secs_f64(seconds));
             }
         };
-        let meters = |_: &[Pinned], _: &[(String, String)]| match &*self.meters.borrow() {
-            Ok(usage) => Ok(usage.clone()),
-            Err((message, sign_in)) => Err(Unreadable {
-                message: message.clone(),
-                sign_in: *sign_in,
-            }),
+        let meters = |_: &[Pinned], env: &[(String, String)]| {
+            self.clock
+                .set(self.clock.get() + self.meter_delay.replace(0.0));
+            match &*self.meters.borrow() {
+                Ok(usage) => Ok(usage.clone()),
+                Err((message, sign_in)) => Err(Unreadable {
+                    message: message.clone(),
+                    sign_in: *sign_in,
+                    transient: self.transient.get(),
+                    rejected_expiry: if message.starts_with("HTTP Error 401:") {
+                        subscription_meters::stored_expiry(env)
+                    } else {
+                        None
+                    },
+                }),
+            }
         };
         let prune = |arguments: &prune_workspace::Attempt<'_>| self.cleanup(arguments);
         let effects = Effects {
@@ -296,6 +324,7 @@ impl Fixture {
         code(self.command(Action::Run {
             count,
             detach: false,
+            wait: false,
         }))
     }
 
@@ -666,6 +695,504 @@ fn a_stop_with_no_model_limit_refusal_still_waits_for_a_diagnosis() {
     fx.assert_blocked(fx.run(None), "has no diagnosis in deviations/");
 }
 
+/// Run the queue with `--wait-for-reset`; each wait calls `during` with the number of waits so far.
+fn run_waiting(fx: &Fixture, during: impl Fn(usize)) -> u8 {
+    let waits = Cell::new(0);
+    let sleep = |seconds: f64| {
+        fx.clock.set(fx.clock.get() + seconds);
+        if seconds >= 1.0 {
+            waits.set(waits.get() + 1);
+            during(waits.get());
+        }
+    };
+    for _ in 0..100 {
+        match fx.with(&sleep, |effects| {
+            command(
+                &fx.queue,
+                Action::Run {
+                    count: None,
+                    detach: false,
+                    wait: true,
+                },
+                effects,
+            )
+        }) {
+            Err(Failure::Blocked(reasons))
+                if reasons.len() == 1
+                    && reasons[0].starts_with("another serial controller holds") =>
+            {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            other => return code(other),
+        }
+    }
+    panic!("the serial lock stayed held");
+}
+
+fn claude_meters(five_hour: f64, expires_at: f64) -> Value {
+    json(&format!(
+        r#"{{"at": "2027-01-15T08:00:00Z", "claude": {{"five_hour": {{"utilization": {five_hour}, "resets_at": "2027-01-15T10:00:00Z"}},
+        "seven_day": {{"utilization": 20}}}}, "claude_sign_in_expires_at": {}}}"#,
+        expires_at * 1000.0
+    ))
+}
+
+fn waits_named(fx: &Fixture, key: &str) -> Vec<Value> {
+    fx.events()
+        .into_iter()
+        .filter(|event| has(event, key))
+        .collect()
+}
+
+#[test]
+fn a_five_hour_stop_of_its_own_stops_the_queue_and_with_wait_for_reset_it_resumes_after_the_reset()
+{
+    let fx = fake();
+    let mut spec = fx.spec();
+    put(&mut spec, "five_hour_stop_percent", json("61"));
+    put(&mut spec, "quota_wait_minutes", json("15"));
+    fx.write_queue(&spec);
+    *fx.meters.borrow_mut() = Ok(claude_meters(70.0, START + 86_400.0));
+    assert_eq!(fx.run(None), 0);
+    assert_eq!(
+        fx.launched(),
+        [] as [String; 0],
+        "70% is over a five-hour stop of 61%"
+    );
+    assert_eq!(
+        get(&fx.events().pop().expect("an event"), "stopped").py_str(),
+        "Claude usage reached the quota stop"
+    );
+    let resumed_at = Cell::new(0.0);
+    assert_eq!(
+        run_waiting(&fx, |waits| {
+            if waits == 15 {
+                *fx.meters.borrow_mut() = Ok(claude_meters(5.0, START + 86_400.0));
+                resumed_at.set(fx.clock.get());
+            }
+        }),
+        0,
+        "{:?}",
+        fx.events()
+    );
+    assert_eq!(fx.launched().len(), 4);
+    let waiting = waits_named(&fx, "waiting");
+    assert_eq!(waiting.len(), 1, "one wait of 900 s in steps of the poll");
+    assert_eq!(
+        get(&waiting[0], "waiting").py_str(),
+        "Claude usage reached the quota stop"
+    );
+    assert_eq!(
+        get(get(&waiting[0], "resets"), "five_hour").py_str(),
+        "2027-01-15T10:00:00Z"
+    );
+    assert!(resumed_at.get() > 0.0);
+    assert!(matches!(
+        get(&fx.events().pop().expect("an event"), "completed"),
+        Value::Bool(true)
+    ));
+}
+
+#[test]
+fn a_meter_endpoint_still_refusing_after_its_retries_pauses_a_waiting_queue_and_blocks_one_that_does_not_wait()
+ {
+    let fx = fake();
+    *fx.meters.borrow_mut() = Err((
+        "HTTP Error 429: Too Many Requests, after 4 retries".into(),
+        false,
+    ));
+    fx.transient.set(true);
+    fx.assert_blocked(
+        fx.run(None),
+        "HTTP Error 429: Too Many Requests, after 4 retries",
+    );
+    assert_eq!(
+        run_waiting(&fx, |waits| {
+            if waits == 1 {
+                *fx.meters.borrow_mut() = Ok(claude_meters(10.0, START + 86_400.0));
+            }
+        }),
+        0,
+        "{:?}",
+        fx.events()
+    );
+    assert_eq!(fx.launched().len(), 4);
+    assert!(
+        get(&waits_named(&fx, "waiting")[0], "waiting")
+            .py_str()
+            .starts_with("the subscription meters could not be read for now: HTTP Error 429")
+    );
+}
+
+#[test]
+fn a_sign_in_inside_its_buffer_waits_for_signin_and_the_renewal_command_runs_with_no_attempt_in_flight()
+ {
+    let fx = fake();
+    let renewed = fx.base.join("renewed.log");
+    let mut spec = fx.spec();
+    put(&mut spec, "sign_in_buffer_minutes", json("45"));
+    put(
+        &mut spec,
+        "sign_in_renewal_command",
+        texts(&[
+            "/bin/sh",
+            "-c",
+            &format!("echo renewed >> '{}'", display(&renewed)),
+        ]),
+    );
+    fx.write_queue(&spec);
+    *fx.meters.borrow_mut() = Ok(claude_meters(10.0, START + 40.0 * 60.0));
+    assert_eq!(fx.run(None), 0);
+    assert_eq!(
+        fx.launched(),
+        [] as [String; 0],
+        "40 minutes left is inside a 45-minute buffer"
+    );
+    assert_eq!(
+        get(&fx.events().pop().expect("an event"), "stopped").py_str(),
+        "the stored Claude sign-in expires within 45 minutes; renew it while no review runs"
+    );
+    assert!(
+        !renewed.exists(),
+        "a queue that does not wait renews nothing"
+    );
+    assert_eq!(
+        run_waiting(&fx, |_| {
+            if renewed.exists() {
+                *fx.meters.borrow_mut() = Ok(claude_meters(10.0, fx.clock.get() + 8.0 * 3600.0));
+            }
+        }),
+        0,
+        "{:?}",
+        fx.events()
+    );
+    assert_eq!(fx.lines("renewed.log"), ["renewed"]);
+    assert_eq!(waits_named(&fx, "waiting-for-signin").len(), 1);
+    assert_eq!(
+        get(&waits_named(&fx, "sign_in_renewal")[0], "sign_in_renewal").py_str(),
+        "0"
+    );
+    assert_eq!(fx.launched().len(), 4);
+}
+
+#[test]
+fn a_sign_in_renewed_outside_the_queue_resumes_a_waiting_queue() {
+    let fx = fake();
+    *fx.meters.borrow_mut() = Ok(claude_meters(10.0, START + 60.0));
+    assert_eq!(
+        run_waiting(&fx, |waits| {
+            if waits == 1 {
+                *fx.meters.borrow_mut() = Ok(claude_meters(10.0, fx.clock.get() + 8.0 * 3600.0));
+            }
+        }),
+        0
+    );
+    assert_eq!(waits_named(&fx, "waiting-for-signin").len(), 1);
+    assert!(waits_named(&fx, "sign_in_renewal").is_empty());
+    assert_eq!(fx.launched().len(), 4);
+}
+
+const RULING: &str = "the owner's 2026-10-11 ruling: keep it, clean up, continue";
+
+#[test]
+fn incomplete_usage_stops_the_queue_by_default_and_keep_and_continue_reconciles_it_at_its_reservation()
+ {
+    let fx = fake();
+    fx.touch("metering", "0.8");
+    fx.assert_blocked(fx.run(None), "run-cell exit 2");
+    fx.assert_blocked(
+        fx.run(None),
+        "usage is incomplete and no charges.jsonl line reconciles the attempt",
+    );
+    assert_eq!(fx.launched().len(), 1);
+    let mut spec = fx.spec();
+    put(
+        &mut spec,
+        "incomplete_usage_policy",
+        text("keep-and-continue"),
+    );
+    fx.write_queue(&spec);
+    let refused = fx.command(Action::Run {
+        count: None,
+        detach: false,
+        wait: false,
+    });
+    assert!(
+        matches!(&refused, Err(Failure::Input(why)) if why.contains("needs incomplete_usage_ruling")),
+        "{:?}",
+        refused.err()
+    );
+    put(&mut spec, "incomplete_usage_ruling", text(RULING));
+    put(&mut spec, "queue_id", text("q-keep"));
+    put(&mut spec, "state_dir", text("{repo}/state-keep"));
+    fx.write_queue(&spec);
+    fx.touch("metering", "0.9");
+    let code = code(fx.command(Action::Run {
+        count: None,
+        detach: false,
+        wait: false,
+    }));
+    assert_eq!(
+        code,
+        0,
+        "{:?}",
+        fs::read_to_string(fx.base.join("state-keep/controller.jsonl"))
+    );
+    assert_eq!(
+        fx.launched().len(),
+        4,
+        "the queue went on after each incomplete review"
+    );
+    let charges = fs::read_to_string(fx.run_dir(RUN_A).join("charges.jsonl")).expect("charges");
+    let lines: Vec<Value> = charges.lines().map(json).collect();
+    assert_eq!(lines.len(), 1, "{charges}");
+    assert_eq!(get(&lines[0], "usd").py_str(), "0");
+    assert_eq!(get(&lines[0], "reconciles").py_str(), "att-001");
+    let deviation = read_json(
+        &fx.run_dir(RUN_A)
+            .join("deviations/incomplete-usage-reconcile.att-001.v1.json"),
+    )
+    .expect("deviation");
+    assert_eq!(get(&deviation, "ruling").py_str(), RULING);
+    assert_eq!(
+        get(get(&deviation, "accounting"), "charge_kept_usd").py_str(),
+        "5.0"
+    );
+    let reconciled = fs::read_to_string(fx.run_dir(RUN_A).join("attempts/att-001/attempt.json"))
+        .expect("record");
+    assert!(
+        reconciled.contains("\"metering_status\": \"incomplete\""),
+        "the attempt record is unchanged"
+    );
+    let report = fx.with(&no_wait, |effects| {
+        report(
+            &Queue::open(&fx.queue, effects).expect("queue"),
+            START,
+            effects,
+        )
+        .expect("report")
+    });
+    let spent = get(get(&report, "spend_usd"), "claude");
+    assert_eq!(
+        get(spent, "attempts").py_str(),
+        "12.0",
+        "each run's att-001 counts at its 5.0 reservation, each att-002 at 1.0"
+    );
+}
+
+fn keeping_usage() -> Fixture {
+    let fx = fake();
+    let mut spec = fx.spec();
+    put(
+        &mut spec,
+        "incomplete_usage_policy",
+        text("keep-and-continue"),
+    );
+    put(&mut spec, "incomplete_usage_ruling", text(RULING));
+    fx.write_queue(&spec);
+    fx
+}
+
+#[test]
+fn the_launch_buffer_includes_time_spent_retrying_the_meter() {
+    let fx = fake();
+    fx.meter_delay.set(120.0);
+    *fx.meters.borrow_mut() = Ok(claude_meters(10.0, START + 31.0 * 60.0));
+    assert_eq!(fx.run(Some(1)), 0);
+    assert_eq!(fx.launched(), [] as [String; 0]);
+    assert!(
+        get(&fx.events().pop().expect("stop"), "stopped")
+            .py_str()
+            .contains("sign-in")
+    );
+}
+
+fn store_expiry(fx: &Fixture, expiry: f64) {
+    save(
+        &fx.base.join("home/.claude/.credentials.json"),
+        &json(&format!(
+            r#"{{"claudeAiOauth": {{"expiresAt": {}}}}}"#,
+            expiry * 1000.0
+        )),
+    );
+}
+
+#[test]
+fn an_expired_sign_in_waits_through_a_failed_poll_until_external_renewal() {
+    let fx = fake();
+    let renew = |expiry| store_expiry(&fx, expiry);
+    renew(START + 60.0);
+    *fx.meters.borrow_mut() = Ok(claude_meters(10.0, START + 60.0));
+    assert_eq!(
+        run_waiting(&fx, |minute| {
+            if minute == 1 {
+                *fx.meters.borrow_mut() = Err(("HTTP Error 401: Unauthorized".into(), false));
+            } else if minute == 20 {
+                renew(START + 86400.0);
+                *fx.meters.borrow_mut() = Ok(claude_meters(10.0, START + 86400.0));
+            }
+            assert!(minute <= 30);
+        }),
+        0
+    );
+    assert_eq!(waits_named(&fx, "waiting-for-signin").len(), 2);
+    assert_eq!(fx.launched().len(), 4);
+    let fresh = fake();
+    store_expiry(&fresh, START + 86400.0);
+    *fresh.meters.borrow_mut() = Err(("HTTP Error 401: Unauthorized".into(), false));
+    fresh.assert_blocked(run_waiting(&fresh, |_| panic!("unexpected wait")), "401");
+}
+
+#[test]
+fn a_sign_in_expiring_during_meter_backoff_waits_after_a_401() {
+    let fx = fake();
+    store_expiry(&fx, START + 60.0);
+    fx.meter_delay.set(120.0);
+    *fx.meters.borrow_mut() = Err(("HTTP Error 401: Unauthorized".into(), false));
+    assert_eq!(
+        run_waiting(&fx, |minute| {
+            assert!(minute <= 15);
+            if minute == 1 {
+                store_expiry(&fx, START + 86400.0);
+                *fx.meters.borrow_mut() = Ok(claude_meters(10.0, START + 86400.0));
+            }
+        }),
+        0
+    );
+    assert_eq!(waits_named(&fx, "waiting-for-signin").len(), 1);
+    assert_eq!(fx.launched().len(), 4);
+}
+
+#[test]
+fn the_last_launch_reconciles_and_prunes_before_returning() {
+    let fx = keeping_usage();
+    fx.touch("metering", "0.8");
+    assert_eq!(fx.run(Some(1)), 0);
+    assert!(fx.open(RUN_A).reconciled("att-001"));
+    assert!(
+        fx.run_dir(RUN_A)
+            .join("deviations/incomplete-usage-reconcile.att-001.v1.json")
+            .is_file()
+    );
+    assert!(
+        fx.work(RUN_A)
+            .join("att-001/workspace-pruned.json")
+            .is_file()
+    );
+
+    let fx = keeping_usage();
+    fx.touch("metering", "0.8");
+    *fx.cleanup_refusal.borrow_mut() = Some("cleanup refused".into());
+    fx.assert_blocked(fx.run(Some(1)), "cleanup refused");
+}
+
+#[test]
+fn a_replacement_reconciles_and_prunes_before_returning() {
+    let fx = keeping_usage();
+    fx.touch("disposition", "stopped: harness");
+    fx.assert_blocked(fx.run(None), "save a diagnosis");
+    fx.diagnose(RUN_A, "att-001", "harness-stop");
+    fx.touch("metering", "0.8");
+    assert_eq!(fx.replace(RUN_A, "att-001"), 0);
+    assert!(fx.open(RUN_A).reconciled("att-002"));
+    assert!(
+        fx.work(RUN_A)
+            .join("att-002/workspace-pruned.json")
+            .is_file()
+    );
+}
+
+#[test]
+fn a_truncated_deviation_blocks_reconciliation_and_pruning() {
+    let fx = keeping_usage();
+    let path = fx
+        .run_dir(RUN_A)
+        .join("deviations/incomplete-usage-reconcile.att-001.v1.json");
+    fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+    fs::write(&path, "{").expect("write");
+    fx.touch("metering", "0.8");
+    fx.assert_blocked(fx.run(None), "incomplete-usage-reconcile");
+    assert!(!fx.open(RUN_A).reconciled("att-001"));
+    assert!(fx.work(RUN_A).join("att-001/clone").exists());
+    assert_eq!(fs::read_to_string(path).expect("deviation"), "{");
+}
+
+#[test]
+fn recovery_reuses_only_a_matching_deviation() {
+    let fx = keeping_usage();
+    fx.touch("metering", "0.8");
+    *fx.cleanup_refusal.borrow_mut() = Some("cleanup refused".into());
+    fx.assert_blocked(fx.run(Some(1)), "cleanup refused");
+    *fx.cleanup_refusal.borrow_mut() = None;
+    let run = fx.run_dir(RUN_A);
+    let path = run.join("deviations/incomplete-usage-reconcile.att-001.v1.json");
+    let original = read_json(&path).expect("deviation");
+    fs::remove_file(run.join("charges.jsonl")).expect("simulate interruption before append");
+    let mut changed = original.clone();
+    put(&mut changed, "ruling", text("different ruling"));
+    save(&path, &changed);
+    fx.assert_blocked(fx.recover(), "does not match");
+    assert!(!fx.open(RUN_A).reconciled("att-001"));
+    save(&path, &original);
+    assert_eq!(fx.recover(), 0);
+    assert!(fx.open(RUN_A).reconciled("att-001"));
+    assert!(read_json(&path).expect("deviation").py_eq(&original));
+}
+
+#[test]
+fn an_over_budget_compaction_bound_cannot_be_reconciled() {
+    let fx = keeping_usage();
+    fx.touch("metering", "compact:6.5");
+    fx.assert_blocked(fx.run(None), "run-cell exit 2");
+    fx.assert_blocked(fx.run(None), "att-001 used more than was reserved");
+    assert!(!fx.open(RUN_A).reconciled("att-001"));
+}
+
+#[test]
+fn keep_and_continue_keeps_the_compaction_bound_the_filing_recorded() {
+    let fx = keeping_usage();
+    fx.touch("metering", "compact:3.5");
+    assert_eq!(fx.run(None), 0, "{:?}", fx.events());
+    assert_eq!(fx.launched().len(), 4);
+    let deviation = read_json(
+        &fx.run_dir(RUN_A)
+            .join("deviations/incomplete-usage-reconcile.att-001.v1.json"),
+    )
+    .expect("deviation");
+    let accounting = get(&deviation, "accounting");
+    assert_eq!(get(accounting, "charge_kept_usd").py_str(), "3.5");
+    assert!(
+        get(accounting, "charge_basis")
+            .py_str()
+            .contains("cost_bounds_usd.high")
+    );
+    assert_eq!(get(accounting, "reservation_usd").py_str(), "5.0");
+    let report = fx.with(&no_wait, |effects| {
+        report(
+            &Queue::open(&fx.queue, effects).expect("queue"),
+            START,
+            effects,
+        )
+        .expect("report")
+    });
+    let spent = get(get(&report, "spend_usd"), "claude");
+    assert_eq!(get(spent, "unknown_attempts").py_str(), "0");
+    assert_eq!(
+        get(spent, "attempts").py_str(),
+        "6.5",
+        "the bounded 3.5 and three reviews at 1.0"
+    );
+}
+
+#[test]
+fn keep_and_continue_leaves_incomplete_usage_beyond_the_reservation_to_a_person() {
+    let fx = keeping_usage();
+    fx.touch("metering", "6.5");
+    fx.assert_blocked(fx.run(None), "run-cell exit 2");
+    fx.assert_blocked(fx.run(None), "att-001 used more than was reserved");
+    assert!(!fx.run_dir(RUN_A).join("charges.jsonl").exists());
+}
+
 #[test]
 fn meters_that_are_silent_or_unreadable_start_no_launch() {
     let fx = fake();
@@ -766,6 +1293,7 @@ fn run_with_meters_changed_during_the_first_review(
             Action::Run {
                 count,
                 detach: false,
+                wait: false,
             },
             effects,
         )
@@ -852,6 +1380,7 @@ fn a_stored_sign_in_that_cannot_be_read_is_an_input_error() {
     let failed = fx.command(Action::Run {
         count: None,
         detach: false,
+        wait: false,
     });
     assert!(
         matches!(&failed, Err(Failure::Input(why)) if why == "the stored Claude sign-in is not JSON"),
@@ -881,6 +1410,7 @@ fn no_launch_starts_on_a_meter_reading_older_than_an_hour() {
             Action::Run {
                 count: None,
                 detach: false,
+                wait: false,
             },
             effects,
         )
@@ -1035,6 +1565,7 @@ fn a_second_controller_is_refused_while_the_first_holds_the_queue() {
             Action::Run {
                 count: None,
                 detach: false,
+                wait: false,
             },
             effects,
         )
@@ -1382,6 +1913,7 @@ fn an_unreadable_launch_listing_is_an_error_not_an_empty_queue() {
         fx.command(Action::Run {
             count: None,
             detach: false,
+            wait: false,
         }),
         "run",
     );
@@ -1725,6 +2257,7 @@ fn a_diagnosis_names_one_known_cause_and_a_reason() {
     let refused = fx.command(Action::Run {
         count: None,
         detach: false,
+        wait: false,
     });
     assert!(
         matches!(&refused, Ok(outcome) if outcome.code == 1),
@@ -2099,6 +2632,7 @@ fn snapshots_are_saved_every_thirty_minutes_while_one_review_runs() {
             Action::Run {
                 count: Some(1),
                 detach: false,
+                wait: false,
             },
             effects,
         )

@@ -43,6 +43,7 @@ struct Script {
     version: &'static str,
     /// When the stored Claude sign-in expires, in milliseconds since 1970.
     expires: Option<f64>,
+    meter_delay: f64,
     /// The cache-replacement manifest digest prepare pins, in place of the digest of the manifest it was given.
     prepared_manifest: Option<&'static str>,
     /// After this step runs, overwrite the file with these contents.
@@ -72,6 +73,7 @@ impl Default for Script {
             preflight_code: 0,
             version: "1.2.3",
             expires: None,
+            meter_delay: 0.0,
             prepared_manifest: None,
             rewrite_after: None,
             session_errors: HashMap::new(),
@@ -325,11 +327,14 @@ impl Effects for Fake {
         assert!(path.to_string_lossy().contains("client-bin"));
         self.reads.fetch_add(1, Ordering::SeqCst);
         let script = self.script.lock().unwrap();
+        *self.clock.lock().unwrap() += script.meter_delay;
         match script.usage.clone() {
             Ok(percent) => Ok(self.reading(percent, script.expires)),
             Err(message) => Err(Unreadable {
                 message,
                 sign_in: false,
+                transient: false,
+                rejected_expiry: None,
             }),
         }
     }
@@ -745,6 +750,16 @@ fn a_reading_serves_five_minutes_of_launches() {
     bench.script().tick = 301.0;
     assert_eq!(bench.run(), Ok(0));
     assert_eq!(bench.fake.reads.load(Ordering::SeqCst), 3);
+}
+
+#[test]
+fn meter_retries_can_take_a_sign_in_inside_its_buffer() {
+    let bench = Bench::new(&["t1"], CLAUDE);
+    bench.script().expires = Some((bench.fake.now() + 1900.0) * 1000.0);
+    bench.script().meter_delay = 155.0;
+    assert_eq!(bench.run(), Ok(4));
+    assert!(reason(&bench).contains("sign-in"));
+    assert_eq!(bench.dispatched(), [] as [String; 0]);
 }
 
 #[test]

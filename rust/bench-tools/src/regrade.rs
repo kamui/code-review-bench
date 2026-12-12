@@ -877,6 +877,8 @@ impl QuotaGate {
             .map_err(|message| Unreadable {
                 message,
                 sign_in: false,
+                transient: false,
+                rejected_expiry: None,
             })?;
         Ok((stop, subscription_meters::sign_in_expiring(&usage, moment)))
     }
@@ -896,7 +898,7 @@ impl QuotaGate {
                 Some((stop, false)) => Ok(stop),
                 _ => {
                     let usage = effects.meters(&self.clients, path)?;
-                    let (stop, _) = self.verdict(&usage, moment)?;
+                    let (stop, _) = self.verdict(&usage, effects.now())?;
                     self.reading = Some(usage);
                     self.read_at = moment;
                     Ok(stop)

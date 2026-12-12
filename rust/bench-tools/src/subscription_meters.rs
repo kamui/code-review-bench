@@ -24,17 +24,75 @@ pub struct Pinned {
 }
 
 /// No reading says how much of each pinned client's quota is used. `sign_in` marks a stored Claude sign-in that is
-/// missing or is not JSON.
+/// missing or is not JSON; `transient`, a Claude usage endpoint that still answered HTTP 429 or 5xx, or could not be
+/// reached, after every retry.
 #[derive(Debug)]
 pub struct Unreadable {
     pub message: String,
     pub sign_in: bool,
+    pub transient: bool,
+    /// Expiry in Unix seconds of the credential Claude rejected with HTTP 401.
+    pub rejected_expiry: Option<f64>,
 }
 
 fn unreadable(message: impl Into<String>) -> Unreadable {
     Unreadable {
         message: message.into(),
         sign_in: false,
+        transient: false,
+        rejected_expiry: None,
+    }
+}
+
+/// The waits before each retry of a Claude usage read that got HTTP 429 or 5xx or did not reach the endpoint.
+pub const RETRY_SECONDS: [f64; 4] = [5.0, 15.0, 45.0, 90.0];
+/// The longest `Retry-After` a retry waits for; a longer one is a pause for the queue, not a retry.
+const RETRY_AFTER_MAX_SECONDS: f64 = 300.0;
+
+/// Why one call failed: `Transient` may succeed if tried again, after `retry_after` seconds when the server said.
+enum Call {
+    Transient {
+        message: String,
+        retry_after: Option<f64>,
+    },
+    Unauthorized(String, Option<f64>),
+    Failed(String),
+}
+
+/// `call`'s answer, trying a transient failure again after each wait of `RETRY_SECONDS`, or the provider's
+/// `Retry-After` when that is longer, up to `RETRY_AFTER_MAX_SECONDS`.
+fn retried<T>(
+    mut call: impl FnMut() -> Result<T, Call>,
+    sleep: &dyn Fn(f64),
+) -> Result<T, Unreadable> {
+    let mut waits = RETRY_SECONDS.iter();
+    loop {
+        match call() {
+            Ok(answer) => return Ok(answer),
+            Err(Call::Failed(message)) => return Err(unreadable(message)),
+            Err(Call::Unauthorized(message, rejected_expiry)) => {
+                return Err(Unreadable {
+                    rejected_expiry,
+                    ..unreadable(message)
+                });
+            }
+            Err(Call::Transient {
+                message,
+                retry_after,
+            }) => {
+                let Some(wait) = waits.next() else {
+                    return Err(Unreadable {
+                        message: format!("{message}, after {} retries", RETRY_SECONDS.len()),
+                        sign_in: false,
+                        transient: true,
+                        rejected_expiry: None,
+                    });
+                };
+                sleep(retry_after.map_or(*wait, |seconds| {
+                    seconds.min(RETRY_AFTER_MAX_SECONDS).max(*wait)
+                }));
+            }
+        }
     }
 }
 
@@ -74,10 +132,12 @@ fn stored_sign_in(home: &std::path::Path) -> Result<Value, Unreadable> {
         .map_err(|error| Unreadable {
             message: format!("cannot read {}: {error}", path.display()),
             sign_in: true,
+            transient: false,
+            rejected_expiry: None,
         })
 }
 
-fn claude(pinned: &Pinned, env: &[(String, String)], usage: &mut Object) -> Result<(), Unreadable> {
+fn credentials(env: &[(String, String)]) -> Result<Value, Unreadable> {
     let home = env
         .iter()
         .find(|(name, _)| name == "HOME")
@@ -85,7 +145,16 @@ fn claude(pinned: &Pinned, env: &[(String, String)], usage: &mut Object) -> Resu
         .ok_or_else(|| {
             unreadable("HOME is not set, so the stored Claude sign-in cannot be found")
         })?;
-    let credentials = stored_sign_in(&home)?;
+    stored_sign_in(&home)
+}
+
+pub(crate) fn stored_expiry(env: &[(String, String)]) -> Option<f64> {
+    let credentials = credentials(env).ok()?;
+    expiry_seconds(get(get(&credentials, "claudeAiOauth"), "expiresAt"))
+}
+
+fn claude(pinned: &Pinned, env: &[(String, String)], usage: &mut Object) -> Result<(), Unreadable> {
+    let credentials = credentials(env)?;
     let oauth = get(&credentials, "claudeAiOauth");
     let token = get(oauth, "accessToken")
         .as_str()
@@ -96,25 +165,48 @@ fn claude(pinned: &Pinned, env: &[(String, String)], usage: &mut Object) -> Resu
         .http_status_as_error(false)
         .build()
         .into();
-    let mut response = agent
-        .get("https://api.anthropic.com/api/oauth/usage")
-        .header("Authorization", format!("Bearer {token}"))
-        .header("anthropic-beta", "oauth-2025-04-20")
-        .header("User-Agent", format!("claude-code/{version}"))
-        .call()
-        .map_err(|error| unreadable(error.to_string()))?;
-    let status = response.status();
-    if !status.is_success() {
-        return Err(unreadable(format!(
-            "HTTP Error {}: {}",
-            status.as_u16(),
-            status.canonical_reason().unwrap_or_default()
-        )));
-    }
-    let body = response
-        .body_mut()
-        .read_to_string()
-        .map_err(|error| unreadable(error.to_string()))?;
+    let body = retried(
+        || {
+            let mut response = agent
+                .get("https://api.anthropic.com/api/oauth/usage")
+                .header("Authorization", format!("Bearer {token}"))
+                .header("anthropic-beta", "oauth-2025-04-20")
+                .header("User-Agent", format!("claude-code/{version}"))
+                .call()
+                .map_err(|error| Call::Transient {
+                    message: error.to_string(),
+                    retry_after: None,
+                })?;
+            let status = response.status();
+            if !status.is_success() {
+                let message = format!(
+                    "HTTP Error {}: {}",
+                    status.as_u16(),
+                    status.canonical_reason().unwrap_or_default()
+                );
+                return Err(if status.as_u16() == 429 || status.is_server_error() {
+                    Call::Transient {
+                        message,
+                        retry_after: response
+                            .headers()
+                            .get("retry-after")
+                            .and_then(|value| value.to_str().ok())
+                            .and_then(|value| value.trim().parse::<f64>().ok())
+                            .filter(|seconds| seconds.is_finite() && *seconds >= 0.0),
+                    }
+                } else if status.as_u16() == 401 {
+                    Call::Unauthorized(message, expiry_seconds(get(oauth, "expiresAt")))
+                } else {
+                    Call::Failed(message)
+                });
+            }
+            response
+                .body_mut()
+                .read_to_string()
+                .map_err(|error| Call::Failed(error.to_string()))
+        },
+        &|seconds| std::thread::sleep(Duration::from_secs_f64(seconds)),
+    )?;
     let reading = pyjson::loads(&body, Duplicates::KeepLast)
         .map_err(|error| unreadable(error.to_string()))?;
     json_object(&reading, "the Claude usage response").map_err(unreadable)?;
@@ -534,12 +626,39 @@ pub fn checked(clients: &[Pinned], usage: Value) -> Result<Value, Unreadable> {
 }
 
 pub fn sign_in_expiring(usage: &Value, moment: f64) -> bool {
-    let expires = match get(usage, "claude_sign_in_expires_at") {
-        Value::Int(digits) => digits.parse::<f64>().ok(),
-        Value::Float(number) => Some(*number),
-        _ => None,
-    };
-    expires.is_some_and(|expires| expires / 1000.0 - moment < SIGN_IN_MARGIN_SECONDS)
+    sign_in_expires_within(usage, moment, SIGN_IN_MARGIN_SECONDS)
+}
+
+/// Whether the stored Claude sign-in the reading names expires within `margin` seconds of `moment`.
+pub fn sign_in_expires_within(usage: &Value, moment: f64, margin: f64) -> bool {
+    expiry_seconds(get(usage, "claude_sign_in_expires_at"))
+        .is_some_and(|expires| expires - moment < margin || expires <= moment)
+}
+
+fn expiry_seconds(value: &Value) -> Option<f64> {
+    finite(value).map(|expires| expires / 1000.0)
+}
+
+/// Where each meter stops a queue: `quota` for every usage window without its own stop, `five_hour` and `weekly` for
+/// the Claude windows of those names, and `sign_in_margin`, the seconds the stored Claude sign-in must still last.
+#[derive(Clone, Copy, Debug)]
+pub struct Stops {
+    pub quota: f64,
+    pub five_hour: f64,
+    pub weekly: f64,
+    pub sign_in_margin: f64,
+}
+
+impl Stops {
+    /// One stop for every window, and the half hour a sign-in must last.
+    pub fn uniform(quota: f64) -> Self {
+        Self {
+            quota,
+            five_hour: quota,
+            weekly: quota,
+            sign_in_margin: SIGN_IN_MARGIN_SECONDS,
+        }
+    }
 }
 
 /// Whether a limit scoped to the model named `name` covers the model id `model`: `Fable` covers `claude-fable-5-1`.
@@ -580,13 +699,38 @@ pub fn quota_stop(
     moment: f64,
     work: &str,
 ) -> Result<Option<String>, String> {
-    let (claude, codex) = used(usage)?;
-    if claude.iter().any(|percent| *percent >= threshold) {
-        return Ok(Some("Claude usage reached the quota stop".into()));
+    quota_stops(usage, &Stops::uniform(threshold), moment, work)
+}
+
+/// `quota_stop` with a stop of its own for each Claude window and for the sign-in.
+pub fn quota_stops(
+    usage: &Value,
+    stops: &Stops,
+    moment: f64,
+    work: &str,
+) -> Result<Option<String>, String> {
+    let (_, codex) = used(usage)?;
+    let threshold = stops.quota;
+    if let Some(windows) = json_object(get(usage, "claude"), "the Claude reading")? {
+        for (name, window) in windows.iter() {
+            let stop = match name.as_str() {
+                "five_hour" => stops.five_hour,
+                "seven_day" => stops.weekly,
+                _ => threshold,
+            };
+            if finite(get(window, "utilization")).is_some_and(|percent| percent >= stop) {
+                return Ok(Some("Claude usage reached the quota stop".into()));
+            }
+        }
     }
-    if sign_in_expiring(usage, moment) {
+    if sign_in_expires_within(usage, moment, stops.sign_in_margin) {
+        let within = if stops.sign_in_margin == SIGN_IN_MARGIN_SECONDS {
+            "half an hour".to_string()
+        } else {
+            format!("{:.0} minutes", stops.sign_in_margin / 60.0)
+        };
         return Ok(Some(format!(
-            "the stored Claude sign-in expires within half an hour; renew it while no {work} runs"
+            "the stored Claude sign-in expires within {within}; renew it while no {work} runs"
         )));
     }
     let reading = get(usage, "codex");
@@ -708,6 +852,99 @@ mod tests {
         assert_eq!(
             model_limit_stop(&reading("{}"), 0.0, "claude-fable-5-1"),
             None
+        );
+    }
+
+    #[test]
+    fn a_rate_limited_or_failing_endpoint_is_retried_with_backoff_and_then_reported_transient() {
+        use std::cell::RefCell;
+        let slept = RefCell::new(Vec::new());
+        let sleep = |seconds: f64| slept.borrow_mut().push(seconds);
+        let answers = RefCell::new(vec![
+            Err(Call::Transient {
+                message: "HTTP Error 429: Too Many Requests".into(),
+                retry_after: Some(2.0),
+            }),
+            Err(Call::Transient {
+                message: "HTTP Error 503: Service Unavailable".into(),
+                retry_after: Some(120.0),
+            }),
+            Err(Call::Transient {
+                message: "HTTP Error 429: Too Many Requests".into(),
+                retry_after: Some(3600.0),
+            }),
+            Ok("{}".to_string()),
+        ]);
+        let call = || answers.borrow_mut().remove(0);
+        assert_eq!(retried(call, &sleep).unwrap(), "{}");
+        assert_eq!(
+            *slept.borrow(),
+            [5.0, 120.0, 300.0],
+            "Retry-After counts up to 300 s"
+        );
+        slept.borrow_mut().clear();
+        let refused = retried::<String>(
+            || {
+                Err(Call::Transient {
+                    message: "HTTP Error 429: Too Many Requests".into(),
+                    retry_after: None,
+                })
+            },
+            &sleep,
+        )
+        .unwrap_err();
+        assert_eq!(*slept.borrow(), RETRY_SECONDS);
+        assert!(refused.transient && !refused.sign_in);
+        assert_eq!(
+            refused.message,
+            "HTTP Error 429: Too Many Requests, after 4 retries"
+        );
+        slept.borrow_mut().clear();
+        let failed = retried::<String>(
+            || {
+                Err(Call::Unauthorized(
+                    "HTTP Error 401: Unauthorized".into(),
+                    Some(60.0),
+                ))
+            },
+            &sleep,
+        )
+        .unwrap_err();
+        assert!(slept.borrow().is_empty() && !failed.transient);
+        assert_eq!(failed.rejected_expiry, Some(60.0));
+    }
+
+    #[test]
+    fn each_claude_window_and_the_sign_in_can_have_a_stop_of_its_own() {
+        let usage = reading(
+            r#"{"claude": {"five_hour": {"utilization": 61}, "seven_day": {"utilization": 80}},
+                "claude_sign_in_expires_at": 2400000}"#,
+        );
+        let stops = |five_hour: f64, weekly: f64, margin: f64| Stops {
+            quota: 95.0,
+            five_hour,
+            weekly,
+            sign_in_margin: margin,
+        };
+        let at = |stops: Stops| quota_stops(&usage, &stops, 0.0, "review").unwrap();
+        assert_eq!(at(stops(95.0, 95.0, 1800.0)), None);
+        assert_eq!(
+            at(stops(61.0, 95.0, 1800.0)).as_deref(),
+            Some("Claude usage reached the quota stop")
+        );
+        assert_eq!(
+            at(stops(95.0, 80.0, 1800.0)).as_deref(),
+            Some("Claude usage reached the quota stop")
+        );
+        assert_eq!(
+            at(stops(95.0, 95.0, 2700.0)).as_deref(),
+            Some(
+                "the stored Claude sign-in expires within 45 minutes; renew it while no review runs"
+            )
+        );
+        assert_eq!(
+            quota_stop(&usage, 95.0, 0.0, "review").unwrap(),
+            at(Stops::uniform(95.0))
         );
     }
 

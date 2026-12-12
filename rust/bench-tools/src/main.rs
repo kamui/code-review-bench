@@ -342,6 +342,10 @@ enum QueueCommand {
         /// Start the controller in a process group of its own and return.
         #[arg(long)]
         detach: bool,
+        /// At a quota stop, a model limit or a sign-in about to expire, wait and read the meters again instead of
+        /// stopping.
+        #[arg(long)]
+        wait_for_reset: bool,
     },
     /// Print the status report.
     #[command(infer_long_args = true)]
@@ -4501,7 +4505,15 @@ fn run_queue(command: QueueCommand) -> Result<ExitCode, ExitCode> {
             queue,
             count,
             detach,
-        } => (queue, review_queue::Action::Run { count, detach }),
+            wait_for_reset,
+        } => (
+            queue,
+            review_queue::Action::Run {
+                count,
+                detach,
+                wait: wait_for_reset,
+            },
+        ),
         QueueCommand::Status {
             queue,
             snapshot,
@@ -4667,6 +4679,8 @@ fn run_subscription_meters(command: MetersCommand) -> Result<ExitCode, ExitCode>
                     return unreadable(subscription_meters::Unreadable {
                         message,
                         sign_in: false,
+                        transient: false,
+                        rejected_expiry: None,
                     });
                 }
             };
