@@ -1039,7 +1039,7 @@ fn the_server_answers_lists_calls_and_denials_and_records_each_call() {
         .collect();
     assert_eq!(responses.len(), 6);
     assert!(responses[0].py_eq(&json(
-        r#"{"jsonrpc": "2.0", "id": 0, "result": {"protocolVersion": "2025-06-18", "capabilities": {"tools": {}}, "serverInfo": {"name": "grading", "version": "2"}}}"#
+        r#"{"jsonrpc": "2.0", "id": 0, "result": {"protocolVersion": "2025-06-18", "capabilities": {"tools": {}}, "serverInfo": {"name": "grading", "version": "3"}}}"#
     )));
     assert!(get(&responses[1], "result").unwrap().py_eq(&json(
         r#"{"isError": true, "content": [{"type": "text", "text": "sh was refused: it is not in this task's command profile. You can always run rg, cat, sed, head, tail, ls, wc and git. This task's command profile also allows python, in the forms your instructions give."}]}"#

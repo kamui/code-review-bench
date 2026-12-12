@@ -254,6 +254,14 @@ impl Directory {
         hook: Hook<'_>,
     ) -> Result<(), String> {
         let path = self.path.join(OsStr::from_bytes(name));
+        // Overlayfs leaves an empty mode-000 work directory after unmount.
+        if relative == b"work"
+            && self.path.ends_with("cache-ovlwork")
+            && check.is_none()
+            && stat.st_mode & 0o777 == 0
+        {
+            return self.remove_empty(name, stat, hook);
+        }
         if stat.st_mode & 0o500 != 0o500 {
             return Err(failure(Errno::EACCES, &path));
         }
@@ -327,6 +335,11 @@ impl Directory {
             hook(Point::Removed).map_err(|error| error.to_string())?;
         }
         drop(directory);
+        self.remove_empty(name, stat, hook)
+    }
+
+    fn remove_empty(&self, name: &[u8], stat: &FileStat, hook: Hook<'_>) -> Result<(), String> {
+        let path = self.path.join(OsStr::from_bytes(name));
         self.still(name, stat)?;
         unistd::unlinkat(&self.fd, OsStr::from_bytes(name), UnlinkatFlags::RemoveDir)
             .map_err(|errno| failure(errno, &path))?;

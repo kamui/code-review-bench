@@ -2191,6 +2191,8 @@ struct AuditLogArgs {
 
 #[derive(Subcommand)]
 enum GradingCommand {
+    /// Check bubblewrap and both overlay mounts without a grader session.
+    CheckHost,
     /// Validate blinded grader output without choosing judgments or accessing an unblinding key.
     #[command(infer_long_args = true)]
     Validate {
@@ -6358,6 +6360,10 @@ fn main() -> ExitCode {
                 Err(ExitCode::FAILURE)
             }
         },
+        Cli::Grading(GradingCommand::CheckHost) => grading_probe(
+            "grading host check failed",
+            bench_tools::grading_tools::check_host(),
+        ),
         Cli::Grading(GradingCommand::ProbeClaude) => grading_probe(
             "client enforcement probe failed",
             review_isolation::own_executable().and_then(|own| grade::client::probe_claude(&own)),
