@@ -1516,6 +1516,11 @@ fn second_after_faults(repo: &Repo, record: &Value, after: &Value) -> Py<Vec<Str
         || (one_of(item(after, "outcome")?, &NAMES_A_PROBLEM)
             && get(after, "same_fault_as")?.truthy()
             && !get(&first, "same_fault_as")?.py_eq(item(after, "same_fault_as")?));
+    let panel = by_agents
+        && pyvalue::is(get(after, "tier")?, "panel")
+        && matches!(policy, Value::Object(_))
+        && pyvalue::is(get(policy, "path")?, delegation::live::POLICY);
+    let owed = owed && !panel;
     let miss_malformed = !matches!(miss, Value::Null)
         && !(matches!(miss, Value::Object(_))
             && one_of(get(miss, "cause")?, &CAUSES)

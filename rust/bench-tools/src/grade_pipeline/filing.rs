@@ -36,14 +36,20 @@ impl Pipeline {
         let root = Path::new(CURRENT);
         let stage = self.dir.join("filing").join(clean_context::uuid4()?);
         io(fs::create_dir_all(&stage))?;
+        let invalidate = changes.iter().any(|(name, _)| {
+            *name == "claims.json"
+                || self.v4()
+                    && matches!(
+                        *name,
+                        "references.json" | "credits.json" | "candidates.json"
+                    )
+        });
         for entry in io(fs::read_dir(root))? {
             let entry = io(entry)?;
             if entry.file_name() == "decision-queue.json" {
                 continue;
             }
-            if entry.file_name() == "grades.json"
-                && changes.iter().any(|(name, _)| *name == "claims.json")
-            {
+            if entry.file_name() == "grades.json" && invalidate {
                 io(fs::copy(entry.path(), stage.join("grades.json")))?;
             } else if !changes.iter().any(|(name, _)| entry.file_name() == *name) {
                 io(std::os::unix::fs::symlink(
@@ -61,9 +67,27 @@ impl Pipeline {
                 ("new", pin(&staged)?),
             ]));
         }
-        if changes.iter().any(|(name, _)| *name == "claims.json") {
+        let invalidate = invalidate && stage.join("grades.json").is_file();
+        if invalidate {
             crate::grade::invalidate(b".", stage.as_os_str().as_encoded_bytes())
                 .map_err(|e| format!("invalid proposed claim links: {e:?}"))?;
+        }
+        if invalidate && self.v4() {
+            let current = read_json(&root.join("grades.json"))?;
+            let proposed = read_json(&stage.join("grades.json"))?;
+            let kept = list(&proposed, "batches")?
+                .iter()
+                .map(|batch| Ok((text(batch, "run")?, text(batch, "target")?)))
+                .collect::<R<BTreeSet<_>>>()?;
+            for batch in list(&current, "batches")? {
+                let key = (text(batch, "run")?, text(batch, "target")?);
+                if !kept.contains(&key) && !self.approved_batch(batch)? {
+                    return Err(format!(
+                        "proposed filing would invalidate unapproved batch {}/{}",
+                        key.0, key.1
+                    ));
+                }
+            }
         }
         self.tool(&["current-grading", "check", "--current", &shown(&stage)])?;
         let queue = self.tool(&["calibration", "queue", "--proposed", &shown(&stage)])?;
@@ -85,7 +109,7 @@ impl Pipeline {
     fn finish_filing(&self) -> R<()> {
         let journal = self.dir.join("publishing.json");
         let changes = read_json(&journal)?;
-        let mut links = false;
+        let mut regrade = false;
         for change in changes.as_array().ok_or("bad filing journal")? {
             let old = field(change, "old")?;
             let new = field(change, "new")?;
@@ -95,6 +119,7 @@ impl Pipeline {
                     path.file_name().and_then(|v| v.to_str()),
                     Some(
                         "claims.json"
+                            | "credits.json"
                             | "candidates.json"
                             | "references.json"
                             | "adjudications.json"
@@ -103,13 +128,15 @@ impl Pipeline {
             {
                 return Err("unexpected filing path".into());
             }
-            links |= path.ends_with("claims.json");
+            regrade |= path.ends_with("claims.json")
+                || path.ends_with("credits.json")
+                || (self.v4() && path.ends_with("candidates.json"));
             if digest(path)? != text(new, "sha256")? {
                 checked(Path::new("."), old)?;
                 save(path, &read(&checked(Path::new("."), new)?)?)?;
             }
         }
-        if !links {
+        if !regrade {
             self.refresh()?
         }
         io(fs::remove_file(journal))
@@ -119,7 +146,7 @@ impl Pipeline {
             return Ok(());
         }
         let mut inbox = String::new();
-        if !list(&self.state, "pending")?.is_empty() {
+        if !self.v4() && !list(&self.state, "pending")?.is_empty() {
             inbox = read(&self.dir.join("owner-inbox.md"))?;
         }
         let known = self.identities()?;
@@ -144,7 +171,23 @@ impl Pipeline {
             }
             let admission = field(&binding, "admission")?;
             let admitted = read_json(&checked(Path::new("."), admission)?)?;
-            if text(&admitted, "settled_by")? != "owner" || text(&admitted, "outcome")? != "problem"
+            if !self.registered(&format!("label-{id}"))? {
+                return Err("band missing from opening roster".into());
+            }
+            if self.v4()
+                && text(&admitted, "settled_by")? == "agents"
+                && !list(&decisions, "decisions")?.iter().any(|d| {
+                    text(d, "subject") == Ok(candidate)
+                        && text(d, "status") == Ok("approved")
+                        && text(d, "outcome") == Ok("eligible")
+                        && text(d, "state") == Ok("ratified")
+                        && optional(d, "settlement").is_some_and(|p| p.py_eq(admission))
+                })
+            {
+                return Err("band needs a ratified admission".into());
+            }
+            if (!self.v4() && text(&admitted, "settled_by")? != "owner")
+                || text(&admitted, "outcome")? != "problem"
             {
                 return Err("band needs an owner admission".into());
             }

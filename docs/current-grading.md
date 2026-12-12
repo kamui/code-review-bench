@@ -155,7 +155,7 @@ A novel candidate stays unresolved. `map` records it in `candidates.json`, ident
 
 ## Run a grading pipeline
 
-Start in the checkout root with its installed runtime, a clean working branch and a [v3 round opening](adjudication-record.md#round-opening-and-policy-v3) committed under `docs/research/<round>/`. Keep this checkout for one pipeline until the owner decisions and audit are complete.
+Start in the checkout root with its installed runtime, a clean working branch and a [v3](adjudication-record.md#round-opening-and-policy-v3) or [v4 round opening](#review-a-policy-v4-round) committed under `docs/research/<round>/`. Keep this checkout for one pipeline until the owner decisions and audit are complete.
 
 ```sh
 bench/tools/bench-tools grade-pipeline run --dir .local/cohort --authorization approval.json
@@ -164,6 +164,8 @@ bench/tools/bench-tools grade-pipeline resume --dir .local/cohort
 ```
 
 Use a separate work directory for each approval. The owner must approve a JSON file containing `approved: true`, `directory`, `round`, a nonempty `targets` array, `grader` with `model: "claude-opus-5-5"` and `effort: "high"`, a positive `budgetCapUsd`, `quotaStopPercent` above zero through 100 and the `runtimes` object from `bench-tools runtime pin`. Add the [adjudication settings](claim-adjudication.md#pipeline-adjudication). The [queue options](grading-readiness.md#run-a-pinned-queue) for cache replacements, claim evidence, client version, retries and sign-in waits carry through.
+
+Under v3 the pipeline follows these steps.
 
 1. Preflight checks the current records and host, saves the inventory and records a baseline scorecard in the work directory.
 2. Claim intake lists unlinked items by target. Optional `claimLinks` pins a file with a `links` array. Each entry names a canonical `claim` and one complete current `link` with its relation, reason and original source. The pipeline checks the proposed records before filing. Without this file the pipeline makes no new matches.
@@ -175,9 +177,26 @@ Use a separate work directory for each approval. The owner must approve a JSON f
 
 `pipeline-state.json` records each completed stage and pins the approval. Status reads it without dispatching. Resume uses the same plans, queues and session receipts. A mapped queue needs no new dispatch. A failed attempt stays in its queue with its reservation. Follow [Failures and restarts](grading-readiness.md#failures-and-restarts) for an unresolved charge. A completed pipeline does nothing on resume. Keep the work directory, including the filing journal and private session evidence, until every receipt is accounted for.
 
+### Review a policy v4 round
+
+Use a dedicated `grading/<round>` branch. Before any answers, commit the [opening snapshot](adjudication-record.md#round-opening-and-policy-v3) with the [adopted v4 policy](../bench/grading/delegation.v4.json) pin, a nonempty `seed` and a `rulings` array of unique names. Pin this file as `opening` in both the approval and `rulings/round.json`. The names are `candidate-<id>`, `label-<family>` and `reconciliation-<zero-padded five-digit comparison index>`. The five lowest SHA-256 hashes of `seed:name` select the blind questions. A shorter roster reserves every question. An empty roster permits grading with no adjudication executors. New candidates then wait for a new opening. The digest must account for the entire roster.
+
+Use the same run, status and resume commands above. The v4 digest omits the scorecard comparison, so preflight skips the baseline explorer export. Under v4, `runs` restricts stale batches too. Optional `batchOrder` lists run and target pairs in the order to schedule. Pin the original methodology selection with `initialPlan` to reject changed inputs before dispatch. For mixed provisioning, set `cacheReplacements` and list the targets using original provisioning in `plainCacheTargets`. All workers use the same ledger. The controller performs full preflight in the process that retains verification watches. Use `grade preflight-inputs` for an early input check.
+
+[ADR-0009](adr/0009-settle-adjudications-autonomously-with-post-hoc-veto.md) keeps provisional after-records and digest entries under `docs/research/<round>/`. Current grading rejects a provisional settlement, so the explorer cannot score it. The pipeline returns at `awaiting-ratification`. Read `digest.md` on the staging PR. Give the owner only the neutral cases for blind questions. Save owner answers as checked after-records. Unanswered ordinary questions remain pending. A deferred audit needs a later round.
+
+For each veto, use the owner's actual outcome and reason. The command records an immutable review under `vetoes/`, preserves the proposed ruling, applies the owner decision and regrades the target's stale batches within the remaining budget. A rejected proposal leaves existing fingerprints intact. Any saved grade that names the resolved candidate still needs a new assessment. Repeating the same command reuses the saved plan and charges. Two vetoes of the same type force the whole type into full review. To reopen it, a later opening must pin a JSON record under `reopen.<decision_type>` with `settled_by` set to `owner`, the `decision_type`, the paused `round`, `outcome` set to `reopen` and the owner's `answer`.
+
+```sh
+bench/tools/bench-tools grade-pipeline --veto "$ruling" --dir .local/cohort --outcome "$outcome" --reason "$reason"
+bench/tools/bench-tools grade-pipeline ratify --dir .local/cohort --digest "$reviewed_manifest_sha256" --answer "$owner_answer"
+```
+
+Use the SHA-256 of the reviewed `digest.json` after the last veto. Ratification pins the digest, lists the accepted settlements, records the owner's answer and files the ratified decisions. Verify the current records and calibration, close the round only once every question has an after-record, and merge the reviewed staging PR. A later reversal needs a new review of the saved ruling.
+
 ## Fingerprints and coverage
 
-`grading_inputs` constructs the exact input projection; `grading_fingerprint` hashes it. The projection contains the batch's selected saved reviews, parse/admission/completion facts, pinned task packet and revision, causal families without impact, actually applicable claim links/context/evidence, applicable eligibility decisions, the credit rulings on the batch's reviews and validation policy. Grade records must match that fingerprint, and each batch's assessor receipt must name the same fingerprint and verdicts. Changing the rubric or grader template means pinning the new bytes in the validation policy, which changes every fingerprint. Candidates are outside the projection.
+`grading_inputs` constructs the exact input projection; `grading_fingerprint` hashes it. The projection contains the batch's selected saved reviews, parse/admission/completion facts, pinned task packet and revision, causal families without impact, actually applicable claim links/context/evidence, applicable eligibility decisions, the credit rulings on the batch's reviews and validation policy. Grade records must match that fingerprint, and each batch's assessor receipt must name the same fingerprint and verdicts. Changing the rubric or grader template means pinning the new bytes in the validation policy, which changes every fingerprint. Candidates are outside the projection. A grade naming an ordinary or pre-existing candidate must be remapped or regraded once a saved decision resolves that candidate.
 
 Adding a family changes every selected batch for its target, including quiet reviews and earlier rejections. Claim context or ruling changes affect batches that receive it. Changes to impact labels, control/reporting audits, usage prices or metric code do not invalidate grading. Source and ruling pins must match their actual bytes before fingerprinting. A separate dataset hash identifies the joined inventory and current records, including reporting judgments and audit facts.
 

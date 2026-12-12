@@ -105,10 +105,10 @@ impl Pipeline {
         let path = round.join("rulings").join(format!("{name}.before.json"));
         let opening = round.join("opening.json");
         let snapshot = read_json(&opening)?;
-        if !field(&snapshot, "policy")?.py_eq(&pin(Path::new(POLICY))?)
+        if !field(&snapshot, "policy")?.py_eq(&pin(self.policy())?)
             || text(&snapshot, "round")? != text(&self.auth, "round")?
         {
-            return Err("round must open under adopted policy v3".into());
+            return Err("round must pin its adopted policy".into());
         }
         if path.exists() {
             let before = read_json(&path)?;
@@ -247,7 +247,7 @@ impl Pipeline {
             },
         )?;
         put(&mut case_pin, "precedents", pin(&sheet)?)?;
-        let record = obj([
+        let mut record = obj([
             ("contract", int(2)),
             ("ruling", s(name)),
             ("decision_type", s(case.kind)),
@@ -264,10 +264,30 @@ impl Pipeline {
             ("reviews", Value::Null),
             ("answers", Value::Array(answers)),
         ]);
+        if self.v4()
+            && case.kind == "candidate"
+            && let Some(proof) = optional(&research, "proof")
+        {
+            let evidence = folder.join("proof.md");
+            let content = text(proof, "content")?;
+            exposed(content, known)?;
+            once(&evidence, content)?;
+            put(
+                &mut record,
+                "proof",
+                obj([
+                    ("kind", s(text(proof, "kind")?)),
+                    ("source", pin(&evidence)?),
+                ]),
+            )?;
+        }
         once(&path, &indented(&record))?;
         Ok(path)
     }
     pub(super) fn route(&mut self, before: &Path, inbox: &mut String) -> R<Option<PathBuf>> {
+        if self.v4() {
+            return self.route_v4(before);
+        }
         let record = read_json(before)?;
         let name = local(text(&record, "ruling")?)?;
         let after = before.with_file_name(format!("{name}.after.json"));
@@ -292,7 +312,7 @@ impl Pipeline {
                 ("ruling", s(name)),
                 ("before", pin(before)?),
                 ("settled_by", s("agents")),
-                ("policy", pin(Path::new(POLICY))?),
+                ("policy", pin(self.policy())?),
                 ("asked", int(0)),
                 ("outcome", field(answer, "outcome")?.clone()),
                 ("by_default", Value::Bool(false)),
@@ -309,6 +329,9 @@ impl Pipeline {
         Ok(Some(after))
     }
     pub(super) fn settlement(&self, after: &Path) -> R<Value> {
+        if self.v4() {
+            return self.ratified_settlement(after);
+        }
         let policy = read_json(Path::new(POLICY))?;
         let decision = read_json(after)?;
         let before = read_json(&checked(Path::new("."), field(&decision, "before")?)?)?;
@@ -334,18 +357,25 @@ impl Pipeline {
             ),
         ]))
     }
-    fn file_candidate(&self, subject: &str, after: &Path) -> R<()> {
+    pub(super) fn file_candidate(&self, subject: &str, after: &Path) -> R<()> {
         let result = read_json(after)?;
-        if text(&result, "settled_by")? != "agents" {
+        let owner = self.v4()
+            && text(&result, "settled_by") == Ok("owner")
+            && after == self.veto_path(text(&result, "ruling")?)?;
+        if !owner && text(&result, "settled_by")? != "agents" {
             return Err(format!(
                 "file the owner's ruling for {subject} before resuming"
             ));
         }
         let agreed = text(&result, "outcome")?;
-        let outcome = crate::delegation::CANDIDATE_FILINGS
-            .into_iter()
-            .find_map(|(answer, filing)| (answer == agreed).then_some(filing))
-            .ok_or("not a delegated candidate outcome")?;
+        let outcome = match agreed {
+            "admitted" | "not-admitted" if self.v4() => agreed,
+            "problem" if self.v4() => "eligible",
+            _ => crate::delegation::CANDIDATE_FILINGS
+                .into_iter()
+                .find_map(|(answer, filing)| (answer == agreed).then_some(filing))
+                .ok_or("not a delegated candidate outcome")?,
+        };
         let _lock = io(current_grading::record_lock(b"."))?;
         let root = Path::new(CURRENT);
         let decisions = root.join("adjudications.json");
@@ -355,11 +385,31 @@ impl Pipeline {
             .iter_mut()
             .find(|v| text(v, "id") == Ok(subject))
             .ok_or("candidate disappeared")?;
+        let dimension = if text(row, "kind") == Ok("pre-existing-problem") {
+            "pre-existing-admission"
+        } else {
+            "eligibility"
+        };
+        let id = s(format!("AD-{subject}-{dimension}"));
         if field(row, "decision")?.truthy() {
+            if self.v4() && field(row, "decision")?.py_eq(&id) {
+                let records = read_json(&decisions)?;
+                let proof = pin(after)?;
+                if list(&records, "decisions")?.iter().any(|d| {
+                    optional(d, "id").is_some_and(|v| v.py_eq(&id))
+                        && optional(d, if owner { "receipt" } else { "settlement" })
+                            .is_some_and(|v| v.py_eq(&proof))
+                }) {
+                    return Ok(());
+                }
+            }
             return Err("candidate already decided".into());
         }
-        let id = s(format!("AD-{subject}-eligibility"));
-        let mut decision = self.settlement(after)?;
+        let mut decision = if owner {
+            self.owner_filing(after)?
+        } else {
+            self.settlement(after)?
+        };
         for (k, v) in [
             ("id", id.clone()),
             ("subject", s(subject)),
@@ -367,7 +417,7 @@ impl Pipeline {
             ("revision", field(row, "revision")?.clone()),
             ("status", s("approved")),
             ("authority", s("human")),
-            ("dimension", s("eligibility")),
+            ("dimension", s(dimension)),
             ("outcome", s(outcome)),
             ("boundary", Value::Null),
             ("independent_checks", Value::Array(vec![])),
@@ -380,13 +430,19 @@ impl Pipeline {
         if !items.iter().any(|d| d.py_eq(&decision)) {
             items.push(decision);
         }
+        if self.v4() && matches!(agreed, "problem" | "admitted") {
+            return self.admit_candidate(subject, agreed, &id, &mut records, &doc);
+        }
         self.publish(&[("adjudications.json", &records), ("candidates.json", &doc)])
     }
     pub(super) fn candidates(&mut self) -> R<()> {
         let doc = read_json(&Path::new(CURRENT).join("candidates.json"))?;
         let known = self.identities()?;
         let mut inbox = String::new();
-        put(&mut self.state, "pending", Value::Array(vec![]))?;
+        let mut unregistered = Vec::new();
+        if !self.v4() {
+            put(&mut self.state, "pending", Value::Array(vec![]))?;
+        }
         for row in list(&doc, "candidates")? {
             if !list(&self.auth, "targets")?
                 .iter()
@@ -398,6 +454,10 @@ impl Pipeline {
                 continue;
             }
             let id = local(text(row, "id")?)?;
+            if !self.registered(&format!("candidate-{id}"))? {
+                unregistered.push(s(format!("candidate-{id}")));
+                continue;
+            }
             let kind = match row
                 .as_object()
                 .and_then(|o| o.get("kind"))
@@ -429,6 +489,9 @@ impl Pipeline {
             if let Some(after) = self.route(&before, &mut inbox)? {
                 self.file_candidate(id, &after)?;
             }
+        }
+        if self.v4() {
+            put(&mut self.state, "unregistered", Value::Array(unregistered))?;
         }
         if !inbox.is_empty() {
             save(&self.dir.join("owner-inbox.md"), &inbox)?;

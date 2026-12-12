@@ -62,6 +62,14 @@ impl Pipeline {
             if crate::evaluator_audit::pending_admission(candidate)
                 .map_err(|e| format!("invalid admission: {e:?}"))?
             {
+                if self.v4() {
+                    put(
+                        &mut self.state,
+                        "auditDeferred",
+                        s("pending pre-existing admission"),
+                    )?;
+                    return Ok(());
+                }
                 return Err("pending pre-existing candidates block audit".into());
             }
         }
@@ -98,6 +106,14 @@ impl Pipeline {
                 ("second", field(unit, "second")?.clone()),
             ]);
             let filing = obj([("comparison", pin(&comparison)?), ("unit", s(id))]);
+            if !self.registered(&format!("reconciliation-{i:05}"))? {
+                put(
+                    &mut self.state,
+                    "auditDeferred",
+                    s("a new round for unregistered reconciliations"),
+                )?;
+                continue;
+            }
             let before = self.prepare_case(
                 Case {
                     name: format!("reconciliation-{i:05}"),
@@ -112,7 +128,9 @@ impl Pipeline {
         }
         let mut inbox = String::new();
         let mut decisions = Vec::new();
-        put(&mut self.state, "pending", Value::Array(vec![]))?;
+        if !self.v4() {
+            put(&mut self.state, "pending", Value::Array(vec![]))?;
+        }
         for (unit, before) in cases {
             let Some(after) = self.route(&before, &mut inbox)? else {
                 continue;
@@ -120,6 +138,19 @@ impl Pipeline {
             let decision = read_json(&after)?;
             let mut row = if text(&decision, "settled_by")? == "agents" {
                 self.settlement(&after)?
+            } else if self.v4() && after == self.veto_path(text(&decision, "ruling")?)? {
+                obj([
+                    ("settled_by", s("owner")),
+                    ("receipt", pin(&after)?),
+                    ("reason", field(&decision, "reason")?.clone()),
+                    (
+                        "evidence",
+                        Value::Array(vec![
+                            field(&decision, "before")?.clone(),
+                            field(&decision, "settlement")?.clone(),
+                        ]),
+                    ),
+                ])
             } else {
                 obj([
                     ("reason", s(format!("Owner decision in {}", shown(&after)))),
@@ -134,8 +165,17 @@ impl Pipeline {
             put(&mut row, "finding", field(&decision, "outcome")?.clone())?;
             decisions.push(row);
         }
+        if self.v4()
+            && decisions.len()
+                != list(&compared, "units")?
+                    .iter()
+                    .filter(|u| !optional(u, "agreement").is_some_and(Value::truthy))
+                    .count()
+        {
+            return Ok(());
+        }
         save(&self.dir.join("owner-inbox.md"), &inbox)?;
-        if !list(&self.state, "pending")?.is_empty() {
+        if !self.v4() && !list(&self.state, "pending")?.is_empty() {
             return Ok(());
         }
         self.check()?;

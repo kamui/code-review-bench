@@ -5389,7 +5389,14 @@ fn run_ruling_route(
             Some(&before_path),
         )?;
         if routed.reasons.is_empty() {
-            let settle = if routed.version == 3 {
+            let settle = if let Some(selection) = routed.selection {
+                let action = if selection.full {
+                    "SETTLE_EXCEPTION"
+                } else {
+                    "SETTLE"
+                };
+                format!("{action} under policy v4, {}\n", selection.tier)
+            } else if routed.version == 3 {
                 "SETTLE under policy v3, on agreement\n".to_string()
             } else {
                 format!("SETTLE level {}\n", routed.level)

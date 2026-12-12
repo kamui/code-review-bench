@@ -2335,14 +2335,17 @@ pub fn redraws_plan_sample(root: &Root, current: &[u8]) -> bool {
 
 fn named_settlement(row: &Value) -> R<bool> {
     let mut named = false;
-    for field in SETTLEMENT_FIELDS {
+    for field in SETTLEMENT_FIELDS
+        .into_iter()
+        .chain(["state", "ratification"])
+    {
         named |= pyvalue::has(row, field)?;
     }
     Ok(named)
 }
 
 /// Why each reconciliation row of an audit cannot stand as filed, as `<unit>: <fault>`, given the pin of the
-/// comparison its conclusion reads. A row that names an agent settlement must file it under policy v3 and may not be
+/// comparison its conclusion reads. A row that names an agent settlement must file it under the pinned policy and may not be
 /// an owner's call. When a ruling record binds any unit of the comparison through its `filing`, every row must be
 /// the decision that stands in the ruling records for its unit; an audit with no such record, as every audit saved
 /// before policy v3, is checked as before.
@@ -2441,18 +2444,20 @@ fn marked_faults(
                     .into(),
             ]);
         };
-        let unit = at(row, "unit")?;
-        let calls = audit.calls();
-        if calls.iter().any(|call| is(unit, call)) {
-            return Ok(vec![
-                "the unit is one of its audit round's five calls, which the owner decides; agents settle none".into(),
-            ]);
-        }
-        if shares_a_call(&root.repo, unit, comparison, &calls, pairs)? {
-            return Ok(vec![
-                "the unit shares its question with one of its audit round's five calls, which the owner decides whole"
-                    .into(),
-            ]);
+        if !is(pyvalue::get(row, "state")?, "ratified") {
+            let unit = at(row, "unit")?;
+            let calls = audit.calls();
+            if calls.iter().any(|call| is(unit, call)) {
+                return Ok(vec![
+                    "the unit is one of its audit round's five calls, which the owner decides; agents settle none".into(),
+                ]);
+            }
+            if shares_a_call(&root.repo, unit, comparison, &calls, pairs)? {
+                return Ok(vec![
+                    "the unit shares its question with one of its audit round's five calls, which the owner decides whole"
+                        .into(),
+                ]);
+            }
         }
     }
     Ok(crate::delegation::filing_faults(
@@ -2548,6 +2553,36 @@ fn invalid_settlements(
     Ok(faults)
 }
 
+fn files_veto(
+    repo: &crate::ruling::Repo,
+    row: &Value,
+    pair: &crate::ruling::summary::Pair,
+) -> R<bool> {
+    let receipt = pyvalue::get(row, "receipt")?;
+    if !is(pyvalue::get(row, "settled_by")?, "owner")
+        || !pair.after.truthy()
+        || !is(pyvalue::get(&pair.after, "settled_by")?, "agents")
+        || !is(pyvalue::get(&pair.after, "state")?, "provisional")
+        || !crate::delegation::vetoed(repo, pair, receipt)?
+    {
+        return Ok(false);
+    }
+    let review = repo.load(&repo.path(at(receipt, "path")?)?)?;
+    let settlement = at(&review, "settlement")?;
+    Ok(is(
+        at(settlement, "path")?,
+        &pair.path.replace(".before.json", ".after.json"),
+    ) && at(&review, "target")?.py_eq(at(&pair.before, "target")?)
+        && crate::delegation::reconciliation_target(
+            repo,
+            at(at(&pair.before, "filing")?, "comparison")?,
+            at(row, "unit")?,
+            at(&review, "target")?,
+        )?
+        && at(&review, "reason")?.py_eq(at(row, "reason")?)
+        && at(&review, "outcome")?.py_eq(at(row, "finding")?))
+}
+
 /// Why a row of an audit reconciled through ruling records is not the decision that stands for its unit, among the
 /// records that file the unit against this audit's comparison. An agent settlement that could not have been made,
 /// and every review settled by agents, never stands; a row that differs from what does stand names it.
@@ -2575,6 +2610,10 @@ fn standing_faults(
     let mut faults = Vec::new();
     for position in originals {
         let invalid = invalid_settlements(repo, position, pairs)?;
+        let unreviewed = crate::ruling::summary::successors(repo, position, pairs)?.is_empty();
+        if unreviewed && invalid.is_empty() && files_veto(repo, row, &pairs[position])? {
+            continue;
+        }
         let standing: Vec<crate::ruling::summary::Pair>;
         let pairs: &[crate::ruling::summary::Pair] = if invalid.is_empty() {
             pairs
@@ -2608,7 +2647,6 @@ fn standing_faults(
                 break;
             }
         }
-        let unreviewed = crate::ruling::summary::successors(repo, position, pairs)?.is_empty();
         if unreviewed
             && is(
                 pyvalue::get(&pairs[position].after, "settled_by")?,

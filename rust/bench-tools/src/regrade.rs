@@ -984,6 +984,8 @@ struct Controller<'e> {
     groups: HashMap<Batch, Vec<Value>>,
     planned: HashMap<Batch, String>,
     context: Vec<OsString>,
+    replacements: Vec<OsString>,
+    plain_targets: BTreeSet<String>,
     rows: Vec<Object>,
     previous: Vec<Value>,
     invocation: Object,
@@ -1101,8 +1103,21 @@ impl<'e> Controller<'e> {
         if let Some(reference) = optional(value, "claimEvidence") {
             context.extend(["--claim-evidence".into(), checked(&root, reference)?.into()]);
         }
+        let mut plain_targets = BTreeSet::new();
+        if optional(value, "plainCacheTargets").is_some() {
+            field(value, "cacheReplacements")?;
+            for target in list(value, "plainCacheTargets")? {
+                let name = target.as_str().ok_or("expected a plain target name")?;
+                if !plan_order.iter().any(|(_, t)| t == name)
+                    || !plain_targets.insert(name.to_owned())
+                {
+                    return Err(format!("unknown or repeated plain cache target {name}"));
+                }
+            }
+        }
+        let mut replacements = Vec::new();
         if let Some(reference) = optional(value, "cacheReplacements") {
-            context.extend([
+            replacements.extend([
                 "--cache-replacements".into(),
                 checked(&root, reference)?.into(),
             ]);
@@ -1172,6 +1187,8 @@ impl<'e> Controller<'e> {
             groups,
             planned,
             context,
+            replacements,
+            plain_targets,
             rows,
             invocation,
             active: BTreeMap::new(),
@@ -1768,22 +1785,26 @@ impl<'e> Controller<'e> {
     }
 
     fn preflight(&mut self) -> R<()> {
-        let mut runs: Vec<(String, Vec<String>)> = Vec::new();
+        let mut runs: Vec<(String, bool, Vec<String>)> = Vec::new();
         for index in self.queue.clone() {
             self.check_inputs(index)?;
             if self.deterministic.contains(&index) {
                 continue;
             }
             let (run, target) = self.batch(index);
-            match runs.iter_mut().find(|(name, _)| *name == run) {
-                Some((_, targets)) => targets.push(target),
-                None => runs.push((run, vec![target])),
+            let plain = self.plain_targets.contains(&target);
+            match runs
+                .iter_mut()
+                .find(|(name, p, _)| *name == run && *p == plain)
+            {
+                Some((_, _, targets)) => targets.push(target),
+                None => runs.push((run, plain, vec![target])),
             }
         }
         let logs = self.directory.join("preflight");
         std::fs::create_dir_all(&logs)
             .map_err(|error| format!("cannot create {}: {error}", shown(&logs)))?;
-        for (run, targets) in runs {
+        for (run, plain, targets) in runs {
             let scratch = self.workspaces.join(hex_id()?);
             let mut args: Vec<OsString> = vec![
                 "grade".into(),
@@ -1802,6 +1823,9 @@ impl<'e> Controller<'e> {
                 self.directory.join("client-probe").into(),
             ];
             args.extend(self.context.iter().cloned());
+            if !plain {
+                args.extend(self.replacements.iter().cloned());
+            }
             for target in targets {
                 args.extend(["--target".into(), target.into()]);
             }
@@ -1919,6 +1943,7 @@ impl<'e> Controller<'e> {
             self.prepared.insert(index);
             return Ok(None);
         }
+        let plain = self.plain_targets.contains(&target);
         let step = if self.deterministic.contains(&index) {
             "prepare-empty"
         } else {
@@ -1937,6 +1962,9 @@ impl<'e> Controller<'e> {
             key.into(),
         ];
         args.extend(self.context.iter().cloned());
+        if !plain {
+            args.extend(self.replacements.iter().cloned());
+        }
         Ok(Some(Job {
             log: attempt.join("prepare.log"),
             attempt,
@@ -1992,7 +2020,9 @@ impl<'e> Controller<'e> {
                 shown(&attempt)
             ));
         }
-        if let Some(reference) = optional(&self.authorization.value, "cacheReplacements") {
+        if !self.plain_targets.contains(&self.batch(index).1)
+            && let Some(reference) = optional(&self.authorization.value, "cacheReplacements")
+        {
             checked(&self.root, reference)?;
             let consumed = ["runner_deviation", "provisioning", "manifest", "sha256"]
                 .iter()

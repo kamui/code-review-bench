@@ -8,6 +8,7 @@ use crate::pyvalue::{self, Py, Raised, get, item};
 use crate::ruling::summary::{self, Pair};
 use crate::ruling::{Repo, record};
 
+pub mod live;
 pub mod v3;
 pub mod v4;
 
@@ -179,8 +180,15 @@ pub fn opening_rounds(repo: &Repo, current: usize, pairs: &[Pair]) -> Py<Vec<Val
     Ok(closed)
 }
 
+pub struct Selection {
+    pub answer: Value,
+    pub tier: &'static str,
+    pub full: bool,
+}
+
 /// The level a decision earned and every reason it goes to the owner; an empty list means agents settle it.
 pub struct Routed {
+    pub selection: Option<Selection>,
     pub level: u64,
     /// The policy version that routed it, 0 when its round's policy is refused; version 3 settles on agreement,
     /// with no level.
@@ -208,6 +216,7 @@ fn round_pin(repo: &Repo, before: &Value) -> Option<Value> {
 enum Governing {
     V2(PyPath),
     V3(Box<v3::Policy>),
+    V4(Box<v4::Policy>),
     /// Why the pin grants nothing: every decision of the round goes to the owner.
     Refused(String),
 }
@@ -225,6 +234,10 @@ fn governing(repo: &Repo, pin: &Value) -> Py<(Option<PyPath>, Governing)> {
     let path = repo.path(named)?;
     let read = if pyvalue::is(named, POLICY) {
         policy(repo, &path).map(|_| Governing::V2(path.clone()))
+    } else if pyvalue::is(named, live::POLICY) {
+        live::adopted(repo)
+            .and_then(|_| v4::policy(repo, &path))
+            .map(|p| Governing::V4(Box::new(p)))
     } else if pyvalue::is(named, v3::POLICY) {
         v3::policy(repo, &path).and_then(|policy| {
             Ok(if v3::enforced_terms(repo, &path)? {
@@ -237,8 +250,9 @@ fn governing(repo: &Repo, pin: &Value) -> Py<(Option<PyPath>, Governing)> {
         })
     } else {
         Ok(Governing::Refused(format!(
-            "the round opening's `policy` must pin {POLICY} or {}",
-            v3::POLICY
+            "the round opening's `policy` must pin {POLICY}, {} or {}",
+            v3::POLICY,
+            live::POLICY
         )))
     };
     let governing = read.unwrap_or_else(|raised| {
@@ -260,7 +274,7 @@ pub fn under_adopted_v3(repo: &Repo, before: &Value) -> Py<bool> {
     };
     match governing(repo, &pin)?.1 {
         Governing::V3(policy) => v3::adopted(repo, &policy),
-        Governing::V2(_) | Governing::Refused(_) => Ok(false),
+        Governing::V2(_) | Governing::V4(_) | Governing::Refused(_) => Ok(false),
     }
 }
 
@@ -303,11 +317,13 @@ pub fn route_under(
     }
     let mut routed = match governing {
         Governing::V2(path) => route_v2(repo, before, &path, pairs, before_path)?,
+        Governing::V4(policy) => live::route(repo, before, &policy, pairs, before_path)?,
         Governing::V3(policy) => route_v3(repo, before, &policy, pairs, before_path)?,
         Governing::Refused(reason) => {
             let mut refused = vec![reason];
             refused.extend(record::reasons(repo, before)?);
             Routed {
+                selection: None,
                 level: 0,
                 version: 0,
                 reasons: refused,
@@ -352,6 +368,7 @@ fn route_v2(
             vec!["no policy is adopted, so agents settle nothing beyond ADR-0006".to_string()];
         reasons.extend(record::reasons(repo, before)?);
         return Ok(Routed {
+            selection: None,
             level: 0,
             version: 2,
             reasons,
@@ -397,6 +414,7 @@ fn route_v2(
     let Some(position) = position(repo, before, pairs, before_path)? else {
         reasons.push("the before-record must belong to a recorded round".into());
         return Ok(Routed {
+            selection: None,
             level: 0,
             version: 2,
             reasons,
@@ -415,6 +433,7 @@ fn route_v2(
         Err(Raised::Value(message)) => {
             reasons.push(message);
             return Ok(Routed {
+                selection: None,
                 level: 0,
                 version: 2,
                 reasons,
@@ -457,6 +476,7 @@ fn route_v2(
         reasons.push("this decision type has not earned level 1 from earlier closed rounds".into());
     }
     Ok(Routed {
+        selection: None,
         level,
         version: 2,
         reasons,
@@ -474,6 +494,7 @@ fn route_v3(
     before_path: Option<&PyPath>,
 ) -> Py<Routed> {
     let routed = |reasons, withheld| Routed {
+        selection: None,
         level: 0,
         version: 3,
         reasons,
@@ -843,17 +864,39 @@ fn boundary_in_force(decisions: &[Value]) -> Py<Option<Value>> {
     Ok(found.filter(Value::truthy))
 }
 
-/// Whether the current records show `candidate`, a canonical claim, admitted as the family `subject` on `target`: the
-/// claim names the family and its approved eligibility decision, and the family's own eligibility is approved, both
-/// settled by the owner and citing the same saved receipt, the one ruling that admitted the claim as that family.
-/// The claim's link to a family is what `current-grading check` enforces; the shared receipt ties it to this one.
-fn admitted_as(
-    repo: &Repo,
-    candidate: &Value,
-    subject: &Value,
-    target: &Value,
-    decisions: &[Value],
-) -> Py<bool> {
+/// A v4 agent admission keeps its candidate ID. An owner's claim and family can have different IDs,
+/// so both eligibility decisions must cite the same admission receipt.
+fn admitted_as(repo: &Repo, before: &Value, decisions: &[Value]) -> Py<bool> {
+    let filing = item(before, "filing")?;
+    let candidate = item(filing, "candidate")?;
+    let subject = item(filing, "subject")?;
+    let target = item(before, "target")?;
+    if candidate.py_eq(subject) && under_v4(repo, before)? {
+        let pin = item(filing, "admission")?;
+        let admission = repo.load(&repo.path(item(pin, "path")?)?)?;
+        let (dimension, outcome) = if pyvalue::is(item(&admission, "outcome")?, "admitted") {
+            ("pre-existing-admission", "admitted")
+        } else {
+            ("eligibility", "eligible")
+        };
+        for decision in decisions {
+            if pyvalue::is(get(decision, "dimension")?, dimension)
+                && pyvalue::is(get(decision, "outcome")?, outcome)
+                && pyvalue::is(get(decision, "status")?, "approved")
+                && pyvalue::is(get(decision, "authority")?, "human")
+                && get(decision, "subject")?.py_eq(subject)
+                && get(decision, "target")?.py_eq(target)
+                && get(decision, "revision")?.py_eq(item(filing, "revision")?)
+                && pyvalue::is(get(decision, "settled_by")?, "agents")
+                && get(decision, "settlement")?.py_eq(pin)
+                && pyvalue::is(get(decision, "state")?, "ratified")
+            {
+                let source = repo.load(&repo.path(item(item(&admission, "before")?, "path")?)?)?;
+                return ratified(repo, decision, &source, &admission);
+            }
+        }
+        return Ok(false);
+    }
     let claims = repo.join(CLAIMS);
     if !pyvalue::is_file(&claims) {
         return Ok(false);
@@ -898,6 +941,13 @@ fn admitted_as(
     Ok(false)
 }
 
+fn under_v4(repo: &Repo, before: &Value) -> Py<bool> {
+    let Some(pin) = round_pin(repo, before) else {
+        return Ok(false);
+    };
+    Ok(matches!(governing(repo, &pin)?.1, Governing::V4(_)))
+}
+
 /// The current adjudications as saved, or none.
 fn saved_decisions(repo: &Repo) -> Py<Vec<Value>> {
     let path = repo.join(ADJUDICATIONS);
@@ -910,12 +960,8 @@ fn saved_decisions(repo: &Repo) -> Py<Vec<Value>> {
 const NOT_ADMITTED: &str = "a label is asked only after the problem is admitted: `filing.admission` must pin the owner's after-record, earlier in the records and in a round under an adopted policy v3, on the same target, of a `problem` candidate whose own `filing` names `filing.candidate`, and that decision must still stand";
 const PRE_EXISTING_LINK: &str = "a pre-existing problem's label stays with the owner: no record that `current-grading check` validates links an admitted candidate to the pre-existing problem it became";
 
-/// Why a label at `position` is not one agents may settle under policy v3 (ADR-0008): it is not asked after an
-/// admission that stands in a round under policy v3, or the subject was labelled before. While the label is
-/// pending, the current records must also show the admitted candidate as the subject, the boundary pinned must be
-/// the one in force, and the case the parties read must state the card, which must be one `calibration check`
-/// accepts. Those reads of the current records are not repeated once the label is decided, so a later change to
-/// them leaves a settlement as it was made.
+/// Pending labels read the current records. Once decided, the admission and card pins preserve the
+/// evidence the parties saw even if the current records later change.
 fn band_reasons(repo: &Repo, pairs: &[Pair], position: usize) -> Py<Vec<String>> {
     let before = &pairs[position].before;
     let filing = item(before, "filing")?;
@@ -923,6 +969,12 @@ fn band_reasons(repo: &Repo, pairs: &[Pair], position: usize) -> Py<Vec<String>>
     let candidate = item(filing, "candidate")?;
     let target = item(before, "target")?;
     let admission = item(filing, "admission")?;
+    let v4 = under_v4(repo, before)?;
+    let not_admitted = if v4 {
+        "policy v4 needs a standing earlier admission of this candidate on this target"
+    } else {
+        NOT_ADMITTED
+    };
     let mut reasons = Vec::new();
     let admitting = pairs[..position].iter().position(|pair| {
         pair.after.truthy()
@@ -932,13 +984,15 @@ fn band_reasons(repo: &Repo, pairs: &[Pair], position: usize) -> Py<Vec<String>>
             )
     });
     let Some(at) = admitting else {
-        reasons.push(NOT_ADMITTED.to_string());
+        reasons.push(not_admitted.to_string());
         return Ok(reasons);
     };
     let pair = &pairs[at];
     let kind = item(&pair.before, "decision_type")?;
     let outcome = item(&pair.after, "outcome")?;
-    if pyvalue::is(kind, "pre-existing-admission") && pyvalue::is(outcome, "admitted") {
+    let pre_existing =
+        pyvalue::is(kind, "pre-existing-admission") && pyvalue::is(outcome, "admitted");
+    if pre_existing && !v4 {
         reasons.push(PRE_EXISTING_LINK.to_string());
         return Ok(reasons);
     }
@@ -946,22 +1000,28 @@ fn band_reasons(repo: &Repo, pairs: &[Pair], position: usize) -> Py<Vec<String>>
     for decision in summary::final_decisions(repo, at, pairs)? {
         stands &= get(&decision, "outcome")?.py_eq(outcome);
     }
-    let names_candidate = match get(&pair.before, "filing")? {
-        Value::Object(own) => own
-            .get("subject")
-            .is_some_and(|named| named.py_eq(candidate)),
-        _ => false,
+    let own = get(&pair.before, "filing")?;
+    let names_candidate = own
+        .as_object()
+        .and_then(|own| own.get("subject"))
+        .is_some_and(|named| named.py_eq(candidate));
+    let ordinary = pyvalue::is(kind, "candidate") && pyvalue::is(outcome, "problem");
+    let agent = pyvalue::is(get(&pair.after, "settled_by")?, "agents");
+    let owner = ordinary && pyvalue::is(get(&pair.after, "settled_by")?, "owner");
+    let authorized = if v4 && names_candidate && under_v4(repo, &pair.before)? {
+        get(own, "revision")?.py_eq(item(filing, "revision")?)
+            && (owner || (agent && candidate.py_eq(subject)))
+    } else {
+        owner && under_adopted_v3(repo, &pair.before)?
     };
-    let admitted = pyvalue::is(kind, "candidate")
-        && pyvalue::is(outcome, "problem")
+    let admitted = (ordinary || pre_existing)
         && stands
         && names_candidate
-        && pyvalue::is(get(&pair.after, "settled_by")?, "owner")
+        && authorized
         && !item(&pair.before, "reviews")?.truthy()
-        && item(&pair.before, "target")?.py_eq(target)
-        && under_adopted_v3(repo, &pair.before)?;
+        && item(&pair.before, "target")?.py_eq(target);
     if !admitted {
-        reasons.push(NOT_ADMITTED.to_string());
+        reasons.push(not_admitted.to_string());
         return Ok(reasons);
     }
     let question = summary::ruling(repo, &pair.before)?;
@@ -996,19 +1056,24 @@ fn band_reasons(repo: &Repo, pairs: &[Pair], position: usize) -> Py<Vec<String>>
                 && get(decision, "subject")?.py_eq(subject)
                 && pyvalue::is(get(decision, "status")?, "approved");
         }
-        if !admitted_as(repo, candidate, subject, target, &decisions)? {
-            reasons.push(format!(
-                "the current records must show {} admitted as {}: the claim names the family, and its eligibility and the family's are approved by the owner",
-                candidate.py_str(),
-                subject.py_str()
-            ));
+        let staged = agent && pairs[position].round.py_eq(&pair.round);
+        if !staged && !admitted_as(repo, before, &decisions)? {
+            reasons.push(if v4 {
+                "the current records must show the same approved admission as the label".into()
+            } else {
+                format!(
+                    "the current records must show {} admitted as {}: the claim names the family, and its eligibility and the family's are approved by the owner",
+                    candidate.py_str(),
+                    subject.py_str()
+                )
+            });
         }
         let pinned = item(filing, "boundary")?;
         if !boundary_in_force(&decisions)?.is_some_and(|boundary| boundary.py_eq(pinned)) {
             reasons.push("`filing.boundary` must be the boundary in force: the one every approved impact decision the owner settled pins".to_string());
         }
     }
-    match read_card(repo, before)? {
+    match read_card(repo, before, pre_existing)? {
         CardRead::Read(Some(reason)) => reasons.push(reason),
         CardRead::Changed if !pairs[position].after.truthy() => reasons.push(card_changed(subject)),
         CardRead::Read(None) | CardRead::Changed => {}
@@ -1151,7 +1216,16 @@ pub fn settlement_faults(
         .iter()
         .map(|reason| format!("agents cannot settle: {reason}"))
         .collect();
-    let (_, first) = record::recommender(before)?;
+    let first = if let Some(selection) = routed.selection {
+        if !pyvalue::is(get(after, "tier")?, selection.tier)
+            || !pyvalue::is(get(after, "state")?, "provisional")
+        {
+            found.push("v4 settlement must retain its provisional state and routed tier".into());
+        }
+        selection.answer
+    } else {
+        record::recommender(before)?.1
+    };
     for field in ["outcome", "same_fault_as", "facts"] {
         if !get(after, field)?.py_eq(get(&first, field)?) {
             found.push(format!("agent settlement changes the agreed {field}"));
@@ -1176,9 +1250,7 @@ pub(crate) const CANDIDATE_FILINGS: [(&str, &str); 6] = [
     ("duplicate", "eligible"),
 ];
 
-/// Why a current adjudication other than an admission cannot stand as filed, among every current adjudication in
-/// `decisions`. An eligibility decision, and any decision the owner settled, is checked as a candidate filing; an
-/// agent-settled impact decision as a label; agents file no other dimension.
+/// Why a current adjudication cannot stand as filed, among every current adjudication in `decisions`.
 pub fn decision_faults(repo: &Repo, decision: &Value, decisions: &[Value]) -> Py<Vec<String>> {
     let dimension = item(decision, "dimension")?;
     if pyvalue::is(dimension, "eligibility") || !pyvalue::is(get(decision, "settled_by")?, "agents")
@@ -1187,6 +1259,9 @@ pub fn decision_faults(repo: &Repo, decision: &Value, decisions: &[Value]) -> Py
     }
     if pyvalue::is(dimension, "impact") {
         return filing_faults(repo, decision, Filed::Band(decisions));
+    }
+    if pyvalue::is(dimension, "pre-existing-admission") {
+        return filing_faults(repo, decision, Filed::Admission);
     }
     Ok(vec![format!(
         "agents settle no {} decision; it stays with the owner",
@@ -1200,6 +1275,7 @@ pub fn decision_faults(repo: &Repo, decision: &Value, decisions: &[Value]) -> Py
 pub enum Filed<'a> {
     /// A current eligibility decision on a candidate.
     Candidate,
+    Admission,
     /// A current credit ruling.
     Credit,
     /// A row of an evaluator audit's reconciliation, with the pin of the comparison its conclusion reads.
@@ -1212,6 +1288,7 @@ impl Filed<'_> {
     fn decision_type(self) -> &'static str {
         match self {
             Filed::Candidate => "candidate",
+            Filed::Admission => "pre-existing-admission",
             Filed::Credit => "recovery",
             Filed::Reconciliation(_) => RECONCILIATION,
             Filed::Band(_) => BAND,
@@ -1223,16 +1300,20 @@ impl Filed<'_> {
 /// owner's may carry no settlement pin or policy receipt.
 pub fn filing_faults(repo: &Repo, decision: &Value, filed: Filed) -> Py<Vec<String>> {
     let settlement = get(decision, "settlement")?;
+    let marked = pyvalue::has(decision, "state")? || pyvalue::has(decision, "ratification")?;
     if !pyvalue::is(get(decision, "settled_by")?, "agents") {
         let adopted = policy(repo, &repo.join(POLICY))?;
-        let cites = settlement.truthy()
+        let receipt = get(decision, "receipt")?;
+        let cites = marked
+            || settlement.truthy()
             || match &adopted {
-                Some(adopted) => get(decision, "receipt")?.py_eq(item(adopted, "receipt")?),
+                Some(adopted) => receipt.py_eq(item(adopted, "receipt")?),
                 None => false,
             }
-            || match v3_receipt(repo) {
-                Some(receipt) => get(decision, "receipt")?.py_eq(&receipt),
-                None => false,
+            || v3_receipt(repo).is_some_and(|pin| pin.py_eq(receipt))
+            || match live::adopted(repo) {
+                Ok(adopted) => receipt.py_eq(item(&adopted, "receipt")?),
+                Err(_) => false,
             };
         return Ok(if cites {
             vec!["a settlement pin or policy adoption receipt requires settled_by agents".into()]
@@ -1268,7 +1349,7 @@ pub fn filing_faults(repo: &Repo, decision: &Value, filed: Filed) -> Py<Vec<Stri
     }
     let other_target = match filed {
         Filed::Reconciliation(_) => false,
-        Filed::Candidate | Filed::Credit | Filed::Band(_) => {
+        Filed::Candidate | Filed::Admission | Filed::Credit | Filed::Band(_) => {
             !item(&before, "target")?.py_eq(item(decision, "target")?)
         }
     };
@@ -1277,7 +1358,7 @@ pub fn filing_faults(repo: &Repo, decision: &Value, filed: Filed) -> Py<Vec<Stri
     }
     let filing = get(&before, "filing")?;
     let expected: Vec<(&str, Value)> = match filed {
-        Filed::Candidate => vec![
+        Filed::Candidate | Filed::Admission => vec![
             ("revision", item(decision, "revision")?.clone()),
             ("subject", get(decision, "subject")?.clone()),
         ],
@@ -1312,6 +1393,23 @@ pub fn filing_faults(repo: &Repo, decision: &Value, filed: Filed) -> Py<Vec<Stri
             "before-record filing does not bind this exact subject, revision and source".into(),
         );
     }
+    let adoption = filed_under(repo, &before)?;
+    let v4 = adoption.name == "policy v4";
+    if v4 {
+        if !ratified(repo, decision, &before, &after)? {
+            found.push("a current policy v4 settlement must be ratified by the owner's pinned answer to its round's digest".into());
+        }
+        let reason = get(decision, "reason")?.as_str().unwrap_or_default();
+        let tier = get(&after, "tier")?.as_str();
+        if !reason
+            .split(|c: char| !c.is_alphanumeric() && c != '-')
+            .any(|word| !word.is_empty() && Some(word) == tier)
+        {
+            found.push("reason must name the tier that settled the decision".into());
+        }
+    } else if marked {
+        found.push("only policy v4 settlements can carry a state and ratification".into());
+    }
     match filed {
         Filed::Candidate => {
             let differs = !pyvalue::is(get(decision, "dimension")?, "eligibility")
@@ -1320,14 +1418,30 @@ pub fn filing_faults(repo: &Repo, decision: &Value, filed: Filed) -> Py<Vec<Stri
                 || {
                     let outcome = item(&after, "outcome")?;
                     pyvalue::hashable(outcome)?;
-                    let mapped = CANDIDATE_FILINGS
-                        .iter()
-                        .find(|(settled, _)| pyvalue::is(outcome, settled))
-                        .map_or(Value::Null, |(_, filed)| pyvalue::text(filed));
+                    let mapped = if v4 && pyvalue::is(outcome, "problem") {
+                        pyvalue::text("eligible")
+                    } else {
+                        CANDIDATE_FILINGS
+                            .iter()
+                            .find(|(settled, _)| pyvalue::is(outcome, settled))
+                            .map_or(Value::Null, |(_, filed)| pyvalue::text(filed))
+                    };
                     !mapped.py_eq(item(decision, "outcome")?)
                 };
             if differs {
                 found.push("candidate filing differs from the settled eligibility outcome".into());
+            }
+        }
+        Filed::Admission => {
+            if !v4
+                || !pyvalue::is(get(decision, "dimension")?, "pre-existing-admission")
+                || !pyvalue::is(get(decision, "status")?, "approved")
+                || !pyvalue::is(get(decision, "authority")?, "human")
+                || !pyvalue::one_of(get(decision, "outcome")?, &["admitted", "not-admitted"])
+                || !get(decision, "outcome")?.py_eq(item(&after, "outcome")?)
+            {
+                found
+                    .push("pre-existing admission must file the approved policy v4 outcome".into());
             }
         }
         Filed::Credit => {
@@ -1349,6 +1463,10 @@ pub fn filing_faults(repo: &Repo, decision: &Value, filed: Filed) -> Py<Vec<Stri
                 .is_some_and(|audit| audit.disputed.iter().any(|known| pyvalue::is(unit, known)));
             if !disputed {
                 found.push("the unit is not a disputed unit of the pinned comparison".into());
+            } else if v4
+                && !reconciliation_target(repo, comparison, unit, item(&before, "target")?)?
+            {
+                found.push("the settled target differs from the audit sample's unit".into());
             }
             if !get(decision, "finding")?.py_eq(item(&after, "outcome")?) {
                 found.push("reconciliation filing differs from the settled finding".into());
@@ -1358,7 +1476,6 @@ pub fn filing_faults(repo: &Repo, decision: &Value, filed: Filed) -> Py<Vec<Stri
             repo, decision, &before, &after, filing, decisions,
         )?),
     }
-    let adoption = filed_under(repo, &before)?;
     let cited = match &adoption.cited {
         Some((receipt, scope)) => {
             item(decision, "receipt")?.py_eq(receipt)
@@ -1390,6 +1507,60 @@ pub fn filing_faults(repo: &Repo, decision: &Value, filed: Filed) -> Py<Vec<Stri
         ));
     }
     Ok(found)
+}
+
+pub(crate) fn reconciliation_target(
+    repo: &Repo,
+    comparison: &Value,
+    unit: &Value,
+    target: &Value,
+) -> Py<bool> {
+    let compared = repo.load(&repo.path(item(comparison, "path")?)?)?;
+    let sample = repo.load(&repo.path(item(item(&compared, "sample")?, "path")?)?)?;
+    for row in pyvalue::iterate(item(&sample, "units")?)? {
+        if item(&row, "id")?.py_eq(unit) {
+            return Ok(item(&row, "target")?.py_eq(target));
+        }
+    }
+    Ok(false)
+}
+
+fn round_ratification(repo: &Repo, path: &str) -> Py<Value> {
+    let sheet = repo.load(&repo.join(&format!("{}/round.json", summary::parent(path))))?;
+    Ok(get(&sheet, "ratification")?.clone())
+}
+
+fn ratified(repo: &Repo, decision: &Value, before: &Value, after: &Value) -> Py<bool> {
+    if !pyvalue::is(get(decision, "state")?, "ratified") {
+        return Ok(false);
+    }
+    let path = item(item(after, "before")?, "path")?.py_str();
+    let Some(stem) = path.strip_suffix(".before.json") else {
+        return Ok(false);
+    };
+    let pin = round_ratification(repo, &path)?;
+    let settlement = item(decision, "settlement")?;
+    Ok(
+        pyvalue::is(item(settlement, "path")?, &format!("{stem}.after.json"))
+            && pin.py_eq(get(decision, "ratification")?)
+            && matches!(
+                live::ratification(repo, before, after, &pin),
+                Ok(live::Reading::Read | live::Reading::Unread)
+            ),
+    )
+}
+
+pub(crate) fn vetoed(repo: &Repo, pair: &Pair, review: &Value) -> Py<bool> {
+    let pin = round_ratification(repo, &pair.path)?;
+    if !matches!(
+        live::ratification(repo, &pair.before, &pair.after, &pin),
+        Ok(live::Reading::Vetoed)
+    ) {
+        return Ok(false);
+    }
+    let receipt = repo.load(&repo.path(item(&pin, "path")?)?)?;
+    let digest = repo.load(&repo.path(item(item(&receipt, "digest")?, "path")?)?)?;
+    pyvalue::contains(item(&digest, "vetoes")?, review)
 }
 
 /// The receipt of the policy v3 file at [`v3::POLICY`] when the owner adopted it; a file that cannot be read as
@@ -1433,6 +1604,17 @@ fn filed_under(repo: &Repo, before: &Value) -> Py<Adoption> {
     };
     match governing(repo, &pin)?.1 {
         Governing::V2(path) => v2(policy(repo, &path)?),
+        Governing::V4(_) => {
+            let policy = live::adopted(repo)?;
+            Ok(Adoption {
+                name: "policy v4",
+                cited: Some((
+                    item(&policy, "receipt")?.clone(),
+                    item(&policy, "adoption_scope")?.clone(),
+                )),
+                credit: false,
+            })
+        }
         Governing::V3(policy) => Ok(Adoption {
             name: "policy v3",
             cited: v3::adopted(repo, &policy)?
@@ -1504,18 +1686,19 @@ fn band_filing_faults(
         found.push("impact filing must pin the boundary in force: the one every approved impact decision the owner settled pins".into());
     }
     let subject = get(decision, "subject")?;
-    if !admitted_as(
-        repo,
-        get(filing, "candidate")?,
-        subject,
-        get(before, "target")?,
-        decisions,
-    )? {
-        found.push(
-            "the current records must show the settled candidate admitted as this subject: the claim names the family, and its eligibility and the family's are approved by the owner".into(),
-        );
+    if !admitted_as(repo, before, decisions)? {
+        found.push(if under_v4(repo, before)? {
+            "the current records must show the same approved admission as the label".into()
+        } else {
+            "the current records must show the settled candidate admitted as this subject: the claim names the family, and its eligibility and the family's are approved by the owner".into()
+        });
     }
-    match read_card(repo, before)? {
+    let admission = repo.load(&repo.path(item(item(filing, "admission")?, "path")?)?)?;
+    match read_card(
+        repo,
+        before,
+        pyvalue::is(get(&admission, "outcome")?, "admitted"),
+    )? {
         CardRead::Changed => found.push(card_changed(subject)),
         CardRead::Read(Some(reason)) => found.push(reason),
         CardRead::Read(None) => {}
@@ -1549,7 +1732,7 @@ fn card_changed(subject: &Value) -> String {
 
 /// Read the card the band before-record's `filing` names against the case file it pins: the card must be one
 /// `calibration check` accepts, and the case must state each of its fields word for word.
-fn read_card(repo: &Repo, before: &Value) -> Py<CardRead> {
+fn read_card(repo: &Repo, before: &Value, pre_existing: bool) -> Py<CardRead> {
     let filing = item(before, "filing")?;
     let subject = item(filing, "subject")?;
     let target = item(before, "target")?;
@@ -1558,7 +1741,7 @@ fn read_card(repo: &Repo, before: &Value) -> Py<CardRead> {
         return Ok(CardRead::Changed);
     }
     let card = repo.load(&repo.path(item(pin, "path")?)?)?;
-    if !valid_card(repo, &card, subject, target, false) {
+    if !valid_card(repo, &card, subject, target, pre_existing) {
         return Ok(CardRead::Read(Some(card_changed(subject))));
     }
     let case = pyvalue::read_text(&repo.path(item(item(before, "case")?, "path")?)?)?;
