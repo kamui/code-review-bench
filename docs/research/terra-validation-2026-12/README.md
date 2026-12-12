@@ -67,6 +67,20 @@ The [second comparison](standalone.v1.json) used the installed releases below. T
 
 Preparation took 16.3% less time. **Standalone preflight and preparation together took 50.7% longer.** Rechecking shared bases in separate processes outweighed the preparation savings. The controller uses a different read-only base layout and can reuse verification while filesystem watches remain active. This was a single pass on a shared host with concurrent build and test activity.
 
+### Scheduling the 13 nonempty Terra preflights
+
+**The same startup checks took 166.085 s serially and 72.642 s with up to four processes, a 56.3% reduction.** A local timing harness applied the [controller's grouping rule](../../../rust/bench-tools/src/regrade.rs) to the 13 nonempty [control inputs](live.v1.json). It launched only `grade preflight` commands using the original runtime and Claude Code 2.1.346. The three empty batches need no preflight.
+
+| Schedule | Concurrent groups by target prefix | Seconds per group |
+| --- | --- | --- |
+| Serial, one group at a time | i r o s p k / v u j y w / n l | 86.740 / 69.154 / 10.185 |
+| Parallel, first wave | i o p / r s k / v j w / u y | 42.549 / 61.025 / 58.418 / 26.857 |
+| Parallel, second wave | n l | 11.615 |
+
+Both schedules kept the two runs separate and used original caches for n and l. Each schedule started with a fresh probe cache and reused one successful local probe. Every target appeared exactly once per schedule, passed full base verification and printed its expected fingerprint prefix. There were zero paid calls.
+
+The serial pass ran first on a shared host. Both passes used existing bases and separate scratch directories. Wall time covers command launch through completion, including the probe. The harness ran standalone processes without the controller's filesystem watches. The result measures preflight scheduling only. It leaves the live 1.90× effective parallelism measurement unchanged.
+
 ### Reconstructing the 179 pending batches
 
 Neither the registry nor [#527](https://github.com/kamui/code-review-bench/issues/527) supplied a frozen selection for the wider comparison. The [offline inventory](offline-selection.v1.json) records the following reconstruction at `be3323d165`.

@@ -1011,7 +1011,7 @@ struct Controller<'e> {
 /// and 5 when batches wait on blocked checks.
 pub fn execute(effects: &dyn Effects, run: &Run) -> R<u8> {
     let mut controller = Controller::new(effects, run)?;
-    controller.resume(run.limit)?;
+    controller.resume(run.limit, run.workers)?;
     controller.drive(run.limit, run.workers)
 }
 
@@ -1784,7 +1784,7 @@ impl<'e> Controller<'e> {
         self.save_running()
     }
 
-    fn preflight(&mut self) -> R<()> {
+    fn preflight(&mut self, workers: usize) -> R<()> {
         let mut runs: Vec<(String, bool, Vec<String>)> = Vec::new();
         for index in self.queue.clone() {
             self.check_inputs(index)?;
@@ -1801,48 +1801,90 @@ impl<'e> Controller<'e> {
                 None => runs.push((run, plain, vec![target])),
             }
         }
+        // Each process loads the current inventory and may build a toolchain. Bound their
+        // memory even when a larger host requests more concurrent grader sessions.
+        let width = workers.clamp(1, 4);
+        let total = runs
+            .iter()
+            .map(|(_, _, targets)| targets.len())
+            .sum::<usize>();
+        let per_step = total.div_ceil(width);
+        let mut groups = Vec::new();
+        for (run, plain, targets) in runs {
+            let parts = targets.len().div_ceil(per_step);
+            let mut split = vec![Vec::new(); parts];
+            for (i, target) in targets.into_iter().enumerate() {
+                split[i % parts].push(target);
+            }
+            for targets in split {
+                groups.push((run.clone(), plain, targets));
+            }
+        }
         let logs = self.directory.join("preflight");
         std::fs::create_dir_all(&logs)
             .map_err(|error| format!("cannot create {}: {error}", shown(&logs)))?;
-        for (run, plain, targets) in runs {
-            let scratch = self.workspaces.join(hex_id()?);
-            let mut args: Vec<OsString> = vec![
-                "grade".into(),
-                "preflight".into(),
-                "--run".into(),
-                run.clone().into(),
-                "--work-root".into(),
-                scratch.join("work").into(),
-                "--key-root".into(),
-                scratch.join("keys").into(),
-                "--model".into(),
-                self.grader.model.clone().into(),
-                "--expected-cli-version".into(),
-                self.cli_version.clone().into(),
-                "--probe-cache".into(),
-                self.directory.join("client-probe").into(),
-            ];
-            args.extend(self.context.iter().cloned());
-            if !plain {
-                args.extend(self.replacements.iter().cloned());
-            }
-            for target in targets {
-                args.extend(["--target".into(), target.into()]);
-            }
-            if self.cap.is_none() {
-                args.push("--allow-unbounded".into());
-            }
-            let log = unused_log(&logs.join(format!("{}.log", run_name(&run))))?;
-            let code = self.step(args, &log)?;
-            if code != 0 {
-                return self.block(
-                    "failed",
-                    format!("Queue preflight failed for {run}"),
-                    exit(code),
-                );
+        for wave in groups.chunks(width) {
+            let results = std::thread::scope(|scope| {
+                let controller = &*self;
+                let mut steps = Vec::new();
+                for (slot, (run, plain, targets)) in wave.iter().enumerate() {
+                    let name = if width == 1 {
+                        format!("{}.log", run_name(run))
+                    } else {
+                        format!("{slot}-{}.log", run_name(run))
+                    };
+                    let log = unused_log(&logs.join(name))?;
+                    steps.push(
+                        scope.spawn(move || controller.preflight_step(run, *plain, targets, &log)),
+                    );
+                }
+                steps
+                    .into_iter()
+                    .map(|step| step.join().unwrap())
+                    .collect::<R<Vec<_>>>()
+            })?;
+            for ((run, _, _), code) in wave.iter().zip(results) {
+                if code != 0 {
+                    return self.block(
+                        "failed",
+                        format!("Queue preflight failed for {run}"),
+                        exit(code),
+                    );
+                }
             }
         }
         Ok(())
+    }
+
+    fn preflight_step(&self, run: &str, plain: bool, targets: &[String], log: &Path) -> R<i32> {
+        let scratch = self.workspaces.join(hex_id()?);
+        let mut args: Vec<OsString> = vec![
+            "grade".into(),
+            "preflight".into(),
+            "--run".into(),
+            run.into(),
+            "--work-root".into(),
+            scratch.join("work").into(),
+            "--key-root".into(),
+            scratch.join("keys").into(),
+            "--model".into(),
+            self.grader.model.clone().into(),
+            "--expected-cli-version".into(),
+            self.cli_version.clone().into(),
+            "--probe-cache".into(),
+            self.directory.join("client-probe").into(),
+        ];
+        args.extend(self.context.iter().cloned());
+        if !plain {
+            args.extend(self.replacements.iter().cloned());
+        }
+        for target in targets {
+            args.extend(["--target".into(), target.into()]);
+        }
+        if self.cap.is_none() {
+            args.push("--allow-unbounded".into());
+        }
+        self.step(args, log)
     }
 
     /// What the cap allows the row now.
@@ -2141,7 +2183,7 @@ impl<'e> Controller<'e> {
     }
 
     /// Settle every reserved attempt a stopped run left and queue every row with no reservation.
-    fn resume(&mut self, limit: Option<usize>) -> R<()> {
+    fn resume(&mut self, limit: Option<usize>, workers: usize) -> R<()> {
         for reservation in reservations(&self.directory)? {
             let saved = read_json(&reservation)?;
             if text(&saved, "authorizationSha256")? != self.authorization.sha256 {
@@ -2207,7 +2249,13 @@ impl<'e> Controller<'e> {
             Err(error) => Err(error),
         };
         if self.guarded("Queue budget", funded)? == Some(true) && self.within_quota()? {
-            let outcome = self.preflight();
+            let started = self.effects.elapsed();
+            let outcome = self.preflight(workers);
+            let seconds = self.effects.elapsed() - started;
+            self.invocation.insert(
+                "preflightSeconds".into(),
+                Value::Float((seconds * 1000.0).round() / 1000.0),
+            );
             self.guarded("Queue preflight", outcome)?;
         }
         Ok(())
