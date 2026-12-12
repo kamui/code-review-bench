@@ -207,6 +207,7 @@ const QUOTA_MAX_AGE_SECONDS: f64 = 3600.0;
 const QUOTA_WAIT_SECONDS: f64 = 900.0;
 const HEARTBEAT_SECONDS: f64 = 60.0;
 pub const POLL_SECONDS: f64 = 5.0;
+const FIRST_CLAIM_POLL_SECONDS: f64 = 0.1;
 pub const SCAN_GAP_SECONDS: f64 = 0.2;
 pub const UNREADABLE_WAIT_SECONDS: f64 = 5.0;
 const CAUSES: &str = "['harness-invalid', 'harness-stop', 'reviewer-stop', 'setup-rejection', 'skill-timeout', \
@@ -3716,6 +3717,8 @@ fn run_queue(session: &mut Session<'_, '_>, count: Option<u64>, workers: u64) ->
 
 /// Wait until `held` has claimed its attempt or ended, so that the next decision sees the claim.
 fn claim_of(session: &mut Session<'_, '_>, held: &mut Launched) -> Q<()> {
+    let effects = session.effects;
+    let mut delay = FIRST_CLAIM_POLL_SECONDS.min(effects.poll_seconds);
     loop {
         if let Some(attempt) = claimed_by(
             &Run::open(&held.dir, &held.work)?,
@@ -3729,7 +3732,8 @@ fn claim_of(session: &mut Session<'_, '_>, held: &mut Launched) -> Q<()> {
             Ok(Some(_)) => return Ok(()),
             Ok(None) => {
                 session.tick()?;
-                (session.effects.sleep)(session.effects.poll_seconds);
+                (effects.sleep)(delay);
+                delay = (delay * 2.0).min(effects.poll_seconds);
             }
             Err(error) => return input(format!("cannot wait for {}: {error}", held.launch_id)),
         }
