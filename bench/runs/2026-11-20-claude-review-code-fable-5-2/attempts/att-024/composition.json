@@ -1,0 +1,132 @@
+{
+  "run": {
+    "coverage": "complete",
+    "target_kind": "range",
+    "target": "main...review-head",
+    "base_ref": "main",
+    "base_sha": "b089b904f1ed578e9edaefd129bf9843120a808f",
+    "issues": [],
+    "specs": [
+      "withastro/astro#16079 pull-request text (title and body), supplied by the caller"
+    ],
+    "change_description": "fix(vercel): Fix ISR path rewrite to prevent 404\n"
+  },
+  "summary": {
+    "status": "Changes Requested",
+    "intent": "Restore rendering of ISR routes on the Vercel adapter, which have returned 404 since #15959 (released as `@astrojs/vercel` 10.0.2) stopped applying the `x_astro_path` rewrite, by re-applying that rewrite when the request carries `x-vercel-isr: 1`.",
+    "issue_fit": "No originating issue was supplied, so issue alignment was unavailable; intent comes from the supplied pull-request text and the commit message. In-process the fix works: the head-built `_isr` handler returns 404 for `/_isr?x_astro_path=/one` without the header and the page with it. Whether Vercel sends `x-vercel-isr: 1` on ISR invocations is not verifiable here; no repository source mentions the header outside the changed line. The fix re-opens the path override that 10.0.2 closed (see the finding).",
+    "coverage": "Both changed files and the complete diff reviewed, with the adapter's build-time routing (`src/index.ts`), the edge middleware, the 10.0.2 changelog entry, #15959's diff, and both existing adapter test files. The in-place focused tests could not run on the read-only clone; their cases were settled by trace and by in-process calls to handlers built at the head. One mandatory candidate was verified in a fresh context and confirmed. Vercel platform behaviour was not observable.",
+    "check_details": [
+      "Unavailable (environment, not a test result): `node --test test/path-override-security.test.js test/isr.test.js` in `packages/integrations/vercel` at `71ae513` exited 1 with 4 cancelled, 0 passed, 0 failed; each fixture build stopped at `ENOENT ... mkdir '<fixture>/.astro/collections/'` because the clone is mounted read-only. Output: `focused-tests-head.txt` in the private directory.",
+      "Reviewer ran `node scratch/probe.mjs dynamic` at `71ae513` (work-directory copy of the `serverless-with-dynamic-routes` fixture built with the clone's built packages; exit 0): on `_render`, query-only and `x-astro-path`-only requests returned `{\"id\":\"public\"}` (the two existing security-test cases), `x-vercel-isr: 1` plus `?x_astro_path=/api/private` returned `{\"id\":\"private\"}`, and `x-vercel-isr: 0` returned public. Output: `probe-dynamic-head.txt`.",
+      "Reviewer ran `node scratch/probe.mjs isr` at `71ae513` (work-directory copy of the `isr` fixture; exit 0): `/_isr?x_astro_path=/one` returned 404 without the header and `<title>One</title>` with it; with the header, `/_isr?x_astro_path=/two` and `/_isr?x_astro_path=/api/secret` (both ISR-excluded) returned 200. Output: `probe-isr-head.txt`.",
+      "No check evidence was supplied, and the change adds or alters no test. Neither existing test file sends `x-vercel-isr`, and `test/isr.test.js` asserts build output only, which this diff does not touch."
+    ]
+  },
+  "findings": [
+    {
+      "id": "vercel-entrypoint/isr-header-path-override",
+      "title": "Do not gate the ISR path override on a public header",
+      "priority": "P1",
+      "action": "must-fix",
+      "kind": "security",
+      "trigger": "Any request without the middleware secret that carries `x-vercel-isr: 1` and `?x_astro_path=<route>` is rendered as `<route>`. Built at this head and called in-process, `/_isr?x_astro_path=/two` returned the ISR-excluded page and `_render` returned `/api/private`. On Vercel, a direct `/_isr` request needs only the platform header this fix relies on; whether a client-sent `x-vercel-isr` reaches `_render` is unverified.",
+      "impact": "The header value is a public constant, so the client picks the rendered route, reversing the 10.0.2 guarantee that overrides apply only with the middleware secret. Routes in `isr.exclude` can be rendered and cached through `_isr` and, with `middlewareMode: 'edge'`, skip the middleware.",
+      "change": "Accept `x_astro_path` only on evidence a client cannot choose, for example only when the function is invoked as `/_isr` and the target is a route the build sent to `ISR_PATH`, and add `x-vercel-isr: 1` cases for `_render` and `_isr` to `test/path-override-security.test.js`.",
+      "source": "`packages/integrations/vercel/CHANGELOG.md:7` (10.0.2, #15959): override values are only applied when the trusted middleware secret is present.",
+      "anchor": {
+        "type": "line",
+        "path": "packages/integrations/vercel/src/serverless/entrypoint.ts",
+        "start_line": 24,
+        "end_line": 25,
+        "side": "RIGHT"
+      }
+    }
+  ],
+  "questions": [],
+  "observations": [],
+  "prior_items": [],
+  "record": {
+    "repository": "/home/jack/rq-rcf/2026-11-20-claude-review-code-fable-5-2/att-024/clone",
+    "requirements": [
+      {
+        "source": "spec-withastro-astro-16079/pr-title",
+        "class": "acceptance",
+        "disposition": "not-verifiable",
+        "evidence": "Outcome: ISR routes stop returning 404 (also commit-71ae513/\"Fix ISR path rewrite to prevent 404\"). In-process at the head, `/_isr?x_astro_path=/one` returns 404 without `x-vercel-isr: 1` and the page with it (probe-isr-head.txt). On Vercel the outcome depends on the platform sending that header on ISR invocations; the only repository mention of the header is entrypoint.ts:24 and no platform was reachable. If the platform does not send it, ISR routes still 404."
+      },
+      {
+        "source": "spec-withastro-astro-16079/pr-body/\"we need to change the request path when serving an ISR path\"",
+        "class": "acceptance",
+        "disposition": "met",
+        "evidence": "Compliance met: entrypoint.ts:24-31 sets the request path from `x_astro_path` when `x-vercel-isr` is `1`. Compatibility with the released 10.0.2 guarantee (CHANGELOG.md:7) is violated: finding vercel-entrypoint/isr-header-path-override, confirmed."
+      },
+      {
+        "source": "spec-withastro-astro-16079/pr-body/\"Manual e2e tests performed on a test vercel project\"",
+        "class": "supporting",
+        "disposition": "not-verifiable",
+        "evidence": "No deployment, log, or URL is supplied, the author notes the tested project included code from another pull request, and no network was available. The assertion would settle the pr-title row; the finding does not depend on it."
+      },
+      {
+        "source": "spec-withastro-astro-16079/pr-body/\"No additional test cases added\"",
+        "class": "supporting",
+        "disposition": "met",
+        "evidence": "The manifest holds only .changeset/common-cats-travel.md and packages/integrations/vercel/src/serverless/entrypoint.ts."
+      }
+    ],
+    "files": [
+      {
+        "path": ".changeset/common-cats-travel.md",
+        "state": "reviewed"
+      },
+      {
+        "path": "packages/integrations/vercel/src/serverless/entrypoint.ts",
+        "state": "reviewed"
+      }
+    ],
+    "check_evidence": [
+      {
+        "check": "node --test test/path-override-security.test.js test/isr.test.js (cwd packages/integrations/vercel)",
+        "head": "71ae513388df11d7dad6b1e0077c402ad03d0d62",
+        "outcome": "unavailable",
+        "reason": "Environment: exit 1, 4 cancelled, 0 pass, 0 fail; fixture builds cannot create `.astro/collections/` on the read-only clone. Cases settled by trace and the probes below."
+      },
+      {
+        "check": "node scratch/probe.mjs dynamic (work-directory fixture copy, in-process calls to the head-built `_render` handler)",
+        "head": "71ae513388df11d7dad6b1e0077c402ad03d0d62",
+        "outcome": "reviewer-executed",
+        "reason": "Exit 0; reproduces the two existing security-test requests as controls (public) and shows `x-vercel-isr: 1` plus `x_astro_path=/api/private` returns the private route."
+      },
+      {
+        "check": "node scratch/probe.mjs isr (work-directory fixture copy, in-process calls to the head-built `_isr` and `_render` handlers)",
+        "head": "71ae513388df11d7dad6b1e0077c402ad03d0d62",
+        "outcome": "reviewer-executed",
+        "reason": "Exit 0; `_isr` returns 404 for `/one` without the header and 200 with it, and renders ISR-excluded `/two` and `/api/secret` with it."
+      }
+    ],
+    "verification": {
+      "tasks": [
+        {
+          "id": "vercel-entrypoint/isr-header-path-override",
+          "type": "candidate",
+          "trigger": "must-fix",
+          "batch": "initial",
+          "ruling": "confirmed"
+        }
+      ],
+      "batches": [
+        {
+          "bundle": "/home/jack/rq-rcf/2026-11-20-claude-review-code-fable-5-2/att-024/tmp/claude-1000/review-code-nZgHZM/initial",
+          "accounting": "/home/jack/rq-rcf/2026-11-20-claude-review-code-fable-5-2/att-024/tmp/claude-1000/review-code-nZgHZM/initial/accounting.json",
+          "operation": "Agent subagent_type=general-purpose model=fable run_in_background=false"
+        }
+      ],
+      "outstanding": []
+    },
+    "routed": {
+      "unresolved": [],
+      "disputed": [],
+      "unrecoverable_inputs": []
+    }
+  }
+}
