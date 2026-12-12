@@ -2951,3 +2951,31 @@ fn the_second_worker_counts_the_first_reservation_before_launching() {
     assert_eq!(fx.launched().len(), 1);
     assert_eq!(fx.lines("filed.log").len(), 1);
 }
+
+#[test]
+fn reconciling_a_compaction_bound_leaves_the_other_worker_running() {
+    let fx = keeping_usage();
+    set_in_flight(&fx, RUN_A, 1);
+    set_in_flight(&fx, RUN_B, 1);
+    fx.touch("metering", "compact:3.5");
+    let overlap = Cell::new(false);
+    let code = run_gated(&fx, 2, || {
+        if claimed_unfiled(&fx, RUN_B) == 1 {
+            fx.touch("release-run-a", "");
+            if fx
+                .work(RUN_A)
+                .join("att-001/workspace-pruned.json")
+                .is_file()
+            {
+                overlap.set(true);
+            }
+        }
+        overlap.get()
+    });
+    assert_eq!(code, 0, "{:?}", fx.events());
+    assert!(overlap.get());
+    let run = fx.open(RUN_A);
+    assert!(run.reconciled("att-001"));
+    assert_eq!(run.charged("att-001").expect("charge"), 3.5);
+    assert_eq!(fx.launched().len(), 4);
+}
