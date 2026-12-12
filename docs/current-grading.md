@@ -185,6 +185,8 @@ Use the same run, status and resume commands above. The v4 digest omits the scor
 
 [ADR-0009](adr/0009-settle-adjudications-autonomously-with-post-hoc-veto.md) keeps provisional after-records and digest entries under `docs/research/<round>/`. Current grading rejects a provisional settlement, so the explorer cannot score it. The pipeline returns at `awaiting-ratification`. Read `digest.md` on the staging PR. Give the owner only the neutral cases for blind questions. Save owner answers as checked after-records. Unanswered ordinary questions remain pending. A deferred audit needs a later round.
 
+In the digest, agent settlements before vetoes, owner questions and blind audit calls add up to the registered rulings. Vetoes count a subset of those settlements. Candidates outside the opening roster appear separately and need a new round. With zero registered rulings, completed grading batches provide no evidence of the adjudication automation rate. The owner still needs to ratify the round.
+
 For each veto, use the owner's actual outcome and reason. The command records an immutable review under `vetoes/`, preserves the proposed ruling, applies the owner decision and regrades the target's stale batches within the remaining budget. A rejected proposal leaves existing fingerprints intact. Any saved grade that names the resolved candidate still needs a new assessment. Repeating the same command reuses the saved plan and charges. Two vetoes of the same type force the whole type into full review. To reopen it, a later opening must pin a JSON record under `reopen.<decision_type>` with `settled_by` set to `owner`, the `decision_type`, the paused `round`, `outcome` set to `reopen` and the owner's `answer`.
 
 ```sh
