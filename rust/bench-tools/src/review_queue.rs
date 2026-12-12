@@ -1,8 +1,8 @@
-//! `bench-tools queue`: run a pinned queue of frozen runs one review at a time, and track its recovery and status.
+//! `bench-tools queue`: run a pinned queue of frozen runs and track its recovery and status.
 //!
 //! ```text
 //! bench-tools queue check --queue QUEUE.json
-//! bench-tools queue run --queue QUEUE.json [--count N] [--detach] [--wait-for-reset]
+//! bench-tools queue run --queue QUEUE.json [--count N] [--workers N] [--detach] [--wait-for-reset]
 //! bench-tools queue status --queue QUEUE.json [--snapshot]
 //! bench-tools queue status --queue QUEUE.json --acknowledge SNAPSHOT --note TEXT
 //! bench-tools queue recover --queue QUEUE.json
@@ -186,7 +186,7 @@ use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::MetadataExt;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::LazyLock;
 use std::time::Instant;
 
@@ -2811,18 +2811,35 @@ fn run_named<'r>(runs: &'r [Run], record: &Value) -> Q<&'r Run> {
     )
 }
 
-/// What stands between the queue and a new launch. With `act`, settle what verified absence allows first.
-fn assess(queue: &Queue, launcher: &Launcher, act: bool, effects: &Effects<'_>) -> Q<Assessed> {
+/// What stands between the queue and a new launch. With `act`, settle what verified absence allows first. The
+/// launches in `active` are this controller's own running children: neither they nor the attempts they claimed are
+/// settled or counted as failures here.
+fn assess(
+    queue: &Queue,
+    launcher: &Launcher,
+    act: bool,
+    effects: &Effects<'_>,
+    active: &[Launched],
+) -> Q<Assessed> {
     let mut blocked = Vec::new();
     let mut records = launches(queue)?;
     let runs = queue.runs()?;
+    let own = |run: &Run, attempt: &str| {
+        active
+            .iter()
+            .any(|held| held.run_id == run.id && held.attempt.as_deref() == Some(attempt))
+    };
     for record in &mut records {
         let state = get(record, "state").py_str();
-        if state != "intent" && state != "spawned" {
+        let launch = get(record, "launch_id").py_str();
+        if state != "intent" && state != "spawned"
+            || active.iter().any(|held| held.launch_id == launch)
+        {
             continue;
         }
         let run = run_named(&runs, record)?;
         let before = get(record, "attempts_before").clone();
+        let marker = get(get(record, "process"), "marker");
         let new: Vec<String> = run
             .attempt_ids()
             .into_iter()
@@ -2832,6 +2849,12 @@ fn assess(queue: &Queue, launcher: &Launcher, act: bool, effects: &Effects<'_>) 
                     .unwrap_or(&[])
                     .iter()
                     .any(|old| old.py_eq(&text(attempt)))
+            })
+            .filter(|id| {
+                run.claimed.get(id).is_none_or(|claim| {
+                    let claimed = get(claim, "queue_launch_marker");
+                    !claimed.truthy() || claimed.py_eq(marker)
+                })
             })
             .collect();
         let in_flight = run.in_flight();
@@ -2843,7 +2866,6 @@ fn assess(queue: &Queue, launcher: &Launcher, act: bool, effects: &Effects<'_>) 
             new.first().map(|attempt| run.work.join(attempt)).as_deref(),
             effects,
         );
-        let launch = get(record, "launch_id").py_str();
         if status_of(&seen) != "absent" {
             blocked.push(format!(
                 "{launch} of {} was never recorded as ended and its processes are {}: {}",
@@ -2874,6 +2896,9 @@ fn assess(queue: &Queue, launcher: &Launcher, act: bool, effects: &Effects<'_>) 
     let mut unfiled = BTreeSet::new();
     for run in &runs {
         for attempt in run.in_flight() {
+            if own(run, &attempt) {
+                continue;
+            }
             let index = launch_for(&records, run, &attempt);
             if let Some(index) = index {
                 unfiled.insert(get(&records[index], "launch_id").py_str());
@@ -2949,6 +2974,9 @@ fn assess(queue: &Queue, launcher: &Launcher, act: bool, effects: &Effects<'_>) 
     let mut failed = Vec::new();
     for run in &current {
         for attempt in unpruned(run)? {
+            if own(run, &attempt) {
+                continue;
+            }
             if act
                 && let Some(ruling) = &queue.keep_incomplete_usage
                 && awaits_reconcile(run, &attempt)?
@@ -2985,7 +3013,7 @@ fn assess(queue: &Queue, launcher: &Launcher, act: bool, effects: &Effects<'_>) 
         failed.extend(
             failures(run)?
                 .into_iter()
-                .filter(|row| row.verdict != Verdict::Kept),
+                .filter(|row| row.verdict != Verdict::Kept && !own(run, &row.attempt)),
         );
     }
     Ok(Assessed {
@@ -3047,6 +3075,57 @@ fn launch(
     action: &str,
     arguments: &[String],
 ) -> Q<(String, Value)> {
+    let mut launched = spawn(session, run, action, arguments, "the replacement")?;
+    let status = loop {
+        match launched.child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                session.tick()?;
+                (session.effects.sleep)(session.effects.poll_seconds);
+            }
+            Err(error) => {
+                return input(format!("cannot wait for {}: {error}", launched.launch_id));
+            }
+        }
+    };
+    ended(session, launched, status, true, &[])
+}
+
+/// A `run-cell` child the queue started and has not yet seen end, and the attempt it claimed once that is seen.
+struct Launched {
+    run_id: String,
+    dir: PathBuf,
+    work: PathBuf,
+    launch_id: String,
+    marker: String,
+    before: Vec<String>,
+    record: Value,
+    path: PathBuf,
+    output_path: PathBuf,
+    child: Child,
+    what: &'static str,
+    attempt: Option<String>,
+}
+
+/// The attempt not in `before` whose `cell.json` carries the launch `marker`, which `run-cell` writes with the claim.
+fn claimed_by(run: &Run, before: &[String], marker: &str) -> Option<String> {
+    run.attempt_ids().into_iter().find(|attempt| {
+        !before.contains(attempt)
+            && run
+                .claimed
+                .get(attempt)
+                .is_some_and(|claim| get(claim, "queue_launch_marker").py_eq(&text(marker)))
+    })
+}
+
+/// Start one `run-cell` dispatch as a recorded child.
+fn spawn(
+    session: &mut Session<'_, '_>,
+    run: &Run,
+    action: &str,
+    arguments: &[String],
+    what: &'static str,
+) -> Q<Launched> {
     let queue = session.queue;
     let effects = session.effects;
     let directory = queue.state.join("launches");
@@ -3121,35 +3200,70 @@ fn launch(
         put(process, "process_group", int(pid));
     }
     put(&mut record, "state", text("spawned"));
-    write(&path, &record)?;
-    emit(
-        queue,
-        vec![
-            ("launched", text(&launch_id)),
-            ("run", text(&run.id)),
-            ("action", text(action)),
-            ("pid", int(pid)),
-        ],
-    )?;
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) => {
-                session.tick()?;
-                (effects.sleep)(effects.poll_seconds);
-            }
-            Err(error) => return input(format!("cannot wait for {launch_id}: {error}")),
-        }
-    };
+    let recorded = write(&path, &record).and_then(|()| {
+        emit(
+            queue,
+            vec![
+                ("launched", text(&launch_id)),
+                ("run", text(&run.id)),
+                ("action", text(action)),
+                ("pid", int(pid)),
+            ],
+        )
+    });
+    if let Err(error) = recorded {
+        // The durable intent still lets recovery associate the claim with this child.
+        let _ = child.wait();
+        return Err(error);
+    }
+    Ok(Launched {
+        run_id: run.id.clone(),
+        dir: run.dir.clone(),
+        work: run.work.clone(),
+        launch_id,
+        marker,
+        before,
+        record,
+        path,
+        output_path,
+        child,
+        what,
+        attempt: None,
+    })
+}
+
+/// Record how `launched` ended and return the attempt it filed and its record. The attempt is the one carrying the
+/// launch's marker; `serial` also accepts the only new attempt, as from a runner that records no marker.
+fn ended(
+    session: &Session<'_, '_>,
+    launched: Launched,
+    status: ExitStatus,
+    serial: bool,
+    active: &[Launched],
+) -> Q<(String, Value)> {
+    let queue = session.queue;
+    let Launched {
+        run_id,
+        dir,
+        work,
+        launch_id,
+        marker,
+        before,
+        mut record,
+        path,
+        output_path,
+        ..
+    } = launched;
     let code = exit_code(status);
-    let after = Run::open(&run.dir, &run.work)?;
+    let after = Run::open(&dir, &work)?;
     let new: Vec<String> = after
         .attempt_ids()
         .into_iter()
         .filter(|attempt| !before.contains(attempt))
         .collect();
-    let attempt = match new.as_slice() {
-        [only] => Some(only.clone()),
+    let attempt = match (claimed_by(&after, &before, &marker), new.as_slice()) {
+        (Some(attempt), _) => Some(attempt),
+        (None, [only]) if serial => Some(only.clone()),
         _ => None,
     };
     put(&mut record, "state", text("ended"));
@@ -3171,7 +3285,7 @@ fn launch(
         queue,
         vec![
             ("ended", text(&launch_id)),
-            ("run", text(&run.id)),
+            ("run", text(&run_id)),
             ("exit", int(code)),
             ("attempt", attempt.as_deref().map_or(Value::Null, text)),
             (
@@ -3190,15 +3304,15 @@ fn launch(
                 && !crate::prune_workspace::awaits_ruling(&filed)
                 && !pruned(&after.work.join(&attempt))? =>
         {
-            let assessed = assess(queue, &session.launcher, true, effects)?;
+            let assessed = assess(queue, &session.launcher, true, session.effects, active)?;
             if !assessed.blocked.is_empty() {
                 return Err(Failure::Blocked(assessed.blocked));
             }
-            let current = Run::open(&run.dir, &run.work)?;
+            let current = Run::open(&dir, &work)?;
             if !current.reconciled(&attempt) || !pruned(&current.work.join(&attempt))? {
                 return blocked(format!(
                     "{}/{attempt}: reconciliation or cleanup incomplete",
-                    run.id
+                    run_id
                 ));
             }
             Ok((attempt, filed))
@@ -3206,7 +3320,7 @@ fn launch(
         (Some(filed), Some(attempt)) if code == 0 => Ok((attempt, filed)),
         (filed, _) => blocked(format!(
             "{}: run-cell exit {code}{} ({launch_id}): {}",
-            run.id,
+            run_id,
             if filed.is_none() {
                 " and filed no attempt"
             } else {
@@ -3243,6 +3357,7 @@ fn replacement(
     run: &Run,
     attempt: &str,
     kind: Verdict,
+    check_caps: bool,
 ) -> Q<Vec<String>> {
     let (reason, by_harness) = if kind == Verdict::ModelLimit {
         let Some(stdout) = model_limit_refusal(run, attempt)? else {
@@ -3277,6 +3392,16 @@ fn replacement(
             replaced(&found.cause) == Some(true),
         )
     };
+    if check_caps {
+        run_cell::choose(
+            run,
+            &run_cell::Choice::Replace {
+                attempt: attempt.to_string(),
+                stopped_by_harness: by_harness,
+            },
+            Some(&reason),
+        )?;
+    }
     let mut arguments = strings(&[
         "--replace",
         attempt,
@@ -3291,112 +3416,295 @@ fn replacement(
     Ok(arguments)
 }
 
-fn run_queue(session: &mut Session<'_, '_>, count: Option<u64>) -> Q<u8> {
+enum Next {
+    Completed,
+    Started(Box<Launched>),
+    Stop(String),
+    Wait,
+}
+
+fn capacity(run: &Run) -> u64 {
+    get(get(&run.manifest, "caps"), "max_in_flight")
+        .py_str()
+        .parse()
+        .unwrap_or(1)
+}
+
+fn check_workers(session: &Session<'_, '_>, runs: &[Run]) -> Q<()> {
+    let Some(first) = runs.first() else {
+        return input("no runs".to_string());
+    };
+    if runs.iter().any(|run| capacity(run) == 0) {
+        return blocked("frozen max_in_flight must be positive".to_string());
+    }
+    if runs.len() == 1 && capacity(first) == 1 {
+        return blocked(format!(
+            "{}: frozen max_in_flight permits only one worker",
+            first.id
+        ));
+    }
+    // All runs share the queue's verified runtime pin.
+    let probe = cell(
+        &session.launcher,
+        first,
+        &strings(&["--queue-handoff"]),
+        session.effects,
+    )?;
+    if probe.code != 0 || probe.output.trim() != "atomic-cell-marker-v1" {
+        return blocked(
+            "the pinned run-cell lacks atomic launch handoff; use --workers 1".to_string(),
+        );
+    }
+    Ok(())
+}
+
+fn decide(
+    session: &mut Session<'_, '_>,
+    active: &[Launched],
+    workers: u64,
+    first_launch: bool,
+) -> Q<Next> {
     let queue = session.queue;
     let effects = session.effects;
-    let mut launched = 0;
-    while count.is_none_or(|count| launched < count) {
-        session.launcher = verify(queue, &queue.runs()?, true, effects)?;
-        let assessed = assess(queue, &session.launcher, true, effects)?;
-        let (limited, waits, stopped) = launch_standing(assessed.failed);
-        if !assessed.blocked.is_empty() || !waits.is_empty() {
-            return Err(Failure::Blocked([assessed.blocked, waits].concat()));
-        }
-        let runs = assessed.runs;
-        let mut pending = Vec::new();
-        for run in &runs {
-            if let Some(key) = next_cell(run, &stopped)? {
-                pending.push((run, key));
-            }
-        }
-        if limited.is_empty() && pending.is_empty() {
-            let status = runs
-                .iter()
-                .map(|run| run_cell::status(run).map_err(Failure::from))
-                .collect::<Q<Vec<Value>>>()?;
-            emit(
-                queue,
-                vec![
-                    ("completed", Value::Bool(true)),
-                    ("stopped_arms", stopped_value(&stopped)),
-                    ("status", Value::Array(status)),
-                ],
-            )?;
-            return Ok(0);
-        }
-        if let Some(stop) = session.quota()? {
-            if session.pause(&stop)? {
-                continue;
-            }
-            return Ok(0);
-        }
-        let mut limits = Vec::new();
-        let mut due = None;
-        for row in &limited {
-            let run = runs
-                .iter()
-                .find(|run| run.id == row.run)
-                .ok_or_else(|| Failure::Input(format!("{} is not in the queue", row.run)))?;
-            match session.model_limit(run, &row.arm)? {
-                Some(stop) => limits.push(format!("{}/{}: {stop}", run.id, row.attempt)),
-                None if due.is_none() => due = Some((run, row)),
-                None => {}
-            }
-        }
-        if let Some((run, row)) = due {
-            fits(queue, &runs, run, &row.arm)?;
-            let arguments = replacement(session, run, &row.attempt, Verdict::ModelLimit)?;
-            let (attempt, filed) = launch(session, run, "replace", &arguments)?;
-            launched += 1;
-            if let Some(stop) = after_launch(run, &attempt, &filed, "the replacement")?
-                && !session.pause(&stop)?
-            {
-                return Ok(0);
-            }
-            continue;
-        }
-        let mut open = Vec::new();
-        for (run, key) in pending {
-            let arm = get(&run_cell::parse_key(&key)?, "arm").py_str();
-            match session.model_limit(run, &arm)? {
-                Some(stop) => limits.push(format!("{}: {stop}", run.id)),
-                None => open.push((run, key, arm)),
-            }
-        }
-        if open.is_empty() {
-            if session.pause(&limits.join("; "))? {
-                continue;
-            }
-            return Ok(0);
-        }
-        // Every run files one valid review before any run goes on to its second.
-        let (run, key, arm) = open
-            .iter()
-            .find(|(run, _, _)| !run.filed.values().any(is_valid))
-            .unwrap_or(&open[0]);
-        fits(queue, &runs, run, arm)?;
-        let note = session.quota_note();
-        let (attempt, filed) = launch(
-            session,
-            run,
-            "next",
-            &strings(&["--cell", key, "--quota", &note]),
-        )?;
-        launched += 1;
-        if let Some(stop) = after_launch(run, &attempt, &filed, "the review")?
-            && !session.pause(&stop)?
-        {
-            return Ok(0);
+    let runs = queue.runs()?;
+    session.launcher = verify(queue, &runs, true, effects)?;
+    if workers > 1 && first_launch {
+        check_workers(session, &runs)?;
+    }
+    let assessed = assess(queue, &session.launcher, true, effects, active)?;
+    let (limited, waits, stopped) = launch_standing(assessed.failed);
+    if !assessed.blocked.is_empty() || !waits.is_empty() {
+        return Err(Failure::Blocked([assessed.blocked, waits].concat()));
+    }
+    let runs = assessed.runs;
+    let mut pending = Vec::new();
+    for run in &runs {
+        if let Some(key) = next_cell(run, &stopped)? {
+            pending.push((run, key));
         }
     }
-    Ok(0)
+    if limited.is_empty() && pending.is_empty() {
+        if !active.is_empty() {
+            return Ok(Next::Wait);
+        }
+        let status = runs
+            .iter()
+            .map(|run| run_cell::status(run).map_err(Failure::from))
+            .collect::<Q<Vec<Value>>>()?;
+        emit(
+            queue,
+            vec![
+                ("completed", Value::Bool(true)),
+                ("stopped_arms", stopped_value(&stopped)),
+                ("status", Value::Array(status)),
+            ],
+        )?;
+        return Ok(Next::Completed);
+    }
+    if let Some(stop) = session.quota()? {
+        return Ok(Next::Stop(stop));
+    }
+    let running = |run: &Run| active.iter().filter(|held| held.run_id == run.id).count() as u64;
+    let free = |run: &Run| workers == 1 || running(run) < capacity(run);
+    let mut limits = Vec::new();
+    let mut due = None;
+    for row in &limited {
+        let run = runs
+            .iter()
+            .find(|run| run.id == row.run)
+            .ok_or_else(|| Failure::Input(format!("{} is not in the queue", row.run)))?;
+        match session.model_limit(run, &row.arm)? {
+            Some(stop) => limits.push(format!("{}/{}: {stop}", run.id, row.attempt)),
+            None if due.is_none() && free(run) => due = Some((run, row)),
+            None => {}
+        }
+    }
+    if let Some((run, row)) = due {
+        fits(queue, &runs, run, &row.arm)?;
+        let arguments = replacement(session, run, &row.attempt, Verdict::ModelLimit, workers > 1)?;
+        return spawn(session, run, "replace", &arguments, "the replacement")
+            .map(Box::new)
+            .map(Next::Started);
+    }
+    let mut open = Vec::new();
+    for (run, key) in pending {
+        let arm = get(&run_cell::parse_key(&key)?, "arm").py_str();
+        match session.model_limit(run, &arm)? {
+            Some(stop) => limits.push(format!("{}: {stop}", run.id)),
+            None => open.push((run, key, arm)),
+        }
+    }
+    if open.is_empty() {
+        return Ok(if limits.is_empty() {
+            Next::Wait
+        } else {
+            Next::Stop(limits.join("; "))
+        });
+    }
+    open.retain(|(run, _, _)| free(run));
+
+    let first = |run: &Run| !run.filed.values().any(is_valid);
+    let Some((run, key, arm)) = open
+        .iter()
+        .find(|(run, _, _)| first(run) && running(run) == 0)
+        .or_else(|| open.iter().find(|(run, _, _)| first(run)))
+        .or_else(|| open.first())
+    else {
+        return Ok(Next::Wait);
+    };
+    fits(queue, &runs, run, arm)?;
+    let note = session.quota_note();
+    if workers > 1 {
+        run_cell::choose(run, &run_cell::Choice::Cell(key.clone()), None)?;
+    }
+    spawn(
+        session,
+        run,
+        "next",
+        &strings(&["--cell", key, "--quota", &note]),
+        "the review",
+    )
+    .map(Box::new)
+    .map(Next::Started)
+}
+
+/// The first failure, with the reasons of any later blocked one.
+fn joined(first: Option<Failure>, next: Failure) -> Failure {
+    match (first, next) {
+        (Some(Failure::Blocked(mut reasons)), Failure::Blocked(more)) => {
+            reasons.extend(more);
+            Failure::Blocked(reasons)
+        }
+        (Some(first), _) => first,
+        (None, next) => next,
+    }
+}
+
+/// Launch cells, up to `workers` at once, until every run is done or something stops the queue. A stop or a failure
+/// starts nothing more, and the queue reports it once every child it started has ended and been settled.
+fn run_queue(session: &mut Session<'_, '_>, count: Option<u64>, workers: u64) -> Q<u8> {
+    let effects = session.effects;
+    if workers == 0 {
+        return input("workers must be positive".to_string());
+    }
+    if workers > 3 {
+        eprintln!(
+            "queue: on a 15 GiB host use at most 2 or 3 workers to avoid contention and irreversible skill timeouts"
+        );
+    }
+    let mut launched = 0;
+    let mut active: Vec<Launched> = Vec::new();
+    let mut failure: Option<Failure> = None;
+    let mut stop: Option<String> = None;
+    loop {
+        let mut index = 0;
+        while index < active.len() {
+            let status = match active[index].child.try_wait() {
+                Ok(Some(status)) => status,
+                Ok(None) => {
+                    index += 1;
+                    continue;
+                }
+                Err(error) => {
+                    let mut held = active.remove(index);
+                    let _ = held.child.wait();
+                    failure = Some(joined(
+                        failure.take(),
+                        Failure::Input(format!("cannot wait for {}: {error}", held.launch_id)),
+                    ));
+                    continue;
+                }
+            };
+            let held = active.remove(index);
+            let what = held.what;
+            let (dir, work) = (held.dir.clone(), held.work.clone());
+            let settled =
+                ended(session, held, status, workers == 1, &active).and_then(|(attempt, filed)| {
+                    after_launch(&Run::open(&dir, &work)?, &attempt, &filed, what)
+                });
+            match settled {
+                Ok(None) => {}
+                Ok(Some(reason)) => {
+                    stop.get_or_insert(reason);
+                }
+                Err(next) => failure = Some(joined(failure.take(), next)),
+            }
+        }
+        let counted = count.is_some_and(|count| launched >= count);
+        if failure.is_some() || stop.is_some() || counted || active.len() as u64 >= workers {
+            if !active.is_empty() {
+                if let Err(error) = session.tick() {
+                    failure.get_or_insert(error);
+                }
+                (effects.sleep)(effects.poll_seconds);
+                continue;
+            }
+            if let Some(failure) = failure {
+                return Err(failure);
+            }
+            match stop.take() {
+                Some(reason) if session.pause(&reason)? => continue,
+                _ => return Ok(0),
+            }
+        }
+        let next = match decide(session, &active, workers, launched == 0) {
+            Ok(next) => next,
+            Err(next) if !active.is_empty() => {
+                failure = Some(joined(failure.take(), next));
+                continue;
+            }
+            Err(next) => return Err(next),
+        };
+        match next {
+            Next::Completed => return Ok(0),
+            Next::Wait => {
+                if let Err(error) = session.tick() {
+                    failure.get_or_insert(error);
+                }
+                (effects.sleep)(effects.poll_seconds);
+            }
+            Next::Stop(reason) => stop = Some(reason),
+            Next::Started(held) => {
+                let mut held = *held;
+                launched += 1;
+                if workers > 1
+                    && let Err(next) = claim_of(session, &mut held)
+                {
+                    failure = Some(next);
+                }
+                active.push(held);
+            }
+        }
+    }
+}
+
+/// Wait until `held` has claimed its attempt or ended, so that the next decision sees the claim.
+fn claim_of(session: &mut Session<'_, '_>, held: &mut Launched) -> Q<()> {
+    loop {
+        if let Some(attempt) = claimed_by(
+            &Run::open(&held.dir, &held.work)?,
+            &held.before,
+            &held.marker,
+        ) {
+            held.attempt = Some(attempt);
+            return Ok(());
+        }
+        match held.child.try_wait() {
+            Ok(Some(_)) => return Ok(()),
+            Ok(None) => {
+                session.tick()?;
+                (session.effects.sleep)(session.effects.poll_seconds);
+            }
+            Err(error) => return input(format!("cannot wait for {}: {error}", held.launch_id)),
+        }
+    }
 }
 
 fn replace(session: &mut Session<'_, '_>, run_id: &str, attempt: &str) -> Q<u8> {
     let queue = session.queue;
     let effects = session.effects;
     session.launcher = verify(queue, &queue.runs()?, true, effects)?;
-    let assessed = assess(queue, &session.launcher, true, effects)?;
+    let assessed = assess(queue, &session.launcher, true, effects, &[])?;
     let runs = assessed.runs;
     let Some(run) = runs.iter().find(|run| run.id == run_id) else {
         return input(format!("{run_id} is not a run of queue {}", queue.id));
@@ -3434,7 +3742,7 @@ fn replace(session: &mut Session<'_, '_>, run_id: &str, attempt: &str) -> Q<u8> 
         return blocked(stop);
     }
     fits(queue, &runs, run, &arm)?;
-    let arguments = replacement(session, run, attempt, kind)?;
+    let arguments = replacement(session, run, attempt, kind, false)?;
     let (replacement, filed) = launch(session, run, "replace", &arguments)?;
     if let Some(stop) = after_launch(run, &replacement, &filed, "the replacement")? {
         emit(queue, vec![("stopped", text(&stop))])?;
@@ -3643,7 +3951,7 @@ fn acknowledge(queue: &Queue, name: &str, note: Option<&str>) -> Q<()> {
 fn check(queue: &Queue, effects: &Effects<'_>) -> Q<Outcome> {
     let _lock = serial(queue)?;
     let launcher = verify(queue, &queue.runs()?, false, effects)?;
-    let assessed = assess(queue, &launcher, false, effects)?;
+    let assessed = assess(queue, &launcher, false, effects, &[])?;
     let (limited, waits, stopped) = launch_standing(assessed.failed);
     let mut blocked = [assessed.blocked, waits].concat();
     if blocked.is_empty() {
@@ -3704,7 +4012,13 @@ fn check(queue: &Queue, effects: &Effects<'_>) -> Q<Outcome> {
     })
 }
 
-fn detach(queue: &Queue, count: Option<u64>, wait: bool, effects: &Effects<'_>) -> Q<Outcome> {
+fn detach(
+    queue: &Queue,
+    count: Option<u64>,
+    wait: bool,
+    workers: u64,
+    effects: &Effects<'_>,
+) -> Q<Outcome> {
     if let Some(problem) = volatile(&queue.state, &effects.proc_root) {
         return blocked(format!(
             "the state directory is not persistent storage: {problem}"
@@ -3729,6 +4043,9 @@ fn detach(queue: &Queue, count: Option<u64>, wait: bool, effects: &Effects<'_>) 
     }
     if wait {
         command.push("--wait-for-reset".to_string());
+    }
+    if workers > 1 {
+        command.extend(["--workers".to_string(), workers.to_string()]);
     }
     let output = OpenOptions::new()
         .write(true)
@@ -3804,7 +4121,7 @@ fn controlled(
 fn recover(session: &mut Session<'_, '_>) -> Q<u8> {
     let queue = session.queue;
     session.launcher = verify(queue, &queue.runs()?, true, session.effects)?;
-    let assessed = assess(queue, &session.launcher, true, session.effects)?;
+    let assessed = assess(queue, &session.launcher, true, session.effects, &[])?;
     let (waits, stopped) = standing(&assessed.failed);
     emit(
         queue,
@@ -3825,6 +4142,7 @@ pub enum Action {
         count: Option<u64>,
         detach: bool,
         wait: bool,
+        workers: u64,
     },
     Status {
         snapshot: bool,
@@ -3865,14 +4183,16 @@ pub fn command(queue: &Path, action: Action, effects: &Effects<'_>) -> Result<Ou
             count,
             detach: true,
             wait,
-        } => detach(&queue, count, wait, effects),
+            workers,
+        } => detach(&queue, count, wait, workers, effects),
         Action::Run {
             count,
             detach: false,
             wait,
+            workers,
         } => controlled(&queue, "run", effects, |session| {
             session.wait = wait || queue.wait_on_quota;
-            run_queue(session, count)
+            run_queue(session, count, workers)
         }),
         Action::Recover => controlled(&queue, "recover", effects, recover),
         Action::Replace { run, attempt } => controlled(&queue, "replace", effects, |session| {
