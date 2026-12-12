@@ -1792,21 +1792,11 @@ pub fn validate_documents(
     )?;
     let mut families = Dict::default();
     let mut pre_existing = Dict::default();
+    let mut admissions = Vec::new();
     let every: Vec<Value> = decisions.values().cloned().collect();
     for decision in decisions.values() {
         let dimension = item(decision, "dimension")?;
-        let admission = is(dimension, "pre-existing-admission");
-        if admission {
-            require(
-                is(get_or(decision, "settled_by", &s("owner"))?, "owner"),
-                "pre-existing-problem admission stays with the owner: policy v3 filing for pre-existing-admission is not enforced yet",
-            )?;
-        }
-        let faults = if admission {
-            Vec::new()
-        } else {
-            delegation::decision_faults(&root.repo, decision, &every)?
-        };
+        let faults = delegation::decision_faults(&root.repo, decision, &every)?;
         require(
             faults.is_empty(),
             faults_message(item(decision, "id")?, &faults),
@@ -1925,13 +1915,7 @@ pub fn validate_documents(
                         && is(item(decision, "outcome")?, "eligible"),
                     format!("{}: unapproved family", identifier.py_str()),
                 )?;
-                require(
-                    !is(get(decision, "settled_by")?, "agents"),
-                    format!(
-                        "{}: adding a problem stays with the owner",
-                        identifier.py_str()
-                    ),
-                )?;
+                admissions.push(item(decision, "id")?);
             } else if !none(item(eligibility, "adjudication")?) {
                 let decision = applicable_decision(
                     item(eligibility, "adjudication")?,
@@ -1995,6 +1979,7 @@ pub fn validate_documents(
                 ),
             )?;
             require_impact(problem, &decisions, target, problem_revision, true)?;
+            admissions.push(item(decision, "id")?);
         }
         let control = item(reference, "control")?;
         let status = item(control, "status")?;
@@ -2034,9 +2019,24 @@ pub fn validate_documents(
         "ordinary and pre-existing problem IDs overlap",
     )?;
     for decision in decisions.values() {
-        if is(get(decision, "settled_by")?, "agents") && is(item(decision, "outcome")?, "eligible")
-        {
+        if !is(get(decision, "settled_by")?, "agents") {
+            continue;
+        }
+        if pyvalue::one_of(item(decision, "outcome")?, &["eligible", "admitted"]) {
             let settlement = read_json(&root.resolve_pin(item(decision, "settlement")?)?)?;
+            let id = item(decision, "id")?;
+            let adds_problem =
+                pyvalue::one_of(item(&settlement, "outcome")?, &["problem", "admitted"]);
+            require(
+                adds_problem == admissions.iter().any(|known| eq(known, id)),
+                format!(
+                    "{}: only a ratified admission may add its problem to the current references",
+                    id.py_str()
+                ),
+            )?;
+            if adds_problem {
+                continue;
+            }
             let named = families
                 .get(get(&settlement, "same_fault_as")?)?
                 .cloned()
@@ -2121,7 +2121,11 @@ pub fn validate_documents(
             {
                 let settlement = read_json(&root.resolve_pin(item(decision, "settlement")?)?)?;
                 require(
-                    eq(family_id, item(&settlement, "same_fault_as")?),
+                    if is(item(&settlement, "outcome")?, "problem") {
+                        eq(family_id, item(decision, "subject")?)
+                    } else {
+                        eq(family_id, item(&settlement, "same_fault_as")?)
+                    },
                     format!("{claim_id}: duplicate names another problem"),
                 )?;
             }
@@ -2246,11 +2250,7 @@ pub fn validate_documents(
                 "a credit ruling on a pre-existing problem stays with the owner",
             )?;
         }
-        let faults = if has_problem {
-            Vec::new()
-        } else {
-            delegation::filing_faults(&root.repo, ruling, delegation::Filed::Credit)?
-        };
+        let faults = delegation::filing_faults(&root.repo, ruling, delegation::Filed::Credit)?;
         require(
             faults.is_empty(),
             faults_message(item(ruling, "id")?, &faults),

@@ -1,5 +1,5 @@
 //! Policy v4, settlement with a veto digest (ADR-0009): the policy file, its two tiers and how a decided pair counts
-//! under them. Only `ruling replay` reads it; nothing routes or files a settlement under it.
+//! under them. Live routing also requires the exact adopted policy and receipt.
 
 use super::v3::{self, Bar, Gate, refused, whole};
 use crate::pyjson::Value;
@@ -318,6 +318,16 @@ pub fn count(
     if v3::settled_by_agents(pair)? && summary::successors(repo, position, pairs)?.is_empty() {
         return Ok(Counted::Unread);
     }
+    choose(repo, policy, before, gates, decisions)
+}
+
+pub(super) fn choose(
+    repo: &Repo,
+    policy: &Policy,
+    before: &Value,
+    gates: &Gates,
+    decisions: Vec<Value>,
+) -> Py<Counted> {
     let mut reasons = Vec::new();
     if !summary::eligible(before)? {
         reasons.push(UNCOUNTED.to_string());

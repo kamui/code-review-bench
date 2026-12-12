@@ -956,7 +956,7 @@ fn an_opening_that_pins_a_policy_outside_its_canonical_path_sends_everything_to_
     open_under(&root, copy, &[]);
     assert_eq!(
         reasons(&root.route(BEFORE, &[]))[0],
-        "the round opening's `policy` must pin bench/grading/delegation.v2.json or bench/grading/delegation.v3.json"
+        "the round opening's `policy` must pin bench/grading/delegation.v2.json, bench/grading/delegation.v3.json or bench/grading/delegation.v4.json"
     );
     root.write(
         AFTER,
@@ -1151,4 +1151,292 @@ fn a_candidate_without_its_filing_shape_asks() {
         open(&root);
         assert_eq!(reasons(&root.route(BEFORE, &[])), [shape], "{filing}");
     }
+}
+
+const V4: &str = "bench/grading/delegation.v4.json";
+const V4_RECEIPT: &str = "bench/grading/rulings/delegation.v4.md";
+const TRACE: &str = "docs/research/current-2026-02-01/cases/case-1/proof.md";
+const RATIFICATION: &str = "docs/research/current-2026-02-01/ratification.json";
+const DIGEST: &str = "docs/research/current-2026-02-01/digest.json";
+
+fn ratification_pin(root: &Root) -> Value {
+    let pin = root.pin(RATIFICATION);
+    root.edit(&format!("{CURRENT}/round.json"), |sheet| {
+        sheet.insert("ratification".into(), pin.clone());
+    });
+    pin
+}
+
+fn v4_filing(name: &str, kind: &str, outcome: &str, tier: &str) -> (Root, Value) {
+    let root = fixture(name, kind, outcome);
+    let revision = format!(
+        r#"{{"head":"{commit}","base_sha":"{commit}","packet_sha256":"{digest}","diff_manifest_sha256":"{digest}"}}"#,
+        commit = "a".repeat(40),
+        digest = "b".repeat(64),
+    );
+    for path in [V4, V4_RECEIPT] {
+        root.write(
+            path,
+            &std::fs::read_to_string(repository().join(path)).unwrap(),
+        );
+    }
+    if tier == "panel" {
+        for n in 1..=15 {
+            edit_earned(&root, n, disagree);
+        }
+        root.edit(BEFORE, disagree);
+    }
+    let filed = if outcome == "problem" {
+        "eligible"
+    } else {
+        outcome
+    };
+    let dimension = if kind == "candidate" {
+        "eligibility"
+    } else {
+        kind
+    };
+    open_under(&root, V4, &[]);
+    let opening = format!("{ROUND}/opening.json");
+    root.edit(&opening, |row| {
+        row.insert("seed".into(), text("round"));
+        row.insert(
+            "rulings".into(),
+            json(r#"["case-1","case-2","case-3","case-4","case-5","case-6"]"#),
+        );
+    });
+    root.edit(&format!("{CURRENT}/round.json"), |row| {
+        row.insert("opening".into(), root.pin(&opening));
+    });
+    root.edit(BEFORE, |row| {
+        row.insert("round_opening".into(), root.pin(&opening));
+        row.insert(
+            "filing".into(),
+            json(&format!(r#"{{"revision":{revision},"subject":"S1"}}"#)),
+        );
+        if outcome == "problem" {
+            root.write(TRACE, "A call from the changed line fails.");
+            row.insert(
+                "proof".into(),
+                json(&format!(
+                    r#"{{"kind":"code-trace","source":{}}}"#,
+                    dumps(&root.pin(TRACE))
+                )),
+            );
+        }
+    });
+    root.write(AFTER, &dumps(&settled(&root, root.pin(V4), outcome)));
+    root.edit(AFTER, |row| {
+        row.insert("state".into(), text("provisional"));
+        row.insert("tier".into(), text(tier));
+    });
+    root.write("digest.md", "Read case-1");
+    root.write(
+        DIGEST,
+        &format!(
+            r#"{{"digest":{}, "read":["case-1"], "vetoes":[], "entries":[
+                {{"name":"case-1", "type":"{kind}", "target":"t-1", "before":{}, "after":{},
+                  "tier":"{tier}", "full":true, "outcome":"{outcome}"}}]}}"#,
+            dumps(&root.pin("digest.md")),
+            dumps(&root.pin(BEFORE)),
+            dumps(&root.pin(AFTER)),
+        ),
+    );
+    root.write(
+        RATIFICATION,
+        &format!(
+            r#"{{"round":"current", "answer":"I ratify the round.", "policy":{}, "digest":{}, "settled":[{}]}}"#,
+            dumps(&root.pin(V4)),
+            dumps(&root.pin(DIGEST)),
+            dumps(&root.pin(AFTER)),
+        ),
+    );
+    let policy = json(&root.read(V4));
+    let scope = policy.as_object().unwrap().get("adoption_scope").unwrap();
+    let decision = json(&format!(
+        r#"{{"id":"AD-S1", "target":"t-1", "revision":{revision}, "subject":"S1", "dimension":"{dimension}",
+            "status":"approved", "authority":"human", "outcome":"{filed}", "settled_by":"agents",
+            "boundary":null, "independent_checks":[], "evidence":[],
+            "settlement":{}, "state":"ratified", "ratification":{}, "receipt":{}, "receipt_scope":{},
+            "reason":"Settled by agents under policy v4 ({tier})."}}"#,
+        dumps(&root.pin(AFTER)),
+        dumps(&ratification_pin(&root)),
+        dumps(&root.pin(V4_RECEIPT)),
+        dumps(scope)
+    ));
+    (root, decision)
+}
+
+#[test]
+fn only_a_ratified_problem_enters_the_current_reference() {
+    use bench_tools::current_grading::{Documents, Root, validate_documents};
+
+    let (root, mut decision) = v4_filing("v4-reference", "candidate", "problem", "new-problem");
+    let current = Root::new(root.path().as_os_str().as_encoded_bytes()).unwrap();
+    let revision = dumps(decision.as_object().unwrap().get("revision").unwrap());
+    let selected = json(&format!(
+        r#"{{"tasks":[{{"id":"t-1","revision":{revision}}}]}}"#
+    ));
+    let family = format!(
+        r#"{{"id":"S1", "title":"Missing check", "obligation":"Fail on bad input", "trigger":"Bad input",
+            "mechanism":"Check omitted", "grouping_reason":"One check", "evidence":[{}],
+            "eligibility":{{"state":"approved","reason":"Ratified","adjudication":"AD-S1"}},
+            "impact":{{"band":"unknown","reason":"Pending","adjudication":null}}}}"#,
+        dumps(&root.pin(TRACE))
+    );
+    let check = |decision: &Value, families: &str| {
+        let reference = json(&format!(
+            r#"{{"schema_version":1, "targets":[{{"target":"t-1", "revision":{revision}, "families":[{families}],
+                "control":{{"status":"unaudited","reason":"Pending","adjudication":null,"evidence":[]}}}}]}}"#
+        ));
+        let adjudication = json(&format!(
+            r#"{{"schema_version":1, "decisions":[{}]}}"#,
+            dumps(decision)
+        ));
+        let documents = Documents {
+            kinds: vec![
+                ("reference", reference),
+                ("adjudication", adjudication),
+                ("claim", json(r#"{"schema_version":1,"claims":[]}"#)),
+                ("credit", json(r#"{"schema_version":1,"rulings":[]}"#)),
+                ("candidate", json(r#"{"schema_version":1,"candidates":[]}"#)),
+                ("grade", json(r#"{"schema_version":1,"batches":[]}"#)),
+            ],
+            remedy_policy: None,
+            redacted: Vec::new(),
+        };
+        validate_documents(&current, &documents, &selected, false)
+    };
+    check(&decision, &family).unwrap();
+    assert!(check(&decision, "").is_err());
+    if let Value::Object(row) = &mut decision {
+        row.insert("state".into(), text("provisional"));
+    }
+    assert!(check(&decision, &family).is_err());
+}
+
+#[test]
+fn v4_admissions_need_an_exact_current_filing() {
+    for (kind, outcome, tier) in [
+        ("candidate", "problem", "new-problem"),
+        ("pre-existing-admission", "admitted", "unanimous"),
+        ("pre-existing-admission", "not-admitted", "unanimous"),
+    ] {
+        let (root, decision) = v4_filing("v4-admission", kind, outcome, tier);
+        let faults =
+            |decision: &Value| delegation::decision_faults(&root.repo(), decision, &[]).unwrap();
+        assert_eq!(faults(&decision), Vec::<String>::new(), "{outcome}");
+        for (field, wrong) in [
+            ("state", text("provisional")),
+            ("ratification", Value::Null),
+            ("reason", text("Settled by agents under policy v4 (panel).")),
+            ("target", text("t-2")),
+            ("revision", json(r#"{"head":"h2"}"#)),
+            ("subject", text("S2")),
+            ("outcome", text("refuted")),
+            ("authority", text("automation")),
+            ("status", text("pending")),
+            ("receipt", root.pin(RECEIPT)),
+            ("dimension", text("control")),
+        ] {
+            let mut changed = decision.clone();
+            if let Value::Object(row) = &mut changed {
+                row.insert(field.into(), wrong);
+            }
+            assert!(!faults(&changed).is_empty(), "{outcome} accepted {field}");
+        }
+        if outcome == "problem" {
+            root.write(TRACE, "Changed trace");
+            assert!(
+                delegation::decision_faults(&root.repo(), &decision, &[]).is_err()
+                    || !faults(&decision).is_empty()
+            );
+        }
+    }
+}
+
+#[test]
+fn a_v4_panel_settlement_must_be_read_in_full() {
+    let (root, mut decision) = v4_filing("v4-panel", "candidate", "refuted", "panel");
+    let faults =
+        |decision: &Value| delegation::decision_faults(&root.repo(), decision, &[]).unwrap();
+    assert_eq!(faults(&decision), Vec::<String>::new());
+    root.edit(DIGEST, |row| {
+        row.insert("read".into(), json("[]"));
+    });
+    root.edit(RATIFICATION, |row| {
+        row.insert("digest".into(), root.pin(DIGEST));
+    });
+    if let Value::Object(row) = &mut decision {
+        row.insert("ratification".into(), ratification_pin(&root));
+    }
+    assert_ne!(faults(&decision), [] as [String; 0]);
+}
+
+#[test]
+fn v4_rejects_a_changed_or_unrelated_ratification_and_a_veto() {
+    let (root, mut decision) = v4_filing("v4-approval", "candidate", "refuted", "unanimous");
+    let faults =
+        |decision: &Value| delegation::decision_faults(&root.repo(), decision, &[]).unwrap();
+    assert_eq!(faults(&decision), Vec::<String>::new());
+    let original = root.read(RATIFICATION);
+    for (field, wrong) in [
+        ("round", text("earned")),
+        ("policy", root.pin("bench/grading/delegation.v2.json")),
+        ("digest", Value::Null),
+        ("settled", json("[]")),
+        ("answer", text(" ")),
+    ] {
+        root.write(RATIFICATION, &original);
+        root.edit(RATIFICATION, |row| {
+            row.insert(field.into(), wrong);
+        });
+        if let Value::Object(row) = &mut decision {
+            row.insert("ratification".into(), ratification_pin(&root));
+        }
+        assert!(!faults(&decision).is_empty(), "accepted {field}");
+    }
+    root.write(RATIFICATION, &original);
+    assert_ne!(faults(&decision), [] as [String; 0]);
+    root.write(
+        "veto.json",
+        &format!(r#"{{"settlement":{}}}"#, dumps(&root.pin(AFTER))),
+    );
+    root.edit(DIGEST, |row| {
+        row.insert("vetoes".into(), Value::Array(vec![root.pin("veto.json")]));
+    });
+    root.edit(RATIFICATION, |row| {
+        row.insert("digest".into(), root.pin(DIGEST));
+    });
+    if let Value::Object(row) = &mut decision {
+        row.insert("ratification".into(), ratification_pin(&root));
+    }
+    assert_ne!(faults(&decision), [] as [String; 0]);
+}
+
+#[test]
+fn live_v4_routes_panel_exceptions_and_withholds_audit_answers() {
+    let (root, _) = v4_filing("v4-live-route", "candidate", "refuted", "panel");
+    std::fs::remove_file(root.path().join(AFTER)).unwrap();
+    let routed = root.route(BEFORE, &[]);
+    assert!(
+        routed.starts_with("SETTLE_EXCEPTION under policy v4, panel"),
+        "{routed}"
+    );
+    let opening = format!("{ROUND}/opening.json");
+    root.edit(&opening, |o| {
+        o.insert("rulings".into(), json(r#"["case-1"]"#));
+    });
+    root.edit(&format!("{CURRENT}/round.json"), |sheet| {
+        sheet.insert("opening".into(), root.pin(&opening));
+    });
+    root.edit(BEFORE, |r| {
+        r.insert("round_opening".into(), root.pin(&opening));
+    });
+    let question = root.route(BEFORE, &[]);
+    assert!(
+        question.starts_with("ASK\n") && question.contains("blind audit"),
+        "{question}"
+    );
+    assert!(!question.contains("minor-defect"), "{question}");
 }

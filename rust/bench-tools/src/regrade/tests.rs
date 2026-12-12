@@ -1951,3 +1951,34 @@ fn a_short_sign_in_wait_stops_at_the_deadline_even_if_renewed() {
     assert_eq!(bench.reservations(), [] as [PathBuf; 0]);
     assert_eq!(bench.dispatched(), [] as [String; 0]);
 }
+
+#[test]
+fn mixed_provisioning_uses_one_ledger_and_checks_only_the_selected_replacements() {
+    let bench = Bench::new(&["t1", "t2"], CLAUDE);
+    bench.replace_cache(None);
+    let path = bench.root.join("authorization.json");
+    let mut auth = read_json(&path).unwrap();
+    let Value::Object(fields) = &mut auth else {
+        unreachable!()
+    };
+    fields.insert("plainCacheTargets".into(), json(r#"["t3"]"#));
+    write(&path, &dumps(&auth));
+    assert!(bench.run().unwrap_err().contains("unknown or repeated"));
+    let Value::Object(fields) = &mut auth else {
+        unreachable!()
+    };
+    fields.insert("plainCacheTargets".into(), json(r#"["t2"]"#));
+    write(&path, &dumps(&auth));
+    assert_eq!(bench.run(), Ok(0));
+    for step in ["preflight", "prepare"] {
+        let calls = bench.fake.calls(step);
+        assert_eq!(calls.len(), 2);
+        for call in calls {
+            assert_eq!(
+                call.iter().any(|arg| arg == "--cache-replacements"),
+                argument(&call, "--target") == "t1"
+            );
+        }
+    }
+    assert_eq!(bench.reservations().len(), 2);
+}

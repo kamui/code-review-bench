@@ -161,26 +161,9 @@ echo '{"spentUpperUsd":0.25,"complete":true,"result":'"$result"'}'"#,
 
 #[test]
 fn unattended_pipeline() -> R<()> {
-    if std::env::var_os("PIPELINE_TEST_CHILD").is_none() {
-        let tmp = std::env::temp_dir().join(clean_context::uuid4()?);
-        io(fs::create_dir(&tmp))?;
-        let status = io(Process::new(io(std::env::current_exe())?)
-            .current_dir(&tmp)
-            .env("PIPELINE_TEST_CHILD", "1")
-            .env("TMPDIR", &tmp)
-            .env("PATH", format!("{}:/usr/bin:/bin", shown(&tmp)))
-            .args([
-                "--exact",
-                "grade_pipeline::tests::unattended_pipeline",
-                "--nocapture",
-            ])
-            .status())?;
-        io(fs::remove_dir_all(tmp))?;
-        assert!(status.success());
+    if !isolated("unattended_pipeline")? {
         return Ok(());
     }
-    assert_eq!(io(std::env::current_dir())?, std::env::temp_dir());
-    assert!(io(fs::read_dir("."))?.next().is_none());
     let auth = fixture()?;
     let dir = PathBuf::from(".local/test");
     let authorization = PathBuf::from("approved.json");
@@ -299,5 +282,199 @@ fn unattended_pipeline() -> R<()> {
     );
     resume()?;
     assert_eq!(read(Path::new("calls"))?, calls);
+    Ok(())
+}
+
+fn isolated(test: &str) -> R<bool> {
+    if std::env::var_os("PIPELINE_TEST_CHILD").is_none() {
+        let tmp = std::env::temp_dir().join(clean_context::uuid4()?);
+        io(fs::create_dir(&tmp))?;
+        let status = io(Process::new(io(std::env::current_exe())?)
+            .current_dir(&tmp)
+            .env("PIPELINE_TEST_CHILD", "1")
+            .env("TMPDIR", &tmp)
+            .env("PATH", format!("{}:/usr/bin:/bin", shown(&tmp)))
+            .args([
+                "--exact",
+                &format!("grade_pipeline::tests::{test}"),
+                "--nocapture",
+            ])
+            .status())?;
+        io(fs::remove_dir_all(tmp))?;
+        assert!(status.success());
+        return Ok(false);
+    }
+    assert_eq!(io(std::env::current_dir())?, std::env::temp_dir());
+    assert!(io(fs::read_dir("."))?.next().is_none());
+    Ok(true)
+}
+
+#[test]
+fn v4_digest_veto_and_regrade() -> R<()> {
+    if !isolated("v4_digest_veto_and_regrade")? {
+        return Ok(());
+    }
+    let mut auth = fixture()?;
+    let root = Path::new("docs/research/fixture");
+    let names: BTreeSet<_> = (0..13).map(|i| format!("case-{i:02}")).collect();
+    let blind = live::audit_calls("seed", &names);
+    let mut ordinary = names.difference(&blind);
+    let first = ordinary.next().unwrap();
+    let second = ordinary.next().unwrap();
+    let owner = ordinary.next().unwrap();
+    let opening = root.join("opening.json");
+    save(
+        &opening,
+        &indented(&obj([
+            ("seed", s("seed")),
+            ("rulings", Value::Array(names.iter().map(s).collect())),
+        ])),
+    )?;
+    put(&mut auth, "opening", pin(&opening)?)?;
+    let mut pipeline = Pipeline {
+        dir: ".local/test".into(),
+        executable: io(Path::new("tools").canonicalize())?,
+        auth,
+        state: json(
+            r#"{"stage":"awaiting-ratification","spentUpperUsd":0,"pending":[],"batches":0}"#,
+        ),
+    };
+    for name in &names {
+        let path = root.join(format!("rulings/{name}.before.json"));
+        let case = root.join(format!("cases/{name}/case.md"));
+        save(&case, "Neutral case.")?;
+        let subject = if name == first { "one" } else { "two" };
+        let pick = if blind.contains(name) {
+            "secret-pick"
+        } else {
+            "problem"
+        };
+        let before = obj([
+            ("ruling", s(name)),
+            ("case", pin(&case)?),
+            ("round_opening", pin(&opening)?),
+            ("decision_type", s("candidate")),
+            ("target", s("task")),
+            ("filing", obj([("subject", s(subject))])),
+            (
+                "answers",
+                Value::Array(vec![obj([
+                    ("by", s("assessor")),
+                    ("outcome", s(pick)),
+                    ("rule_gap", s("needs evidence")),
+                ])]),
+            ),
+        ]);
+        save(&path, &indented(&before))?;
+        let mut row = obj([
+            ("name", s(name)),
+            ("type", s("candidate")),
+            ("target", s("task")),
+            ("before", pin(&path)?),
+            ("case", s(shown(&case))),
+            ("reason", s("rule")),
+            ("full", Value::Bool(false)),
+        ]);
+        if blind.contains(name) || name == owner {
+            put(
+                &mut row,
+                "tier",
+                s(if name == owner { "owner" } else { "blind" }),
+            )?;
+        } else {
+            let tier = if name == first {
+                "new-problem"
+            } else {
+                "unanimous"
+            };
+            let outcome = if name == first {
+                "problem"
+            } else {
+                "suggestion"
+            };
+            let after = path.with_file_name(format!("{name}.after.json"));
+            save(
+                &after,
+                &indented(&obj([
+                    ("before", pin(&path)?),
+                    ("ruling", s(name)),
+                    ("tier", s(tier)),
+                    ("outcome", s(outcome)),
+                    ("settled_by", s("agents")),
+                    ("state", s("provisional")),
+                ])),
+            )?;
+            put(&mut row, "after", pin(&after)?)?;
+            put(&mut row, "tier", s(tier))?;
+            put(&mut row, "full", Value::Bool(name == first))?;
+            put(&mut row, "outcome", s(outcome))?;
+        }
+        save(&root.join(format!("digest/{name}.json")), &indented(&row))?;
+    }
+    pipeline.digest_v4()?;
+    let original = read(&root.join("digest.md"))?;
+    assert!(!original.contains("secret-pick"));
+    assert!(original.contains("needs evidence"));
+    assert_eq!(
+        original
+            .split("## Blind audit calls")
+            .nth(1)
+            .unwrap()
+            .split("## Sample")
+            .next()
+            .unwrap()
+            .matches("- [")
+            .count(),
+        5
+    );
+    assert_eq!(
+        original
+            .split("## Sample")
+            .nth(1)
+            .unwrap()
+            .split("## Counts")
+            .next()
+            .unwrap()
+            .matches("- [")
+            .count(),
+        2
+    );
+    let after = root.join(format!("rulings/{first}.after.json"));
+    let frozen = pin(&after)?;
+    assert!(pipeline.veto(first, "problem", "unchanged").is_err());
+    assert!(pipeline.ratify("wrong", "yes").is_err());
+    save(Path::new("first"), "")?;
+    pipeline.veto(first, "refuted", "The \"trace\" is wrong.")?;
+    pipeline.veto(first, "refuted", "The \"trace\" is wrong.")?;
+    assert!(pipeline.veto(first, "suggestion", "different").is_err());
+    assert!(pin(&after)?.py_eq(&frozen));
+    let plan = read_json(&pipeline.dir.join(format!("veto-{first}/source.json")))?;
+    assert_eq!(list(&plan, "batches")?.len(), 1);
+    assert_eq!(text(&list(&plan, "batches")?[0], "target")?, "task");
+    let calls = read(Path::new("calls"))?;
+    assert_eq!(calls.matches("regrade run").count(), 1);
+    assert_eq!(calls.matches("grade invalidate").count(), 1);
+    assert!(calls.contains("current-grading check") && calls.contains("calibration check"));
+    let decisions = read_json(&Path::new(CURRENT).join("adjudications.json"))?;
+    let decision = &list(&decisions, "decisions")?[0];
+    assert_eq!(text(decision, "settled_by")?, "owner");
+    assert_eq!(text(decision, "outcome")?, "refuted");
+    assert!(read(&pipeline.veto_path(first)?)?.contains(text(decision, "receipt_scope")?));
+    pipeline.veto(second, "refuted", "The change is safe.")?;
+    let report = read(&root.join("digest.md"))?;
+    assert!(report.contains("candidate paused after 2 vetoes"));
+    assert_eq!(
+        list(&read_json(&root.join("digest.json"))?, "read")?.len(),
+        7
+    );
+    let hash = digest(&root.join("digest.json"))?;
+    assert!(pipeline.ratify(&hash, "yes").is_err());
+    assert!(!root.join("ratification.json").exists());
+    save(&root.join("digest.md"), "tampered")?;
+    assert!(
+        pipeline
+            .veto(second, "refuted", "The change is safe.")
+            .is_err()
+    );
     Ok(())
 }

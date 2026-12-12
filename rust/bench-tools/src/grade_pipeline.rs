@@ -1,7 +1,10 @@
 //! Orchestration only. The regrade and audit controllers own their reservations and attempts.
 mod adjudicate;
 mod audit;
+mod digest_v4;
 mod filing;
+mod review;
+use crate::delegation::live;
 
 use crate::pyjson::{Object, Value};
 use crate::regrade::{
@@ -36,6 +39,24 @@ pub enum Command {
         dir: PathBuf,
         #[arg(long)]
         authorization: PathBuf,
+    },
+    #[command(long_flag = "veto")]
+    Veto {
+        ruling: String,
+        #[arg(long)]
+        dir: PathBuf,
+        #[arg(long)]
+        outcome: String,
+        #[arg(long)]
+        reason: String,
+    },
+    Ratify {
+        #[arg(long)]
+        dir: PathBuf,
+        #[arg(long)]
+        digest: String,
+        #[arg(long)]
+        answer: String,
     },
     Status {
         #[arg(long)]
@@ -73,6 +94,7 @@ fn rows<'a>(v: &'a mut Value, k: &str) -> R<&'a mut Vec<Value>> {
     }
 }
 fn pin(p: &Path) -> R<Value> {
+    let p = p.strip_prefix(".").unwrap_or(p);
     Ok(obj([("path", s(shown(p))), ("sha256", s(digest(p)?))]))
 }
 fn read(p: &Path) -> R<String> {
@@ -157,23 +179,25 @@ fn validate(auth: &Value, dir: &Path) -> R<()> {
     if let Some(reference) = optional(auth, "audit") {
         checked(Path::new("."), reference)?;
     }
-    let parties = field(auth, "parties")?;
-    for role in ["research", "recommender", "inspector", "assessor"] {
-        let party = field(parties, role)?;
-        for k in ["family", "model", "effort"] {
-            let name = text(party, k)?;
-            if name.trim().is_empty() || name != name.trim() {
-                return Err(format!("invalid {role} {k}"));
+    if optional(auth, "parties").is_some() || optional(auth, "opening").is_none() {
+        let parties = field(auth, "parties")?;
+        for role in ["research", "recommender", "inspector", "assessor"] {
+            let party = field(parties, role)?;
+            for k in ["family", "model", "effort"] {
+                let name = text(party, k)?;
+                if name.trim().is_empty() || name != name.trim() {
+                    return Err(format!("invalid {role} {k}"));
+                }
+                if k != "effort"
+                    && matches!(role, "assessor" | "inspector")
+                    && name.eq_ignore_ascii_case(text(field(parties, "recommender")?, k)?)
+                {
+                    return Err("blind answers require a different model family".into());
+                }
             }
-            if k != "effort"
-                && matches!(role, "assessor" | "inspector")
-                && name.eq_ignore_ascii_case(text(field(parties, "recommender")?, k)?)
-            {
-                return Err("blind answers require a different model family".into());
-            }
+            checked(Path::new("."), field(party, "executor")?)?;
+            Usd::of(field(party, "maxBudgetUsd")?)?;
         }
-        checked(Path::new("."), field(party, "executor")?)?;
-        Usd::of(field(party, "maxBudgetUsd")?)?;
     }
     if let Some(runs) = optional(auth, "runs")
         && !runs.as_array().is_some_and(|rows| {
@@ -203,13 +227,15 @@ pub fn run(command: Command) -> R<()> {
     let executable = io(std::env::current_exe())?;
     let authorization = match &command {
         Command::Run { authorization, .. } => Some(authorization.clone()),
-        Command::Resume { dir } => Some(checked(
-            Path::new("."),
-            field(
-                &read_json(&dir.join("pipeline-state.json"))?,
-                "authorization",
-            )?,
-        )?),
+        Command::Resume { dir } | Command::Veto { dir, .. } | Command::Ratify { dir, .. } => {
+            Some(checked(
+                Path::new("."),
+                field(
+                    &read_json(&dir.join("pipeline-state.json"))?,
+                    "authorization",
+                )?,
+            )?)
+        }
         Command::Status { .. } => None,
     };
     if let Some(path) = authorization {
@@ -221,13 +247,15 @@ pub fn run(command: Command) -> R<()> {
     execute(command, executable)
 }
 fn execute(command: Command, executable: PathBuf) -> R<()> {
-    let (dir, start) = match command {
+    let (dir, start) = match &command {
         Command::Status { dir } => {
             print!("{}", read(&dir.join("pipeline-state.json"))?);
             return Ok(());
         }
-        Command::Run { dir, authorization } => (dir, Some(authorization)),
-        Command::Resume { dir } => (dir, None),
+        Command::Run { dir, authorization } => (dir.clone(), Some(authorization)),
+        Command::Resume { dir } | Command::Veto { dir, .. } | Command::Ratify { dir, .. } => {
+            (dir.clone(), None)
+        }
     };
     io(fs::create_dir_all(".cache"))?;
     let lock = io(fs::OpenOptions::new()
@@ -238,12 +266,12 @@ fn execute(command: Command, executable: PathBuf) -> R<()> {
         .map_err(|e| format!("another grading pipeline is active: {e}"))?;
     let path = dir.join("pipeline-state.json");
     let mut state = if let Some(auth) = start {
-        validate(&read_json(&auth)?, &dir)?;
+        validate(&read_json(auth)?, &dir)?;
         if dir.exists() && io(fs::read_dir(&dir))?.next().is_some() {
             return Err("use resume for an existing directory".into());
         }
         obj([
-            ("authorization", pin(&auth)?),
+            ("authorization", pin(auth)?),
             ("started", int(now())),
             ("wave", int(0)),
             ("completed", Value::Array(vec![])),
@@ -256,9 +284,7 @@ fn execute(command: Command, executable: PathBuf) -> R<()> {
     };
     let auth = read_json(&checked(Path::new("."), field(&state, "authorization")?)?)?;
     validate(&auth, &dir)?;
-    if list(&state, "completed")?.len() == STAGES.len() {
-        return Ok(());
-    }
+
     put(&mut state, "error", Value::Null)?;
     let mut pipeline = Pipeline {
         dir,
@@ -266,6 +292,20 @@ fn execute(command: Command, executable: PathBuf) -> R<()> {
         auth,
         state,
     };
+    pipeline.validate_round()?;
+    match command {
+        Command::Veto {
+            ruling,
+            outcome,
+            reason,
+            ..
+        } => return pipeline.veto(&ruling, &outcome, &reason),
+        Command::Ratify { digest, answer, .. } => return pipeline.ratify(&digest, &answer),
+        _ => {}
+    }
+    if list(&pipeline.state, "completed")?.len() == STAGES.len() {
+        return Ok(());
+    }
     if let Err(error) = pipeline.drive() {
         put(&mut pipeline.state, "error", s(&error))?;
         pipeline.checkpoint()?;
@@ -386,7 +426,7 @@ impl Pipeline {
                 "digest" => self.report()?,
                 _ => unreachable!(),
             }
-            if !list(&self.state, "pending")?.is_empty() {
+            if !self.v4() && !list(&self.state, "pending")?.is_empty() {
                 self.report()?;
                 if stage == "regrade-invalidated" {
                     let wave = self.count("wave")? + 1;
@@ -397,7 +437,12 @@ impl Pipeline {
             }
             rows(&mut self.state, "completed")?.push(s(stage));
             if stage == "digest" {
-                put(&mut self.state, "stage", s("complete"))?;
+                let end = if self.v4() {
+                    "awaiting-ratification"
+                } else {
+                    "complete"
+                };
+                put(&mut self.state, "stage", s(end))?;
             }
             self.checkpoint()?;
         }
@@ -417,7 +462,10 @@ impl Pipeline {
         )?;
         save(&self.dir.join(format!("{name}.md")), &card)
     }
-    fn report(&self) -> R<()> {
+    fn report(&mut self) -> R<()> {
+        if self.v4() {
+            return self.digest_v4();
+        }
         let pending = list(&self.state, "pending")?;
         let mut report = format!(
             "# Grading digest\n\n{} batches, upper spend ${}, {} seconds.\n\n{} pending owner decisions. See owner-inbox.md.\n",
@@ -468,7 +516,17 @@ impl Pipeline {
         report += "```\n";
         save(&self.dir.join("digest.md"), &report)
     }
+    fn approved_batch(&self, batch: &Value) -> R<bool> {
+        let target = field(batch, "target")?;
+        let run = field(batch, "run")?;
+        Ok(list(&self.auth, "targets")?.iter().any(|t| t.py_eq(target))
+            && (optional(&self.auth, "runs").is_none()
+                || list(&self.auth, "runs")?.iter().any(|r| r.py_eq(run))))
+    }
     fn queue(&mut self, name: &str, invalidated: bool) -> R<()> {
+        self.queue_for(name, invalidated, None)
+    }
+    fn queue_for(&mut self, name: &str, invalidated: bool, only: Option<&str>) -> R<()> {
         let dir = self.dir.join(name);
         io(fs::create_dir_all(&dir))?;
         let plan = dir.join("source.json");
@@ -485,15 +543,13 @@ impl Pipeline {
                 let allowed = targets
                     .iter()
                     .any(|t| optional(b, "target").is_some_and(|v| t.py_eq(v)));
-                if stale && !allowed {
+                if stale && (!allowed || only.is_some_and(|t| text(b, "target") != Ok(t))) {
                     return Err("stale batch outside the approved cohort".into());
                 }
-                let included = match optional(&self.auth, "runs") {
-                    None => true,
-                    Some(_) => list(&self.auth, "runs")?
-                        .iter()
-                        .any(|run| optional(b, "run").is_some_and(|v| v.py_eq(run))),
-                };
+                let included = self.approved_batch(b)?;
+                if stale && !included && self.v4() {
+                    return Err("stale batch outside the approved runs".into());
+                }
                 if allowed
                     && (stale || (!invalidated && included && text(b, "state")? == "missing"))
                 {
@@ -514,6 +570,39 @@ impl Pipeline {
                         text(b, "run").unwrap_or_default().to_owned(),
                         text(b, "target").unwrap_or_default().to_owned(),
                     ))
+                });
+            }
+            if !invalidated && let Some(reference) = optional(&self.auth, "initialPlan") {
+                let approved = read_json(&checked(Path::new("."), reference)?)?;
+                if !field(&source, "batches")?.py_eq(field(&approved, "batches")?) {
+                    return Err("initial batch fingerprints, order or selection changed".into());
+                }
+            }
+            if !invalidated && let Some(order) = optional(&self.auth, "batchOrder") {
+                let order = order.as_array().ok_or("invalid batchOrder")?;
+                let mut positions = std::collections::BTreeMap::new();
+                for (i, batch) in order.iter().enumerate() {
+                    if positions
+                        .insert(
+                            (
+                                text(batch, "run")?.to_owned(),
+                                text(batch, "target")?.to_owned(),
+                            ),
+                            i,
+                        )
+                        .is_some()
+                    {
+                        return Err("duplicate batch in batchOrder".into());
+                    }
+                }
+                if selected.iter().any(|batch| !positions.contains_key(batch)) {
+                    return Err("batchOrder omits selected batch".into());
+                }
+                rows(&mut source, "batches")?.sort_by_key(|b| {
+                    positions[&(
+                        text(b, "run").unwrap().to_owned(),
+                        text(b, "target").unwrap().to_owned(),
+                    )]
                 });
             }
             once(&plan, &indented(&source))?;
@@ -554,6 +643,13 @@ impl Pipeline {
             let file = dir.join("execution.json");
             once(&file, &indented(&execution))?;
             let mut queue = self.auth.clone();
+            if optional(&queue, "plainCacheTargets").is_some() {
+                rows(&mut queue, "plainCacheTargets")?.retain(|t| {
+                    order
+                        .iter()
+                        .any(|b| optional(b, "target").is_some_and(|v| v.py_eq(t)))
+                });
+            }
             put(&mut queue, "sourcePlan", pin(&plan)?)?;
             put(&mut queue, "executionPlan", pin(&file)?)?;
             put(&mut queue, "budgetCapUsd", self.remaining()?.json())?;
