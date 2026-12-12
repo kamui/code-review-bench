@@ -75,6 +75,9 @@ review() {
   usd=$(take usd)
   metering=$(take metering)
   file "$attempt" "${disposition:-valid completed}" "${usd:-1.0}" "$metering"
+  if [ -e "$root/hold-filed-${run##*/}" ]; then
+    while [ ! -e "$root/release" ]; do sleep 0.02; done
+  fi
   if [ -n "$metering" ]; then
     echo "run-cell: $attempt: evidence filed, but workspace cleanup failed: usage is incomplete" >&2
     exit 2

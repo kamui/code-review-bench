@@ -3458,6 +3458,38 @@ fn check_workers(session: &Session<'_, '_>, runs: &[Run]) -> Q<()> {
     Ok(())
 }
 
+fn dispatch(
+    session: &mut Session<'_, '_>,
+    active: &[Launched],
+    run: &Run,
+    action: &str,
+    arguments: &[String],
+    what: &'static str,
+) -> Q<Next> {
+    // run-cell holds the attempt directory lock while publishing attempt.json. Keep
+    // those locks through spawn so a refusal cannot land between the check and launch.
+    let mut locks = Vec::with_capacity(active.len());
+    for held in active {
+        let Some(attempt) = &held.attempt else {
+            return Ok(Next::Wait);
+        };
+        let directory = held.work.join(attempt);
+        let lock = File::open(&directory).map_err(os_failure(&directory))?;
+        match lock.try_lock() {
+            Ok(()) => locks.push(lock),
+            Err(TryLockError::WouldBlock) => return Ok(Next::Wait),
+            Err(TryLockError::Error(error)) => return Err(os_failure(&directory)(error)),
+        }
+        let filed = held.dir.join("attempts").join(attempt).join("attempt.json");
+        if is_file(&filed)? && !is_valid(&read_json(&filed)?) {
+            return Ok(Next::Wait);
+        }
+    }
+    spawn(session, run, action, arguments, what)
+        .map(Box::new)
+        .map(Next::Started)
+}
+
 fn decide(
     session: &mut Session<'_, '_>,
     active: &[Launched],
@@ -3522,9 +3554,14 @@ fn decide(
     if let Some((run, row)) = due {
         fits(queue, &runs, run, &row.arm)?;
         let arguments = replacement(session, run, &row.attempt, Verdict::ModelLimit, workers > 1)?;
-        return spawn(session, run, "replace", &arguments, "the replacement")
-            .map(Box::new)
-            .map(Next::Started);
+        return dispatch(
+            session,
+            active,
+            run,
+            "replace",
+            &arguments,
+            "the replacement",
+        );
     }
     let mut open = Vec::new();
     for (run, key) in pending {
@@ -3557,15 +3594,14 @@ fn decide(
     if workers > 1 {
         run_cell::choose(run, &run_cell::Choice::Cell(key.clone()), None)?;
     }
-    spawn(
+    dispatch(
         session,
+        active,
         run,
         "next",
         &strings(&["--cell", key, "--quota", &note]),
         "the review",
     )
-    .map(Box::new)
-    .map(Next::Started)
 }
 
 /// The first failure, with the reasons of any later blocked one.

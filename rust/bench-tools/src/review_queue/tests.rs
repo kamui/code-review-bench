@@ -2925,6 +2925,42 @@ fn a_quota_stop_starts_nothing_more_and_lets_the_running_cells_file_first() {
 }
 
 #[test]
+fn a_filed_model_limit_blocks_refill_before_the_refusing_worker_exits() {
+    let fx = fake();
+    set_in_flight(&fx, RUN_A, 1);
+    set_in_flight(&fx, RUN_B, 1);
+    set_model(&fx, "arm-a", "claude-fable-5-1");
+    *fx.meters.borrow_mut() = Ok(fable_meters(50.0));
+    fx.touch("hold-filed-run-a", "");
+    fx.touch("disposition", "stopped: reviewer exit 1");
+    let released = Cell::new(false);
+    let code = run_gated(&fx, 2, || {
+        if !released.get() && claimed_unfiled(&fx, RUN_B) == 1 {
+            fs::write(fx.work(RUN_A).join("att-001/stdout.jsonl"), LIMIT_REFUSAL).expect("refusal");
+            fx.touch("release-run-a", "");
+            released.set(true);
+        }
+        if !fx.lines("filed.log").is_empty() {
+            fx.touch("release-run-b", "");
+        }
+        fx.events().iter().any(|event| has(event, "ended"))
+    });
+    assert_eq!(code, 0, "{:?}", fx.events());
+    assert_eq!(fx.launched(), ["run-a t1/arm-a/1", "run-b t1/arm-c/1"]);
+    let events = fx.events();
+    let first = events
+        .iter()
+        .find(|event| has(event, "ended"))
+        .expect("ended launch");
+    assert_eq!(get(first, "run").py_str(), RUN_B);
+    assert!(
+        get(events.last().expect("final event"), "stopped")
+            .py_str()
+            .contains("plan's model limit")
+    );
+}
+
+#[test]
 fn parallel_launch_requires_a_capable_runner_and_room_for_two_cells() {
     let fx = fake();
     fx.touch("legacy", "");
