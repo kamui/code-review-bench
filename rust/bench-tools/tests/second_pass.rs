@@ -212,15 +212,15 @@ impl Fake {
         let target = get(&key, "target").py_str();
         fs::create_dir(work.join("home")).unwrap();
         let failed = self.dispatch_fail.as_deref() == Some(target.as_str());
-        write(
-            &work.join("dispatch.json"),
-            &format!(
+        bench_tools::grade::dispatch::publish_receipt(
+            &work,
+            &json(&format!(
                 r#"{{"exit_code": {}, "verdicts_present": {}, "audit_violations": [], "usage": {{"high": {}}}}}"#,
                 i32::from(failed),
                 if failed { "false" } else { "true" },
                 self.cost
-            ),
-        );
+            )),
+        ).unwrap();
         i32::from(failed)
     }
 

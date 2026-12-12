@@ -249,9 +249,9 @@ impl Fixture {
         }
         let _ = fs::remove_file(workspace.join("clone-cache"));
         let _ = fs::remove_dir_all(workspace.join("clone"));
-        fs::write(
-            workspace.join("workspace-pruned.json"),
-            r#"{"applied": true}"#,
+        write(
+            &workspace.join("workspace-pruned.json"),
+            &json(r#"{"applied": true}"#),
         )
         .expect("write");
         Ok(())
@@ -325,6 +325,7 @@ impl Fixture {
             count,
             detach: false,
             wait: false,
+            workers: 1,
         }))
     }
 
@@ -713,6 +714,7 @@ fn run_waiting(fx: &Fixture, during: impl Fn(usize)) -> u8 {
                     count: None,
                     detach: false,
                     wait: true,
+                    workers: 1,
                 },
                 effects,
             )
@@ -916,6 +918,7 @@ fn incomplete_usage_stops_the_queue_by_default_and_keep_and_continue_reconciles_
         count: None,
         detach: false,
         wait: false,
+        workers: 1,
     });
     assert!(
         matches!(&refused, Err(Failure::Input(why)) if why.contains("needs incomplete_usage_ruling")),
@@ -931,6 +934,7 @@ fn incomplete_usage_stops_the_queue_by_default_and_keep_and_continue_reconciles_
         count: None,
         detach: false,
         wait: false,
+        workers: 1,
     }));
     assert_eq!(
         code,
@@ -1294,6 +1298,7 @@ fn run_with_meters_changed_during_the_first_review(
                 count,
                 detach: false,
                 wait: false,
+                workers: 1,
             },
             effects,
         )
@@ -1381,6 +1386,7 @@ fn a_stored_sign_in_that_cannot_be_read_is_an_input_error() {
         count: None,
         detach: false,
         wait: false,
+        workers: 1,
     });
     assert!(
         matches!(&failed, Err(Failure::Input(why)) if why == "the stored Claude sign-in is not JSON"),
@@ -1411,6 +1417,7 @@ fn no_launch_starts_on_a_meter_reading_older_than_an_hour() {
                 count: None,
                 detach: false,
                 wait: false,
+                workers: 1,
             },
             effects,
         )
@@ -1566,6 +1573,7 @@ fn a_second_controller_is_refused_while_the_first_holds_the_queue() {
                 count: None,
                 detach: false,
                 wait: false,
+                workers: 1,
             },
             effects,
         )
@@ -1914,6 +1922,7 @@ fn an_unreadable_launch_listing_is_an_error_not_an_empty_queue() {
             count: None,
             detach: false,
             wait: false,
+            workers: 1,
         }),
         "run",
     );
@@ -2258,6 +2267,7 @@ fn a_diagnosis_names_one_known_cause_and_a_reason() {
         count: None,
         detach: false,
         wait: false,
+        workers: 1,
     });
     assert!(
         matches!(&refused, Ok(outcome) if outcome.code == 1),
@@ -2633,6 +2643,7 @@ fn snapshots_are_saved_every_thirty_minutes_while_one_review_runs() {
                 count: Some(1),
                 detach: false,
                 wait: false,
+                workers: 1,
             },
             effects,
         )
@@ -2738,4 +2749,269 @@ fn a_surviving_reviewer_child_blocks_every_restart_and_is_settled_once_it_is_gon
         "run-a/att-001: 'stopped: interrupted' has no diagnosis in deviations/",
     );
     assert_eq!(fx.lines("filed.log"), ["att-001"]);
+}
+
+// --- workers -----------------------------------------------------------------------------------
+
+fn set_in_flight(fx: &Fixture, run: &str, cap: u64) {
+    let path = fx.run_dir(run).join("manifest.json");
+    let mut manifest = read_json(&path).expect("manifest");
+    if let Value::Object(fields) = &mut manifest
+        && let Some(caps) = fields.get_mut("caps")
+    {
+        put(caps, "max_in_flight", Value::Int(cap.to_string()));
+        put(caps, "max_attempts", int(10));
+    }
+    save(&path, &manifest);
+}
+
+fn claimed_unfiled(fx: &Fixture, run: &str) -> usize {
+    fs::read_dir(fx.work(run))
+        .map(|entries| {
+            entries
+                .flatten()
+                .filter(|entry| {
+                    entry.path().join("cell.json").is_file()
+                        && !fx
+                            .run_dir(run)
+                            .join("attempts")
+                            .join(entry.file_name())
+                            .join("attempt.json")
+                            .is_file()
+                })
+                .count()
+        })
+        .unwrap_or(0)
+}
+
+fn run_gated(fx: &Fixture, workers: u64, release: impl Fn() -> bool) -> u8 {
+    fx.touch("gate", "");
+    let polls = Cell::new(0);
+    let sleep = |seconds: f64| {
+        fx.clock.set(fx.clock.get() + seconds);
+        polls.set(polls.get() + 1);
+        if release() || polls.get() > 5000 {
+            fx.touch("release", "");
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    };
+    for _ in 0..100 {
+        match fx.with(&sleep, |effects| {
+            command(
+                &fx.queue,
+                Action::Run {
+                    count: None,
+                    detach: false,
+                    wait: false,
+                    workers,
+                },
+                effects,
+            )
+        }) {
+            Err(Failure::Blocked(reasons))
+                if reasons.len() == 1
+                    && reasons[0].starts_with("another serial controller holds") =>
+            {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            other => return code(other),
+        }
+    }
+    panic!("the serial lock stayed held");
+}
+
+#[test]
+fn two_workers_run_two_cells_at_once_and_each_launch_records_the_attempt_it_claimed() {
+    let fx = fake();
+    set_in_flight(&fx, RUN_A, 2);
+    fx.edit_queue("runs", texts(&[display(&fx.run_dir(RUN_A))]));
+    let most = Cell::new(0);
+    let code = run_gated(&fx, 2, || {
+        let now = claimed_unfiled(&fx, RUN_A) + claimed_unfiled(&fx, RUN_B);
+        most.set(most.get().max(now));
+        most.get() >= 2
+    });
+    assert_eq!(code, 0, "{:?}", fx.events());
+    assert_eq!(most.get(), 2);
+    assert_eq!(fx.launched().len(), 2);
+    assert!(matches!(
+        get(&fx.events().pop().expect("an event"), "completed"),
+        Value::Bool(true)
+    ));
+    let records = fx.with(&no_wait, |effects| {
+        launches(&Queue::open(&fx.queue, effects).expect("queue")).expect("launches")
+    });
+    let mut claimed = BTreeSet::new();
+    for record in &records {
+        let run = get(record, "run_id").py_str();
+        let attempt = get(record, "attempt_id").py_str();
+        let cell = read_json(&fx.work(&run).join(&attempt).join("cell.json")).expect("cell");
+        assert!(
+            get(&cell, "queue_launch_marker").py_eq(get(get(record, "process"), "marker")),
+            "{record:?}"
+        );
+        assert!(claimed.insert(format!("{run}/{attempt}")));
+    }
+    assert_eq!(claimed.len(), 2);
+
+    let path = fx.state.join("launches/launch-0001.json");
+    let mut record = read_json(&path).expect("record");
+    put(&mut record, "state", text("spawned"));
+    put(&mut record, "attempt_id", Value::Null);
+    save(&path, &record);
+    assert_eq!(fx.recover(), 0);
+    assert_eq!(
+        get(&read_json(&path).expect("record"), "attempt_id").py_str(),
+        "att-001"
+    );
+}
+
+#[test]
+fn a_run_frozen_at_one_in_flight_never_has_two_launches_even_with_three_workers() {
+    let fx = fake();
+    set_in_flight(&fx, RUN_A, 1);
+    set_in_flight(&fx, RUN_B, 2);
+    let (most_a, most) = (Cell::new(0), Cell::new(0));
+    let code = run_gated(&fx, 3, || {
+        let a = claimed_unfiled(&fx, RUN_A);
+        most_a.set(most_a.get().max(a));
+        most.set(most.get().max(a + claimed_unfiled(&fx, RUN_B)));
+        most.get() >= 3
+    });
+    assert_eq!(code, 0, "{:?}", fx.events());
+    assert_eq!(most_a.get(), 1);
+    assert_eq!(most.get(), 3, "run-b takes the other two workers");
+    assert_eq!(fx.launched().len(), 4);
+}
+
+#[test]
+fn a_quota_stop_starts_nothing_more_and_lets_the_running_cells_file_first() {
+    let fx = fake();
+    set_in_flight(&fx, RUN_A, 2);
+    set_in_flight(&fx, RUN_B, 2);
+    let tripped = Cell::new(false);
+    let code = run_gated(&fx, 2, || {
+        if !tripped.get() && claimed_unfiled(&fx, RUN_A) + claimed_unfiled(&fx, RUN_B) == 2 {
+            tripped.set(true);
+            *fx.meters.borrow_mut() = Ok(claude_meters(95.0, START + 1.0e7));
+            fx.clock.set(fx.clock.get() + 2.0 * 3600.0);
+        }
+        if tripped.get() {
+            fx.touch("release-run-a", "");
+        }
+        fx.events()
+            .iter()
+            .filter(|event| has(event, "meters"))
+            .count()
+            >= 2
+    });
+    assert_eq!(code, 0, "{:?}", fx.events());
+    assert_eq!(fx.launched(), ["run-a t1/arm-a/1", "run-b t1/arm-c/1"]);
+    assert_eq!(fx.lines("filed.log"), ["att-001", "att-001"]);
+    let events = fx.events();
+    let at = |key: &str| {
+        events
+            .iter()
+            .rposition(|event| has(event, key))
+            .unwrap_or_else(|| panic!("no {key} event in {events:?}"))
+    };
+    assert!(
+        get(&events[at("stopped")], "stopped")
+            .py_str()
+            .contains("quota stop")
+    );
+    assert!(at("meters") < at("ended"));
+    assert!(at("stopped") > at("ended"));
+}
+
+#[test]
+fn a_filed_model_limit_blocks_refill_before_the_refusing_worker_exits() {
+    let fx = fake();
+    set_in_flight(&fx, RUN_A, 1);
+    set_in_flight(&fx, RUN_B, 1);
+    set_model(&fx, "arm-a", "claude-fable-5-1");
+    *fx.meters.borrow_mut() = Ok(fable_meters(50.0));
+    fx.touch("hold-filed-run-a", "");
+    fx.touch("disposition", "stopped: reviewer exit 1");
+    let released = Cell::new(false);
+    let code = run_gated(&fx, 2, || {
+        if !released.get() && claimed_unfiled(&fx, RUN_B) == 1 {
+            fs::write(fx.work(RUN_A).join("att-001/stdout.jsonl"), LIMIT_REFUSAL).expect("refusal");
+            fx.touch("release-run-a", "");
+            released.set(true);
+        }
+        if !fx.lines("filed.log").is_empty() {
+            fx.touch("release-run-b", "");
+        }
+        fx.events().iter().any(|event| has(event, "ended"))
+    });
+    assert_eq!(code, 0, "{:?}", fx.events());
+    assert_eq!(fx.launched(), ["run-a t1/arm-a/1", "run-b t1/arm-c/1"]);
+    let events = fx.events();
+    let first = events
+        .iter()
+        .find(|event| has(event, "ended"))
+        .expect("ended launch");
+    assert_eq!(get(first, "run").py_str(), RUN_B);
+    assert!(
+        get(events.last().expect("final event"), "stopped")
+            .py_str()
+            .contains("plan's model limit")
+    );
+}
+
+#[test]
+fn parallel_launch_requires_a_capable_runner_and_room_for_two_cells() {
+    let fx = fake();
+    fx.touch("legacy", "");
+    fx.assert_blocked(run_gated(&fx, 2, || true), "handoff");
+    assert_eq!(fx.launched(), [] as [String; 0]);
+
+    let fx = fake();
+    fx.edit_queue("runs", texts(&[display(&fx.run_dir(RUN_A))]));
+    set_in_flight(&fx, RUN_A, 1);
+    fx.assert_blocked(run_gated(&fx, 2, || true), "max_in_flight");
+    assert_eq!(fx.launched(), [] as [String; 0]);
+}
+
+#[test]
+fn the_second_worker_counts_the_first_reservation_before_launching() {
+    let fx = fake();
+    set_in_flight(&fx, RUN_A, 2);
+    set_in_flight(&fx, RUN_B, 2);
+    fx.edit_queue("ceilings_usd", json(r#"{"claude": 9}"#));
+    fx.assert_blocked(
+        run_gated(&fx, 2, || fx.clock.get() > START + 1.0),
+        "ceiling",
+    );
+    assert_eq!(fx.launched().len(), 1);
+    assert_eq!(fx.lines("filed.log").len(), 1);
+}
+
+#[test]
+fn reconciling_a_compaction_bound_leaves_the_other_worker_running() {
+    let fx = keeping_usage();
+    set_in_flight(&fx, RUN_A, 1);
+    set_in_flight(&fx, RUN_B, 1);
+    fx.touch("metering", "compact:3.5");
+    let overlap = Cell::new(false);
+    let code = run_gated(&fx, 2, || {
+        if claimed_unfiled(&fx, RUN_B) == 1 {
+            fx.touch("release-run-a", "");
+            if fx
+                .work(RUN_A)
+                .join("att-001/workspace-pruned.json")
+                .is_file()
+            {
+                overlap.set(true);
+            }
+        }
+        overlap.get()
+    });
+    assert_eq!(code, 0, "{:?}", fx.events());
+    assert!(overlap.get());
+    let run = fx.open(RUN_A);
+    assert!(run.reconciled("att-001"));
+    assert_eq!(run.charged("att-001").expect("charge"), 3.5);
+    assert_eq!(fx.launched().len(), 4);
 }

@@ -24,6 +24,7 @@ pub mod forge_capture;
 pub mod freeze_commits;
 pub mod frozen_forge;
 pub mod grade;
+pub mod grade_pipeline;
 pub mod grading_reports;
 pub mod grading_tools;
 pub mod grading_validation;

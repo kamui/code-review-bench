@@ -102,7 +102,7 @@ impl Usd {
         Usd(self.0 + other.0)
     }
 
-    fn minus(self, other: Usd) -> Usd {
+    pub(crate) fn minus(self, other: Usd) -> Usd {
         Usd(self.0 - other.0)
     }
 }
@@ -354,6 +354,8 @@ pub trait Effects: Sync {
 
 /// The effects of a real run, whose steps run `executable`.
 pub struct Host {
+    #[cfg(target_os = "linux")]
+    pub(crate) bases: Option<crate::grade::base::snapshot::Controller>,
     pub root: PathBuf,
     pub executable: PathBuf,
     pub started: std::time::Instant,
@@ -365,15 +367,22 @@ impl Effects for Host {
             .write(true)
             .create_new(true)
             .open(log)?;
-        let status = std::process::Command::new(&self.executable)
+        let mut command = std::process::Command::new(&self.executable);
+        command
             .args(args)
             .current_dir(&self.root)
             .stdin(std::process::Stdio::null())
             .stdout(output.try_clone()?)
             .stderr(output)
             .env("PATH", path)
-            .env_remove(HANDED_OVER)
-            .status()?;
+            .env_remove(HANDED_OVER);
+        #[cfg(target_os = "linux")]
+        if let Some(bases) = &self.bases
+            && args.first().is_some_and(|arg| arg == "grade")
+        {
+            return bases.run(&mut command).map(child::exit_code);
+        }
+        let status = command.status()?;
         Ok(child::exit_code(status))
     }
 
@@ -593,6 +602,8 @@ fn start(options: &Options) -> R<u8> {
             )
         })?;
     let host = Host {
+        #[cfg(target_os = "linux")]
+        bases: Some(Default::default()),
         root: root.clone(),
         executable: running,
         started: std::time::Instant::now(),

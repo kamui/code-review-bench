@@ -624,27 +624,28 @@ fn which(name: &str) -> Option<PathBuf> {
         })
 }
 
-fn disk_bytes(path: &Path) -> Value {
-    std::process::Command::new("du")
-        .arg("-sb")
-        .arg(path)
-        .output()
-        .ok()
-        .and_then(|output| {
-            String::from_utf8_lossy(&output.stdout)
-                .split_whitespace()
-                .next()
-                .map(str::to_string)
-        })
-        .map_or(Value::Null, Value::Int)
+fn apparent_bytes(root: &Path) -> std::io::Result<u64> {
+    use std::os::unix::fs::MetadataExt;
+
+    let mut pending = vec![root.to_owned()];
+    let mut seen = HashSet::new();
+    let mut bytes = 0;
+    while let Some(path) = pending.pop() {
+        let metadata = std::fs::symlink_metadata(&path)?;
+        if metadata.is_dir() {
+            for entry in std::fs::read_dir(path)? {
+                pending.push(entry?.path());
+            }
+        } else if metadata.nlink() > 1 && !seen.insert((metadata.dev(), metadata.ino())) {
+            continue;
+        }
+        bytes += metadata.len();
+    }
+    Ok(bytes)
 }
 
-fn remove_tree(path: &Path) {
-    let _ = std::process::Command::new("chmod")
-        .args(["-R", "u+w"])
-        .arg(path)
-        .status();
-    let _ = std::fs::remove_dir_all(path);
+fn remove_tree(path: &Path) -> R<()> {
+    crate::grade::provision::remove_tree(path.as_os_str().as_encoded_bytes())
 }
 
 /// The no-charge preflight: every planned batch's claim list is written and its workspace prepared and checked for
@@ -897,7 +898,10 @@ pub fn preflight(
             entry.insert("fingerprintMatchesGrade".into(), Value::Bool(matches));
             entry.insert("safetyPolicy".into(), safety.clone());
             entry.insert("reviews".into(), int(list(&prepared, "reviews")?.len()));
-            entry.insert("workspaceBytes".into(), disk_bytes(&work));
+            entry.insert(
+                "workspaceBytes".into(),
+                apparent_bytes(&work).map_or(Value::Null, |bytes| Value::Int(bytes.to_string())),
+            );
         }
         let passed = codes.len() == 3
             && codes.iter().all(|(_, code)| code.py_str() == "0")
@@ -910,7 +914,7 @@ pub fn preflight(
             Value::Float(rounded(effects.elapsed() - started, 1)),
         );
         if passed {
-            remove_tree(&work);
+            remove_tree(&work)?;
             std::fs::remove_dir_all(&directory)
                 .map_err(|error| format!("cannot remove {}: {error}", shown(&directory)))?;
         } else {
@@ -949,6 +953,9 @@ pub fn preflight(
         "freeBytesAfter".into(),
         Value::Int(free_bytes(root).to_string()),
     );
+    if passed {
+        remove_tree(&scratch)?;
+    }
     record.insert("passed".into(), Value::Bool(passed));
     write_json(out, &Value::Object(record))?;
     say(&format!(
@@ -957,10 +964,6 @@ pub fn preflight(
         total - failed,
         shown(out)
     ));
-    if passed {
-        std::fs::remove_dir_all(&scratch)
-            .map_err(|error| format!("cannot remove {}: {error}", shown(&scratch)))?;
-    }
     Ok(if passed { 0 } else { EXIT_FAILED })
 }
 
@@ -1847,6 +1850,8 @@ fn start(root: &Path, config: &Path, operation: Operation) -> R<u8> {
         return Err("run from the repository root".into());
     }
     let host = |executable: PathBuf| regrade::Host {
+        #[cfg(target_os = "linux")]
+        bases: None,
         root: root.clone(),
         executable,
         started: std::time::Instant::now(),
@@ -1928,5 +1933,33 @@ fn start(root: &Path, config: &Path, operation: Operation) -> R<u8> {
             say(&launch::status(&root, &config)?);
             Ok(0)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn workspace_bytes_count_hard_links_once_and_symlinks_as_links() {
+        let root = nix::unistd::mkdtemp(&std::env::temp_dir().join("bytes-XXXXXX")).unwrap();
+        let file = root.join("file");
+        std::fs::write(&file, b"data").unwrap();
+        std::fs::hard_link(&file, root.join("alias")).unwrap();
+        std::os::unix::fs::symlink(".", root.join("loop")).unwrap();
+        let size = std::fs::metadata(&root).unwrap().len();
+        assert_eq!(apparent_bytes(&root).unwrap(), size + 4 + 1);
+        remove_tree(&root).unwrap();
+    }
+
+    #[test]
+    fn preflight_removes_mode_zero_overlay_work_directories() {
+        let root = nix::unistd::mkdtemp(&std::env::temp_dir().join("preflight-XXXXXX")).unwrap();
+        let work = root.join("cache-ovlwork/work");
+        std::fs::create_dir_all(&work).unwrap();
+        std::fs::set_permissions(&work, std::fs::Permissions::from_mode(0o000)).unwrap();
+        remove_tree(&root).unwrap();
+        assert!(!root.exists());
     }
 }
