@@ -59,6 +59,10 @@ Inspect records for active attempts, unresolved accounting, missing/mismatched e
 
 ## Package, publish and verify
 
+The pre-commit hook and CI reject new `stdout.jsonl` files under `bench/runs/`, `evidence.tar.gz` under `bench/regrading/`, files in `docs/research/**/upstream/` and files in `bench/runs/**/ce-review-artifacts/**/scratch*/`. Unstage these files and include the local copies in an `evidence pack` selection. Keep attempt records, reviews and archive indexes in Git.
+
+While a migration awaits approval, copy the packer's manifest to `bench/evidence/pending/` with each package's `publication` set to `null`. Keep the assets outside Git. Run `bench/tools/bench-tools evidence check-package DIRECTORY` on the original package directory to check local restoration. Fetch reads published manifests in `bench/evidence/manifests/` and skips the pending directory. Keep every source file tracked until `evidence verify` restores it from the release and writes a receipt.
+
 Before publishing, write four facts in the batch's record: the exact destination (repository and release tag, or site), its visibility, the categories of the table above that the selection covers, and the owner's authorization with its date. An earlier authorization still applies when it names the same destination, visibility and categories. Sending evidence to an external service and publishing it on public GitHub are separate scopes, and authorization for one does not cover the other.
 
 Create a selection outside frozen runs. `source` is a local regular file; `path` is the portable destination under `bench/`, `artifacts/` or `docs/`. Select evidence by subject rather than uploading an entire home or worktree.
