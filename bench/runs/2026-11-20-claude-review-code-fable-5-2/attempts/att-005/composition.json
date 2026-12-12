@@ -1,0 +1,186 @@
+{
+  "run": {
+    "coverage": "complete",
+    "target_kind": "range",
+    "target": "main...review-head",
+    "base_ref": "main",
+    "base_sha": "daab56344e612097fd50c46c433de5d9b6013837",
+    "issues": [
+      "grpc/grpc-go#7365"
+    ],
+    "specs": [
+      "Review packet for grpc/grpc-go#7390 (pull-request text supplied by the caller)"
+    ],
+    "change_description": "c3a3d1c48adcf492696029fa946d606e5e7ba40a\nUpdate conn state to prevent concurrent connection attempts\n\n6214c9dd1cd421727852b03cafceac7c9e9eb973\nMake callers of resetBackoff() lock the mutex\n\nff977b39fc525a077d16427fad00949e179dc17b\nAdd doc comment for resetTransportAndUnlock\n\n76ef33f44a600c3ed1a385979fd1dfbcade3fbb6\nMerge remote-tracking branch 'source/master' into fix_conn_connect_race\n\n"
+  },
+  "summary": {
+    "status": "Approved",
+    "intent": "Close the window in which two `addrConn.connect()` calls could both see IDLE and start parallel connection attempts, by having callers keep `ac.mu` held into the renamed `resetTransportAndUnlock`, which sets CONNECTING before releasing it.",
+    "issue_fit": "Met for grpc/grpc-go#7365 as supplied in the review packet: `connect` now holds `ac.mu` from its IDLE check until the state is CONNECTING, which removes the double `tryAllAddrs` the issue traced. The body's 100000-run measurement was not repeated; 300 race-mode runs of `Test/AuthorityRevive` passed at the head.",
+    "coverage": "The whole merge-base diff (one file, `clientconn.go`) was read with its callers in `balancer_wrapper.go`, pick_first, the transport's `GracefulClose`/`onClose` path and the callback serializer. The base is the caller's explicit local branch `main`, which is also the merge-base. Three concurrency safety premises were attacked by a fresh-context verifier and all hold. The clone carries one untracked file, `.mcp.json`; uncommitted changes are not reviewed. No forge access was used, and the full grpc-go suite was not run.",
+    "check_details": [
+      "Reviewer ran `go test -race -count=300 -timeout 280s -run 'Test/AuthorityRevive' ./xds/internal/xdsclient/tests` at the reviewed head: pass (exit 0, `ok google.golang.org/grpc/xds/internal/xdsclient/tests 39.348s`).",
+      "Reviewer ran `go test -race -count=1 -timeout 240s -run 'Test/PickFirst' ./test` at the reviewed head: pass (exit 0).",
+      "Reviewer ran `go test -race -count=1 -timeout 240s -run 'Test/(UpdateAddresses|ResetConnectBackoff|BackoffWhenNoServerPrefaceReceived|DialWaitsForServerSettings|StateTransitions)' .` and `go vet .` at the reviewed head: both pass (exit 0).",
+      "The verifier ran `go test ./test -run 'Test/SubConnEmpty$' -count=1 -v` at the reviewed head: pass; supplementary only.",
+      "Historical: the Codecov comment in the packet compares base `bdd707e` with head `ff977b3`, not the reviewed head `76ef33f`; it is not reused.",
+      "Unavailable: `./scripts/vet.sh` and the full `go test -race -cpu 1,4 ./...` suite named in `CONTRIBUTING.md` were outside the offline focused-test allowance; no failure is implied."
+    ],
+    "ambiguities": [],
+    "coverage_gaps": []
+  },
+  "findings": [],
+  "questions": [],
+  "observations": [
+    {
+      "fact": "In `updateAddrs`, the deferred `ac.transport.GracefulClose()` now runs while `ac.mu` is still held for the goroutine started by `go ac.resetTransportAndUnlock()`, so its `onClose` waits, holding the transport mutex, until that goroutine sets CONNECTING and unlocks; the verifier found no lock the goroutine needs before that unlock.",
+      "evidence": "`clientconn.go:983-996`, `clientconn.go:1261-1262`, `clientconn.go:1351-1353`, `internal/transport/http2_client.go:1055`."
+    },
+    {
+      "fact": "The range changes only `clientconn.go` and adds no test, so the regression signal for this race remains the existing probabilistic `Test/AuthorityRevive`, which the issue measured failing about 0.4% of runs before the fix.",
+      "evidence": "Manifest `M clientconn.go +6 -7`; issue grpc/grpc-go#7365 comment 1 in the supplied packet."
+    }
+  ],
+  "prior_items": [],
+  "record": {
+    "repository": "/home/jack/rq-rcf/2026-11-20-claude-review-code-fable-5-2/att-005/clone",
+    "requirements": [
+      {
+        "source": "spec-grpc-go-pr-7390/issue-7365/comment-3",
+        "class": "acceptance",
+        "disposition": "met",
+        "evidence": "Two `connect()` calls can no longer both pass the IDLE check: clientconn.go:906-922 holds `ac.mu` into `resetTransportAndUnlock`, which sets CONNECTING at 1261 before unlocking at 1262; premise-single-connection-attempt holds; `Test/AuthorityRevive` passed 300 race-mode runs at head."
+      },
+      {
+        "source": "spec-grpc-go-pr-7390/pr-body/\"caller of `resetTransport()` keep holding the mutex instead of releasing it and having `resetTransport()` re-acquire it\"",
+        "class": "acceptance",
+        "disposition": "met",
+        "evidence": "Both call sites (clientconn.go:922, clientconn.go:996) enter with `ac.mu` held; the entry `ac.mu.Lock()` is removed at clientconn.go:1234-1235; premise-lock-handoff-balanced holds."
+      },
+      {
+        "source": "spec-grpc-go-pr-7390/pr-body/\"no concurrent requests are able to start once caller of `resetTransport` does some validation and calls `resetTransport`\"",
+        "class": "acceptance",
+        "disposition": "met",
+        "evidence": "The validation in `connect` (907-920) and `updateAddrs` (948-992) and the transition to CONNECTING (1261) are one critical section; premise-single-connection-attempt holds."
+      },
+      {
+        "source": "spec-grpc-go-pr-7390/pr-body/\"Verified that Test/AuthorityRevive no longer flakes for 100000 attempts with the change\"",
+        "class": "supporting",
+        "disposition": "not-verifiable",
+        "evidence": "The 100000-run measurement was not repeated within the five-minute allowance; 300 race-mode runs passed at head (test-authorityrevive.txt). Nothing material depends on the exact count: the static trace and the verifier's ruling settle the acceptance rows."
+      },
+      {
+        "source": "spec-grpc-go-pr-7390/review-thread-10/\"Please add a short comment here\"",
+        "class": "acceptance",
+        "disposition": "met",
+        "evidence": "clientconn.go:1231-1233 carries the requested doc comment stating that `ac.mu` must be held by the caller and is released by the function."
+      },
+      {
+        "source": "commit-c3a3d1c/\"Update conn state to prevent concurrent connection attempts\"",
+        "class": "acceptance",
+        "disposition": "met",
+        "evidence": "Same outcome as the issue row: clientconn.go:914-922 with 1261-1262."
+      },
+      {
+        "source": "commit-6214c9d/\"Make callers of resetBackoff() lock the mutex\"",
+        "class": "acceptance",
+        "disposition": "met",
+        "evidence": "Read as the callers of `resetTransport` (the message names `resetBackoff()`, which the range does not touch): clientconn.go:922 and 996 call with `ac.mu` held."
+      },
+      {
+        "source": "commit-ff977b3/\"Add doc comment for resetTransportAndUnlock\"",
+        "class": "acceptance",
+        "disposition": "met",
+        "evidence": "clientconn.go:1231-1233."
+      }
+    ],
+    "files": [
+      {
+        "path": "clientconn.go",
+        "state": "reviewed"
+      }
+    ],
+    "check_evidence": [
+      {
+        "check": "go test -race -count=300 -timeout 280s -run 'Test/AuthorityRevive' ./xds/internal/xdsclient/tests",
+        "head": "76ef33f44a600c3ed1a385979fd1dfbcade3fbb6",
+        "outcome": "reviewer-executed",
+        "reason": "run once at the pinned head from the clone root, offline; exit 0; output saved as test-authorityrevive.txt"
+      },
+      {
+        "check": "go test -race -count=1 -timeout 240s -run 'Test/PickFirst' ./test",
+        "head": "76ef33f44a600c3ed1a385979fd1dfbcade3fbb6",
+        "outcome": "reviewer-executed",
+        "reason": "run once at the pinned head; exit 0; output saved as test-pickfirst.txt; exercises pick_first's UpdateAddresses path into updateAddrs"
+      },
+      {
+        "check": "go test -race -count=1 -timeout 240s -run 'Test/(UpdateAddresses|ResetConnectBackoff|BackoffWhenNoServerPrefaceReceived|DialWaitsForServerSettings|StateTransitions)' .",
+        "head": "76ef33f44a600c3ed1a385979fd1dfbcade3fbb6",
+        "outcome": "reviewer-executed",
+        "reason": "run once at the pinned head; exit 0; output saved as test-root.txt"
+      },
+      {
+        "check": "go vet .",
+        "head": "76ef33f44a600c3ed1a385979fd1dfbcade3fbb6",
+        "outcome": "reviewer-executed",
+        "reason": "run once at the pinned head; exit 0 with no diagnostics"
+      },
+      {
+        "check": "Codecov report (PR conversation comment 1)",
+        "head": "ff977b39fc525a077d16427fad00949e179dc17b",
+        "outcome": "historical",
+        "reason": "ran on ff977b3 against base bdd707e, not the reviewed head 76ef33f; coverage percentages decide no obligation here"
+      },
+      {
+        "check": "./scripts/vet.sh and go test -race -cpu 1,4 -timeout 7m ./... (CONTRIBUTING.md)",
+        "head": "76ef33f44a600c3ed1a385979fd1dfbcade3fbb6",
+        "outcome": "unavailable",
+        "reason": "the full suite and vet tooling are outside the offline five-minute focused allowance; no affected obligation depends on them beyond the focused runs and traces above"
+      }
+    ],
+    "verification": {
+      "tasks": [
+        {
+          "id": "premise-lock-handoff-balanced",
+          "type": "safety-premise",
+          "area": "concurrency",
+          "premise": "Every call of `resetTransportAndUnlock` is made with `ac.mu` locked exactly once by the caller, and every path through it releases that hold exactly once before any blocking work, with no caller of the removed `resetTransport` remaining.",
+          "evidence": "clientconn.go:905-924, clientconn.go:948-997, clientconn.go:1231-1264",
+          "batch": "initial",
+          "ruling": "holds"
+        },
+        {
+          "id": "premise-updateaddrs-deferred-close-no-deadlock",
+          "type": "safety-premise",
+          "area": "concurrency",
+          "premise": "The goroutine started by `go ac.resetTransportAndUnlock()` in `updateAddrs` always reaches its `ac.mu.Unlock()` without needing `http2Client.mu` or anything the `updateAddrs` caller holds, so the deferred `GracefulClose` waiting on `ac.mu` cannot deadlock.",
+          "evidence": "clientconn.go:977-997, clientconn.go:1234-1262, clientconn.go:1351-1377, internal/transport/http2_client.go:1045-1064, balancer_wrapper.go:253-273, internal/grpcsync/callback_serializer.go:64-66",
+          "batch": "initial",
+          "ruling": "holds"
+        },
+        {
+          "id": "premise-single-connection-attempt",
+          "type": "safety-premise",
+          "area": "concurrency",
+          "premise": "With `ac.mu` held from the state checks in `connect` and `updateAddrs` until CONNECTING is set, no two `tryAllAddrs` loops run concurrently on the same un-cancelled `ac.ctx`, and no other `ac.mu` user relied on the old unlock/relock window.",
+          "evidence": "clientconn.go:905-924, clientconn.go:977-997, clientconn.go:1234-1304, clientconn.go:1309-1342, clientconn.go:1545-1558, balancer_wrapper.go:275-277",
+          "batch": "initial",
+          "ruling": "holds"
+        }
+      ],
+      "batches": [
+        {
+          "bundle": "/home/jack/rq-rcf/2026-11-20-claude-review-code-fable-5-2/att-005/tmp/claude-1000/review-rVqszL/initial",
+          "accounting": "/home/jack/rq-rcf/2026-11-20-claude-review-code-fable-5-2/att-005/tmp/claude-1000/review-rVqszL/initial/accounting.json",
+          "operation": "Agent subagent_type=general-purpose model=fable run_in_background=false"
+        }
+      ],
+      "outstanding": []
+    },
+    "routed": {
+      "unresolved": [],
+      "disputed": [],
+      "unrecoverable_inputs": []
+    }
+  }
+}
