@@ -10,7 +10,9 @@ On 2026-12-12 UTC the local queue ran six synthetic cells per invocation. Each i
 
 All 54 synthetic attempts filed with zero within-run ID collisions or replacements. The fixture uses the queue controller with a shell runner, fake meters and a simulated clock. The elapsed times measure local scheduling with a fixed delay. Real provisioning costs, model latency, usage capture and provider limits remain unmeasured.
 
-The 15 local queue pins referenced nine distinct frozen runs. Each manifest limits that run to one in-flight attempt, so none can exercise concurrent cells within a run. No live review was dispatched and no frozen manifest changed. A newly authorized run with parallel capacity is still needed to measure end-to-end speedup.
+A second run of the same fixture filed all 54 attempts without collisions or replacements. Median times were 30.537 s with one worker, 15.415 s with two and 10.342 s with three. The three-worker speedup was 2.95×.
+
+The 15 local queue pins referenced nine distinct frozen runs. Each manifest limits that run to one in-flight attempt, so none can exercise concurrent cells within a run. No live review was dispatched and no frozen manifest changed. The separately approved parallel run is still needed to measure end-to-end speedup.
 
 ## Safeguards
 

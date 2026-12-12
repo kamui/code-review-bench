@@ -1780,6 +1780,27 @@ fn retries_stop_at_the_batch_and_queue_limits_and_survive_a_restart() {
 }
 
 #[test]
+fn four_workers_cannot_spend_the_headroom_on_a_transient_retry() {
+    let mut bench = Bench::new(&["t1", "t2", "t3", "t4", "t5"], &CLAUDE.replace("20", "16"));
+    bench.fake.together = 4;
+    {
+        let mut script = bench.script();
+        script.cost = "3.0";
+        script.session_errors.insert("t1".into(), (1, OVERLOADED));
+    }
+    assert_eq!(bench.run_with(None, 4, None), Ok(3));
+    assert_eq!(state(&bench), "budget-stopped");
+    assert_eq!(bench.fake.peaks.lock().unwrap()["dispatch"], 4);
+    assert_eq!(bench.reservations().len(), 5);
+    assert_eq!(spent(&bench), usd("15"));
+    assert!(bench.attempt("t1", 1).join("work/dispatch.json").is_file());
+    assert!(!bench.attempt("t1", 2).join("reservation.json").exists());
+    assert_eq!(bench.fake.calls("map").len(), 4);
+    assert_eq!(bench.run_with(None, 4, None), Ok(3));
+    assert_eq!(bench.dispatched().len(), 5);
+}
+
+#[test]
 fn retries_stay_within_the_cap_and_the_quota() {
     let bench = Bench::new(&["t1", "t2"], &CLAUDE.replace("20", "7"));
     {

@@ -1791,6 +1791,45 @@ mod tests {
     use crate::pyjson::{self, Duplicates};
 
     #[test]
+    fn validate_names_both_claims_and_their_conflicting_canonical_links() {
+        let work = std::env::temp_dir().join(crate::evidence::random_name("grade-validate-"));
+        std::fs::create_dir_all(work.join("validator")).unwrap();
+        std::fs::write(
+            work.join("validator/inputs.json"),
+            r#"{"contract":"current-verdicts/v3","families":[],"pre_existing_problems":[],
+                "reviews":{"blind":{"items":[{"segments":["Use a lock."]},{"segments":["Use a lock."]}]}},
+                "links":{"blind":{"1":["CL-A"],"2":["CL-B"]}},"matches":{}}"#,
+        )
+        .unwrap();
+        let item = |id: &str, canonical: &str| {
+            format!(
+                r#"{{"kind":"finding","note":"","claims":[{{"id":"{id}","quote":"Use a lock.",
+                    "true":"yes","this_change":"yes","promised":"no","promise_source":[],"delivered":null,
+                    "outcome":"suggestion","kind":"improvement","known_problems":[],"canonical_claim_id":"{canonical}",
+                    "duplicate_group":"g","candidate":null,"open":null,"notes":"Optional improvement.",
+                    "evidence":["Read main.go."],"pre_existing_problems":[],"pre_existing_candidate":null}}]}}"#
+            )
+        };
+        let verdicts = format!(
+            r#"{{"reviews":{{"blind":{{"items":{{"1":{},"2":{}}},"recommendations":[],
+                "remedy_inventory":{{"state":"complete","reason":""}}}}}},"new_candidates":[],"link_disputes":[]}}"#,
+            item("c1", "CL-A"),
+            item("c2", "CL-B")
+        );
+        std::fs::write(work.join("verdicts.json"), verdicts).unwrap();
+        let result = validate(pytext::os_bytes(work.as_os_str()));
+        std::fs::remove_dir_all(work).unwrap();
+        let Err(Failure::Inconsistent(message)) = result else {
+            panic!("expected a duplicate group conflict, got {result:?}");
+        };
+        assert_eq!(
+            String::from_utf8(message).unwrap(),
+            r#"blind: duplicate group g has conflicting verdicts
+blind: duplicate group g: canonical_claim_id differs: item 1 claim "c1" has "CL-A"; item 2 claim "c2" has "CL-B"; give every claim in the group one value"#
+        );
+    }
+
+    #[test]
     fn a_dispatch_that_ran_another_prompt_names_both_prefixes() {
         let work = std::env::temp_dir().join(format!("bench-tools-filing-{}", std::process::id()));
         std::fs::create_dir_all(&work).unwrap();

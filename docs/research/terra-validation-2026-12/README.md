@@ -12,7 +12,9 @@ Claude Code 2.1.346 passed its local probe for `claude-opus-5-5`. Preflight used
 
 ## Offline timing for [#572](https://github.com/kamui/code-review-bench/issues/572)
 
-The [measurements](timings.v1.json) cover four of the Terra batches. The 179 pending batches mentioned in the issue have no matching source plan in the checked registry or [#527](https://github.com/kamui/code-review-bench/issues/527). Reconstructing that selection would require decisions about configurations and task placement.
+### Four-batch pilot
+
+The [first measurements](timings.v1.json) cover four of the Terra batches.
 
 | Seconds across four batches | Before, `2517a29f58` | After, `8034f25e3d` |
 | --- | ---: | ---: |
@@ -24,6 +26,28 @@ Each installed release ran once per batch against identical inputs, alternating 
 
 Preparation took 54% less time. The combined measurement was 11% slower. Base UI preflight alone took 41.73 s on the current release and 4.67 s on the earlier one. The full controller can reuse base verification and probe receipts. Standalone preflight cannot pass filesystem watches to a later controller process. For early checks use `grade preflight-inputs` and let the controller run full preflight before payment. These timings establish neither a controller speedup nor the requested 50% reduction across grading and audit.
 
+### All 16 Terra batches
+
+The [second comparison](standalone.v1.json) used the installed releases below. The newer release went first. Both prepared the same 16 inputs, with matching fingerprints, saved review hashes, packets, references, rubrics and execution policies. Each ran three grouped preflights with a local client probe. The newer release skipped preflight for the three empty batches and used `prepare-empty` for them.
+
+| Seconds across 16 batches | Before, `2517a29f58` | After, `1ab9770690` |
+| --- | ---: | ---: |
+| Preflight | 28.457 | 219.793 |
+| Preparation | 263.985 | 220.964 |
+| Combined | 292.442 | 440.757 |
+
+Preparation took 16.3% less time. **Standalone preflight and preparation together took 50.7% longer.** Rechecking shared bases in separate processes outweighed the preparation savings. The controller uses a different read-only base layout and can reuse verification while filesystem watches remain active. This was a single pass on a shared host with concurrent build and test activity. Live controller timing remains open.
+
+### Reconstructing the 179 pending batches
+
+Neither the registry nor [#527](https://github.com/kamui/code-review-bench/issues/527) supplied a frozen selection for the wider comparison. The [offline inventory](offline-selection.v1.json) records the following reconstruction at `be3323d165`.
+
+1. Keep the 194 published run and target pairs. Check remaining manifests dated 2026-10-28 through 2026-12-07 inclusive. Require the effective packet and diff manifest hashes to match the published task revision, including any frozen packet replacement.
+2. Require trials 1, 2 and 3 on one arm. Follow each replacement chain to an admitted attempt or a documented stop. The 537 trials yielded 536 admitted attempts and [one reviewer stop](../../../bench/runs/2026-10-28-claude-review-code-v4-haiku-r2/deviations/reviewer-stop.att-038.v1.json). Including predecessors gives 563 attempts.
+3. Reuse the two staged Terra sources and their saved claim links. Give each additional run its own experimental configuration in an isolated registry. Inventory the reviews and generate the methodology plan there.
+
+The plan added 179 batches from 20 runs, including 26 eligible for deterministic empty grading. All 16 Terra fingerprints matched the separate control plan. These counts describe coverage only. The published registry is unchanged and the Terra approval does not extend to the other 163 batches.
+
 ## Four-worker projection for [#580](https://github.com/kamui/code-review-bench/issues/580)
 
 The projection uses the [rule-v6 regrade](../rule-v6-regrade-2026-11-06/README.md). Matching archived dispatch hashes to Opus High assessment receipts yielded 193 mapped sessions out of 194 attempts. For each nonempty Terra batch, take the three nonempty sessions on the same target closest in item count, including ties. Use their median elapsed seconds between dispatch and completion. Schedule longest first on the first available worker.
@@ -33,6 +57,8 @@ The projection uses the [rule-v6 regrade](../rule-v6-regrade-2026-11-06/README.m
 | Projected seconds | 298 | 225 | 204 | 175 | 147 | 145 | 125 | 121 | 99 | 88 | 87 | 75 | 59 |
 
 The four workers would spend 437, 437, 480 and 494 s in sessions. This gives **3.74× before overhead** from 1,848 session seconds divided by 494 s. To reach 3× overall, the controller must finish in 616 s, leaving 122 s for all overhead outside the sessions. Preflight, empty batches, preparation, mapping, retries and archiving all count toward measured wall time. Verify against the controller's `invocations[].wallSeconds` and check disk usage and archived grade integrity on the live run.
+
+If preflight takes the measured 219.793 s before the first launch, the projection falls to **2.59×** (1,848 ÷ 713.793) even before preparation, mapping and archiving. That scenario misses the 3× target. Measure the controller's own preflight before attributing this cost to live grading.
 
 ## Claim evidence for [#581](https://github.com/kamui/code-review-bench/issues/581)
 

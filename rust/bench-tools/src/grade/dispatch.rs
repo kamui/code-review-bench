@@ -1580,6 +1580,38 @@ mod tests {
     }
 
     #[test]
+    fn concurrent_dispatches_share_one_probe_only_within_their_queue() {
+        let root = std::env::temp_dir().join(crate::evidence::random_name("probe-queues-"));
+        let cache = root.join("first");
+        let start = std::sync::Barrier::new(2);
+        let dispatch = |run| {
+            start.wait();
+            cached_probe(&cache, &identity("a"), 1000, || Ok(successful_probe(run))).unwrap()
+        };
+        let (left, right) = std::thread::scope(|scope| {
+            let worker = scope.spawn(|| dispatch(1));
+            (dispatch(2), worker.join().unwrap())
+        });
+        let other = cached_probe(&root.join("second"), &identity("a"), 1000, || {
+            Ok(successful_probe(3))
+        })
+        .unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+
+        assert_ne!(reused(&left), reused(&right));
+        assert_eq!(
+            get(&left, "run").unwrap().py_str(),
+            get(&right, "run").unwrap().py_str()
+        );
+        for field in ["identity", "probed_at", "probe_seconds"] {
+            let pinned = |receipt| get(get(receipt, "cache").unwrap(), field).unwrap().py_str();
+            assert_eq!(pinned(&left), pinned(&right), "{field}");
+        }
+        assert!(!reused(&other));
+        assert_eq!(get(&other, "run").unwrap().py_str(), "3");
+    }
+
+    #[test]
     fn a_failed_probe_leaves_nothing_to_reuse() {
         let cache = std::env::temp_dir().join(format!("probe-failed-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&cache);
