@@ -249,9 +249,9 @@ impl Fixture {
         }
         let _ = fs::remove_file(workspace.join("clone-cache"));
         let _ = fs::remove_dir_all(workspace.join("clone"));
-        fs::write(
-            workspace.join("workspace-pruned.json"),
-            r#"{"applied": true}"#,
+        write(
+            &workspace.join("workspace-pruned.json"),
+            &json(r#"{"applied": true}"#),
         )
         .expect("write");
         Ok(())
