@@ -309,12 +309,9 @@ fn isolated(test: &str) -> R<bool> {
     Ok(true)
 }
 
-#[test]
-fn v4_digest_veto_and_regrade() -> R<()> {
-    if !isolated("v4_digest_veto_and_regrade")? {
-        return Ok(());
-    }
+fn provisional_round(target: &str, subject: &str) -> R<(Pipeline, String, String)> {
     let mut auth = fixture()?;
+    put(&mut auth, "targets", Value::Array(vec![s(target)]))?;
     let root = Path::new("docs/research/fixture");
     let names: BTreeSet<_> = (0..13).map(|i| format!("case-{i:02}")).collect();
     let blind = live::audit_calls("seed", &names);
@@ -343,7 +340,7 @@ fn v4_digest_veto_and_regrade() -> R<()> {
         let path = root.join(format!("rulings/{name}.before.json"));
         let case = root.join(format!("cases/{name}/case.md"));
         save(&case, "Neutral case.")?;
-        let subject = if name == first { "one" } else { "two" };
+        let subject = if name == first { subject } else { "two" };
         let pick = if blind.contains(name) {
             "secret-pick"
         } else {
@@ -354,7 +351,7 @@ fn v4_digest_veto_and_regrade() -> R<()> {
             ("case", pin(&case)?),
             ("round_opening", pin(&opening)?),
             ("decision_type", s("candidate")),
-            ("target", s("task")),
+            ("target", s(target)),
             ("filing", obj([("subject", s(subject))])),
             (
                 "answers",
@@ -369,7 +366,7 @@ fn v4_digest_veto_and_regrade() -> R<()> {
         let mut row = obj([
             ("name", s(name)),
             ("type", s("candidate")),
-            ("target", s("task")),
+            ("target", s(target)),
             ("before", pin(&path)?),
             ("case", s(shown(&case))),
             ("reason", s("rule")),
@@ -412,6 +409,17 @@ fn v4_digest_veto_and_regrade() -> R<()> {
         save(&root.join(format!("digest/{name}.json")), &indented(&row))?;
     }
     pipeline.digest_v4()?;
+    Ok((pipeline, first.clone(), second.clone()))
+}
+
+#[test]
+fn v4_digest_veto_and_regrade() -> R<()> {
+    if !isolated("v4_digest_veto_and_regrade")? {
+        return Ok(());
+    }
+    let (mut pipeline, first, second) = provisional_round("task", "one")?;
+    let (first, second) = (first.as_str(), second.as_str());
+    let root = Path::new("docs/research/fixture");
     let original = read(&root.join("digest.md"))?;
     assert!(!original.contains("secret-pick"));
     assert!(original.contains("needs evidence"));
@@ -535,3 +543,5 @@ fn label_changes_refresh_the_decision_queue_before_the_next_publication() -> R<(
     );
     Ok(())
 }
+
+mod veto;
