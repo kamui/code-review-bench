@@ -32,8 +32,9 @@
 //! written last and replaced in one step, so its presence means a finished filing.
 //!
 //! Exit codes: 0 filed; 1 the record does not validate, one line per violation on stdout; 2 the run's
-//! `runtimes.frozen.json` does not pin this bench-tools (checked before anything is written), an input is missing
-//! or unreadable, the dispatch neither ended nor has a verified interruption record, or a helper failed.
+//! `runtimes.frozen.json`, or its last run amendment, does not pin this bench-tools (checked before anything is
+//! written), an input is missing or unreadable, the dispatch neither ended nor has a verified interruption record, or
+//! a helper failed.
 
 use crate::evidence::{self, transcripts};
 use crate::native_artifacts;
@@ -45,6 +46,7 @@ use crate::pyjson::{self, Dumps, Duplicates, Object, Value};
 use crate::pytext::{self, PyPath};
 use crate::redaction;
 use crate::review_isolation;
+use crate::run_amendment;
 use crate::schema::Validator;
 use crate::sha256;
 use crate::step_models;
@@ -2458,16 +2460,16 @@ fn skill_runner(kind: Arm) -> bool {
     )
 }
 
-/// Refuses unless this executable is the bench-tools the run's `runtimes.frozen.json` pins; `action` names what
-/// the refusal tells the operator to do from the freeze commit instead.
+/// Refuses unless this executable is the bench-tools the run pins, through `runtimes.frozen.json` or its last run
+/// amendment; `action` names what the refusal tells the operator to do from the freeze commit instead.
 pub fn check_pin(run_dir: &str, action: &str) -> std::result::Result<(), String> {
     pinned_here(run_dir, action).map_err(|FileError(message)| message)
 }
 
 fn pinned_here(run_dir: &str, action: &str) -> Result<()> {
-    let frozen = join(run_dir, "runtimes.frozen.json");
-    let pinned = read_json_if(&frozen)?;
-    let pinned = at(at(&pinned, "bench-tools"), "sha256").as_str();
+    let amended = run_amendment::read(Path::new(run_dir)).map_err(FileError)?;
+    let frozen = join(run_dir, &amended.pinned_by);
+    let pinned = amended.sha256();
     let executable = own_executable()?;
     if pinned == Some(sha256_file(&executable)?.as_str()) {
         return Ok(());
@@ -3872,6 +3874,39 @@ mod tests {
         );
         pin(&sha256_file(&executable).expect("sha"));
         assert_eq!(check_pin(&run, "dispatch"), Ok(()));
+        fs::remove_dir_all(&base).expect("cleanup");
+    }
+
+    #[test]
+    fn a_run_amendment_moves_the_bench_tools_a_run_runs_on() {
+        use crate::run_amendment::tests::{RUN, amendment, file, frozen, moving, pin};
+        let base = std::env::temp_dir().join(crate::evidence::random_name("amended-pin-"));
+        frozen(&base);
+        let run = base.to_string_lossy().into_owned();
+        let executable = own_executable().expect("the test binary");
+        file(
+            &base,
+            1,
+            &amendment(RUN, 1, &moving(&pin('0'), &"1".repeat(64)), ""),
+        );
+        assert_eq!(
+            check_pin(&run, "file"),
+            Err(format!(
+                "{executable} is not the bench-tools that {run}/deviations/run-amendment.v1.json pins; file it \
+                 from a checkout of its freeze commit unknown"
+            ))
+        );
+        let own = sha256_file(&executable).expect("sha");
+        file(&base, 1, &amendment(RUN, 1, &moving(&pin('0'), &own), ""));
+        assert_eq!(check_pin(&run, "file"), Ok(()));
+        file(&base, 1, &amendment(RUN, 1, &moving(&pin('1'), &own), ""));
+        assert_eq!(
+            check_pin(&run, "file"),
+            Err(format!(
+                "{run}/deviations/run-amendment.v1.json: runtime.bench-tools.from is not the pin in \
+                 runtimes.frozen.json"
+            ))
+        );
         fs::remove_dir_all(&base).expect("cleanup");
     }
 

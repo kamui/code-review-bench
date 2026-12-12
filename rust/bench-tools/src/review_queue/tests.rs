@@ -1845,6 +1845,73 @@ fn a_queue_pin_that_differs_from_the_runtimes_a_run_froze_is_refused() {
     );
 }
 
+#[test]
+fn a_queue_compares_its_runtimes_with_the_pins_a_run_amendment_moved_the_run_to() {
+    use crate::run_amendment::tests::{amendment, file, moving};
+    let fx = fake();
+    let frozen = r#"{"sha256": "1", "receipt_sha256": "2"}"#;
+    save(
+        &fx.run_dir(RUN_A).join("runtimes.frozen.json"),
+        &json(&format!(r#"{{"bench-tools": {frozen}}}"#)),
+    );
+    let run = fx.run_dir(RUN_A);
+    file(
+        &run,
+        1,
+        &amendment(RUN_A, 1, &moving(frozen, &"3".repeat(64)), ""),
+    );
+    assert_eq!(
+        blocked_before_launch(&fx),
+        [
+            "run-a: the queue's Rust runtime pins differ from the run's deviations/run-amendment.v1.json"
+        ]
+    );
+    file(
+        &run,
+        1,
+        &amendment(RUN_A, 1, &moving("{}", &"3".repeat(64)), ""),
+    );
+    assert_eq!(
+        blocked_before_launch(&fx),
+        [format!(
+            "run-a: {}: runtime.bench-tools.from is not the pin in runtimes.frozen.json",
+            run.join("deviations/run-amendment.v1.json").display()
+        )]
+    );
+}
+
+#[test]
+fn an_amended_run_holds_rust_to_its_amendment_commit_and_the_other_runner_files_to_its_freeze_commit()
+ {
+    let fx = fake();
+    let head = fx.head();
+    fs::create_dir_all(fx.base.join("rust/bench-tools")).expect("mkdir");
+    fs::write(fx.base.join("rust/bench-tools/Cargo.toml"), "[package]\n").expect("write");
+    git(&fx.base, &["add", "-A", "rust"]);
+    git(&fx.base, &["commit", "-qm", "crate"]);
+    let moved = fx.head();
+    let run = fx.open(RUN_A);
+    let frozen = Some(format!(
+        "run-a: the runner files differ from freeze commit {head}"
+    ));
+    assert_eq!(runtime_problem(&run, &fx.base, None), frozen);
+    assert_eq!(runtime_problem(&run, &fx.base, Some(&moved)), None);
+    fs::write(fx.base.join("bench/tools/runner.txt"), "v2\n").expect("write");
+    assert_eq!(runtime_problem(&run, &fx.base, Some(&moved)), frozen);
+    git(&fx.base, &["checkout", "--", "bench/tools"]);
+    fs::write(
+        fx.base.join("rust/bench-tools/Cargo.toml"),
+        "[package]\nname = \"x\"\n",
+    )
+    .expect("write");
+    assert_eq!(
+        runtime_problem(&run, &fx.base, Some(&moved)),
+        Some(format!(
+            "run-a: the runner files differ from run amendment commit {moved}"
+        ))
+    );
+}
+
 // --- interrupted launches ------------------------------------------------------------------------
 
 #[test]

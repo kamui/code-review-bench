@@ -61,6 +61,7 @@ pub mod review_isolation;
 pub mod review_queue;
 pub mod roster;
 pub mod ruling;
+pub mod run_amendment;
 pub mod run_cell;
 pub mod runtime_store;
 pub mod schema;

@@ -27,7 +27,8 @@
 //! - Spend must fit: filed attempts at their priced total (when the total is unknown, the attempt's whole
 //!   reservation, or its captured minimum when that is larger), plus `charges.jsonl`, plus the reserved bound of
 //!   every attempt in flight, plus this attempt's bound (`caps.attempt_usd`, else the arm's
-//!   `budget_usd_per_attempt`), at most `spend_usd - closeout_reserve_usd`.
+//!   `budget_usd_per_attempt`), at most `spend_usd - closeout_reserve_usd`. `spend_usd` is the manifest's unless a
+//!   run amendment raised it.
 //! - No filed attempt may have used more than was reserved for it: its priced total, or the captured minimum of an
 //!   unknown total, against the claim's `reserved_usd`. A reservation is an accounting bound, not a limit the
 //!   provider enforces, so such an attempt stops every launch until a `charges.jsonl` line carries
@@ -39,8 +40,8 @@
 //! `unknown`), the attempts, spend and cells in flight at claim time, and the bound reserved. `--dry-run` prints
 //! that record and claims nothing.
 //!
-//! Every command but `--status` refuses unless the run's `runtimes.frozen.json` pins this bench-tools, naming the
-//! freeze commit to run an older run from. The launch gets it as `BENCH_RUST_BENCH_TOOLS` with its SHA-256.
+//! Every command but `--status` refuses unless the run's `runtimes.frozen.json`, or its last run amendment, pins this
+//! bench-tools, naming the freeze commit to run an older run from. The launch gets it as `BENCH_RUST_BENCH_TOOLS` with its SHA-256.
 //!
 //! Before claiming a real attempt, rates-check-v1 compares the model's frozen dated rate with official provider
 //! prices, and for an arm with `step_models` each mapped model's as well, so a mapped model without a frozen pin
@@ -102,6 +103,7 @@ use crate::pyjson::{self, Dumps, Duplicates, Object, Value};
 use crate::pytext::{self, PyPath};
 use crate::rates;
 use crate::removal;
+use crate::run_amendment;
 use crate::schema::{SchemaError, Validator};
 use crate::sha256;
 use crate::skill_runner::Ran;
@@ -608,6 +610,16 @@ impl Run {
         get(&self.manifest, "caps")
     }
 
+    fn spend_cap(&self) -> R<f64> {
+        match run_amendment::read(&self.dir)
+            .map_err(Failure::Refused)?
+            .spend_usd
+        {
+            Some(raised) => Ok(raised),
+            None => required_number(get(self.caps(), "spend_usd"), "caps.spend_usd"),
+        }
+    }
+
     fn arm_entry(&self, arm: &str) -> R<&Value> {
         get(&self.manifest, "arms")
             .as_array()
@@ -1043,7 +1055,7 @@ pub(crate) fn choose(run: &Run, choice: &Choice, reason: Option<&str>) -> R<Obje
     let cell = parse_key(&key)?;
     let bound = run.attempt_bound(&get(&cell, "arm").py_str())?;
     let spent = run.spend()?;
-    let cap = required_number(get(caps, "spend_usd"), "caps.spend_usd")?;
+    let cap = run.spend_cap()?;
     let reserve = required_number(
         get(caps, "closeout_reserve_usd"),
         "caps.closeout_reserve_usd",
@@ -1153,7 +1165,7 @@ pub(crate) fn status(run: &Run) -> R<Value> {
     attempted.dedup();
     let caps = run.caps();
     let spent = run.spend()?;
-    let room = required_number(get(caps, "spend_usd"), "caps.spend_usd")?
+    let room = run.spend_cap()?
         - required_number(
             get(caps, "closeout_reserve_usd"),
             "caps.closeout_reserve_usd",
@@ -2528,6 +2540,23 @@ mod tests {
         }
         let summary = command(Action::Status, &context).expect("status");
         assert!(get(&summary, "attempts").py_eq(&Value::Int("5".into())));
+    }
+
+    #[test]
+    fn a_run_amendment_raises_the_spend_cap_a_launch_and_the_status_read() {
+        use crate::run_amendment::tests::{amendment, file, raised};
+        let fixture = fixture();
+        fixture.plan(&Plan {
+            spend_usd: 6.0,
+            ..Plan::default()
+        });
+        // The first cell's bound is 2.0; 0 + 2.0 > 6 - 5.
+        refused(&fixture.run(), &Choice::Next, None, "exceeds cap 6.00");
+        file(&fixture.run_dir, 1, &amendment(RUN, 1, "", &raised(6, 20)));
+        choose(&fixture.run(), &Choice::Next, None).expect("a cell under the raised cap");
+        let summary = status(&fixture.run()).expect("status");
+        assert!(get(&summary, "room_usd").py_eq(&Value::Float(15.0)));
+        assert!(get(get(&fixture.run().manifest, "caps"), "spend_usd").py_eq(&Value::Float(6.0)));
     }
 
     #[test]

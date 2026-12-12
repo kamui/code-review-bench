@@ -190,8 +190,8 @@ it as no dedicated toolchain; activate the manager or run the command under `mis
 ## Upgrade and rollback
 
 To upgrade, install the new version and select it (`runtime install --select`, or `runtime select SHA256`). Only
-runs frozen after that take it. An unfinished run keeps its frozen pin until it ends. Never edit a started run's
-`runtimes.frozen.json`.
+runs frozen after that take it. An unfinished run keeps its frozen pin until it ends, unless a
+[run amendment](#run-amendments) moves it. Never edit a started run's `runtimes.frozen.json`.
 
 `runtime rollback` selects the version that was selected before the current one. Like `select`, it changes
 only `selected.json` and appends to `selections.jsonl`. It reads the current selection and writes the
@@ -214,6 +214,42 @@ This writes `deviations/runtime-<name>-<old>-to-<new>.v1.json` with schema
 `rust-runtime-deviation/1`. The record holds both pins and receipts and the four statements, and the
 tool never overwrites it. It has no `predecessor` or `cause`, so attempt-diagnosis readers pass over
 it. No check reads it as permission: the queue still requires the frozen pin.
+
+### Run amendments
+
+A run amendment is the one deviation that changes what a frozen run may do. With the owner's approval it moves
+the run to another `bench-tools` build, raises its spend cap, or both. `runtimes.frozen.json` and `manifest.json`
+stay as frozen. Write it by hand as `deviations/run-amendment.v1.json`, then `v2` and so on:
+
+```json
+{
+  "version": 1,
+  "kind": "run amendment: runtime and caps",
+  "at": "2026-12-12T15:00:00Z",
+  "run": "<run id>",
+  "runtime": {"bench-tools": {
+    "from": {"sha256": "...", "receipt_sha256": "..."},
+    "to": {"sha256": "...", "receipt_sha256": "..."},
+    "commit": "<commit the new build was built from>"
+  }},
+  "caps": {"spend_usd": {"from": 800, "to": 1200}},
+  "authorization": {"by": "owner", "decided_on": "2026-12-12", "quote": "<the owner's words>"}
+}
+```
+
+- `runtime` and `caps` are each optional, but an amendment has at least one. It may also hold a `reason`, and
+  nothing else.
+- Each `from` must be the value in force: `runtimes.frozen.json` or the manifest for v1, else the latest earlier
+  amendment that changed it. `to` is a pin as `runtime pin` prints it.
+- Only `caps.spend_usd` can change, and only upward.
+- `authorization.by` must be `owner`, with the date and the owner's words.
+
+The last `to` is the run's pin. `run-cell`, its launch and `--status`, `file-attempt`, the skill runners and
+`runtime exec --run` use it and the raised cap. The queue requires its `runtimes` to equal the amended pins. It
+checks `rust` in the checkout and the build's crate tree against the amendment's `commit`, and every other runner
+file against the freeze commit. `prune-workspace` removes an attempt's forge copy of any build the run was approved
+for, frozen or amended, since an attempt keeps the build that ran it. An invalid, misnumbered or out-of-order
+amendment refuses all of these and names the file. The checks live in `rust/bench-tools/src/run_amendment.rs`.
 
 ## Platform coverage
 

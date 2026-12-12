@@ -5,9 +5,9 @@
 //! A review attempt is pruned only when it was filed `valid completed`, its native artifacts and transcript archive
 //! verify, its clone was observed unchanged and is still at the target's head with a clean tree, and its usage is
 //! metered or a line of the run's `charges.jsonl` reconciles it. Its `forge/bench-tools` goes only when it is the
-//! runtime the run's `runtimes.frozen.json` pins, so the pin restores its bytes; the rest of `forge` stays. A grading workspace is pruned only when the saved
-//! assessment receipt names its verdicts and, for a dispatched session, its clean, priced exit. Everything else in the
-//! workspace stays.
+//! runtime the run's `runtimes.frozen.json` or one of its run amendments pins, so the pin restores its bytes; the
+//! rest of `forge` stays. A grading workspace is pruned only when the saved assessment receipt names its verdicts
+//! and, for a dispatched session, its clean, priced exit. Everything else in the workspace stays.
 //!
 //! Applying checks everything twice, the second time with the workspace already open, then writes the journal
 //! `workspace-pruning.json` before the first removal. A retry after any failure finishes what the journal names, and
@@ -21,8 +21,10 @@ use crate::native_artifacts;
 use crate::pyjson::{self, Dumps, Object, Value};
 use crate::pytext::{self, PyPath};
 use crate::removal::{self, Directory, Hook, Identity, Kind, Point};
+use crate::run_amendment;
 use std::cell::RefCell;
 use std::io::Write;
+use std::os::unix::ffi::OsStrExt;
 use std::process::{Command, Stdio};
 
 /// What pruning can remove: a grading workspace's first two, and a review attempt's bench-tools copy too.
@@ -385,17 +387,23 @@ fn file_digest(mut file: std::fs::File) -> R<String> {
     }
 }
 
-/// The digest `runtimes.frozen.json` pins, once the forge bench-tools copy is found to match it: only that runtime can
-/// restore its bytes.
+/// The digest of the forge bench-tools copy, once it is found to be a runtime the run was approved for: the one
+/// `runtimes.frozen.json` pins or one a run amendment moved the run to, since an attempt keeps the build that ran
+/// it. Only a pinned runtime can restore its bytes.
 fn pinned_runtime(copy: &PyPath, run: &PyPath) -> R<String> {
-    let pinned = read(&run.join(b"runtimes.frozen.json"))?;
-    let pinned = at(at(&pinned, "bench-tools"), "sha256").as_str();
-    match pinned {
-        Some(pinned) if pinned == digest(copy)? => Ok(pinned.to_string()),
-        _ => refuse(format!(
-            "{FORGE_RUNTIME} is not the runtime runtimes.frozen.json pins"
-        )),
+    let amended = run_amendment::read(std::path::Path::new(std::ffi::OsStr::from_bytes(
+        run.as_bytes(),
+    )))
+    .map_err(failed)?;
+    let found = digest(copy)?;
+    if amended.builds.contains(&found) {
+        return Ok(found);
     }
+    refuse(if amended.builds.len() > 1 {
+        format!("{FORGE_RUNTIME} is not a runtime runtimes.frozen.json or a run amendment pins")
+    } else {
+        format!("{FORGE_RUNTIME} is not the runtime runtimes.frozen.json pins")
+    })
 }
 
 /// The workspace as verification found it.
@@ -1309,6 +1317,38 @@ mod tests {
         assert_eq!(
             fs::read_to_string(forge.join("bin/gh")).unwrap(),
             "#!/bin/sh\necho changed\n"
+        );
+    }
+
+    #[test]
+    fn a_forge_copy_of_any_build_the_run_was_approved_for_goes() {
+        use crate::run_amendment::tests::{amendment, file, moving};
+        let amended = |copy: &[u8]| {
+            let review = Review::new();
+            forge(&review, copy);
+            let run = review.scratch.0.join("bench/runs/run");
+            fs::write(run.join("manifest.json"), r#"{"run_id": "run"}"#).unwrap();
+            let from = format!(
+                r#"{{"sha256": "{}"}}"#,
+                sha256::hex_digest(b"pinned runtime")
+            );
+            let to = sha256::hex_digest(b"amended runtime");
+            file(&run, 1, &amendment("run", 1, &moving(&from, &to), ""));
+            review
+        };
+        for copy in [&b"pinned runtime"[..], b"amended runtime"] {
+            let review = amended(copy);
+            review.prune(true).unwrap();
+            assert_eq!(kept(&review.workspace), [] as [&str; 0]);
+        }
+        let review = amended(b"another runtime");
+        refused(
+            review.prune(true),
+            "forge/bench-tools is not a runtime runtimes.frozen.json or a run amendment pins",
+        );
+        assert_eq!(
+            kept(&review.workspace),
+            ["clone", "clone-cache", "forge/bench-tools"]
         );
     }
 
