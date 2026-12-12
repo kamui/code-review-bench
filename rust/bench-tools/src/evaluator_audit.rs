@@ -2788,13 +2788,11 @@ fn conclude(root: &Root, current_arg: &[u8], reconciliation_path: &[u8]) -> R<Do
     let saved = directory.join(b"reconciliation.json");
     let path = directory.join(b"conclusion.json");
     if pyvalue::exists(&saved) {
-        if !pyvalue::exists(&copy) || !is(at(&audit, "state")?, "unassessed") {
+        if !pyvalue::exists(&copy)
+            || !is(at(&audit, "state")?, "unassessed")
+            || read_bytes(&saved)? != raw
+        {
             return Err(written_once(&saved));
-        }
-        if read_bytes(&saved)? != raw {
-            return Err(Failure::Inconsistent(
-                b"saved reconciliation differs from the proposed decisions".to_vec(),
-            ));
         }
     } else {
         if pyvalue::exists(&path) {

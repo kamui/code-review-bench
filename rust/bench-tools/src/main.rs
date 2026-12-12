@@ -1772,7 +1772,7 @@ struct CalibrationArgs {
     #[arg(long, default_value = current_grading::CURRENT, allow_negative_numbers = true)]
     current: OsString,
     /// Read proposed records and queue here, keeping impact card pins relative to --current.
-    #[arg(long)]
+    #[arg(long, hide = true)]
     proposed: Option<OsString>,
     /// The new card directory for `cards`, or where `queue` writes the queue instead of printing it.
     #[arg(long, allow_negative_numbers = true)]
