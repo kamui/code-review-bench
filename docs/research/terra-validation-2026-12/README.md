@@ -48,6 +48,31 @@ Neither the registry nor [#527](https://github.com/kamui/code-review-bench/issue
 
 The plan added 179 batches from 20 runs, including 26 eligible for deterministic empty grading. All 16 Terra fingerprints matched the separate control plan. These counts describe coverage only. The published registry is unchanged and the Terra approval does not extend to the other 163 batches.
 
+### Standalone timings across the reconstructed selection
+
+**Preflight and preparation together took 12.4% longer** on the 178 pairs that both original releases could prepare. Preparation saved 919.932 s (34.8%), but preflight added 1,286.836 s. The [timings by run and target](paired-179.v1.json) include one additional pair measured separately below.
+
+| Seconds across 178 pairs | Before, `2517a29f58` | After, `1ab9770690` |
+| --- | ---: | ---: |
+| Grouped preflight | 325.973 | 1,612.809 |
+| Preparation for 152 nonempty batches | 2,342.528 | 1,613.891 |
+| Preparation for 26 empty batches | 300.048 | 108.753 |
+| Combined | 2,968.549 | 3,335.453 |
+
+Each release ran 34 grouped preflights, split by run and cache requirements. The release going first alternated by group. Preparation ran one batch at a time. The newer release shared a client probe cache and used `prepare-empty` without preflight for the 26 eligible batches. Both sides used the same saved review hashes, input fingerprints, task packets, references, rubrics and execution policies. Totals sum successful command times and exclude cleanup, the refused preflight and a repeated preparation after a scratch cache cleanup error.
+
+All 152 nonempty batches logged full base verification in both preflight and preparation on the newer release. These standalone processes cannot share the [controller's filesystem watches](../../grading-readiness.md#disk-space). The measurements include one pass with local caches and concurrent build and test activity. The 50% end-to-end grading and audit target remains unverified.
+
+#### Separate ripgrep pair
+
+The earlier release refused `n-ripgrep-2957` in `2026-11-21-claude-review-code-opus-1` because a path in backticks exposed the run and attempt names. Applying the [same blinding change](https://github.com/kamui/code-review-bench/pull/611) to both releases removed only the private directory prefix in one of 1,216 rendered reviews. The saved review stayed unchanged. The rerun preserved the relative script path and passed the identity check on both sides.
+
+| Seconds for the patched pair | Earlier release with fix | Newer release with fix |
+| --- | ---: | ---: |
+| Preflight | 4.522 | 5.541 |
+| Preparation | 7.836 | 4.657 |
+| Combined | 12.358 | 10.198 |
+
 ## Four-worker projection for [#580](https://github.com/kamui/code-review-bench/issues/580)
 
 The projection uses the [rule-v6 regrade](../rule-v6-regrade-2026-11-06/README.md). Matching archived dispatch hashes to Opus High assessment receipts yielded 193 mapped sessions out of 194 attempts. For each nonempty Terra batch, take the three nonempty sessions on the same target closest in item count, including ties. Use their median elapsed seconds between dispatch and completion. Schedule longest first on the first available worker.
