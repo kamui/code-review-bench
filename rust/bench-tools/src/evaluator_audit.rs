@@ -447,7 +447,7 @@ fn coverage(units: &[Value], field: &str) -> R<Value> {
     mapping(Map(counted), |count| Ok(int(count)))
 }
 
-fn sample_of(plan: &Value, units: &Map<Value>) -> R<Object> {
+fn sample_of(plan: &Value, units: &Map<Value>, excluded: usize) -> R<Object> {
     let mut populations: Map<Vec<Value>> = Map::default();
     for stratum in each(at(plan, "strata")?)?.iter() {
         let name = at(stratum, "id")?;
@@ -498,6 +498,12 @@ fn sample_of(plan: &Value, units: &Map<Value>) -> R<Object> {
         object(vec![("tasks", tasks), ("configurations", configurations)]),
     );
     found.insert("batches".to_string(), Value::Array(listed));
+    if excluded > 0 {
+        found.insert(
+            "deterministic_empty_units_excluded".to_string(),
+            int(excluded),
+        );
+    }
     Ok(found)
 }
 
@@ -558,12 +564,12 @@ fn drawn_sample(root: &Root, current: &[u8]) -> R<(PyPath, Value)> {
     }
     let audits = current_grading::read_json(&root.local(current)?.join(b"audits.json"))?;
     let plan = at(&audits, "plan")?;
-    let units = units_of(
+    let (units, excluded) = units_of(
         &current_grading::inventory(root)?,
         at(&current_grading::read_json(&grades)?, "batches")?,
         at(&sample, "tasks")?,
     )?;
-    for (field, value) in sample_of(plan, &units)?.iter() {
+    for (field, value) in sample_of(plan, &units, excluded)?.iter() {
         if !pyvalue::get(&sample, field)?.py_eq(value) {
             return Err(Failure::Inconsistent(
                 b"sample.json is not the draw that the pinned grades, the task facts it pins, the declared sizes and \
@@ -1073,12 +1079,20 @@ fn task_of<'a>(tasks: &'a Value, target: &Value) -> R<&'a Value> {
     }
 }
 
-fn units_of(selected: &Value, batches: &Value, tasks: &Value) -> R<Map<Value>> {
+/// The audit units of `batches`, and how many units the batches filed without a grader hold: a batch whose reviews
+/// were all admitted, parsed and empty has deterministic verdicts, so its units stay out of the strata.
+fn units_of(selected: &Value, batches: &Value, tasks: &Value) -> R<(Map<Value>, usize)> {
     let cells = keyed(at(selected, "cells")?, "id")?;
     let attempts = keyed(at(selected, "attempts")?, "id")?;
     let empty = Value::Object(Object::default());
     let mut found: Vec<(Value, Value)> = Vec::new();
+    let mut excluded = 0;
     for batch in each(batches)?.iter() {
+        let before = found.len();
+        let deterministic = is(
+            at(at(batch, "assessor")?, "kind")?,
+            crate::grade::DETERMINISTIC_EMPTY,
+        );
         let task = task_of(tasks, at(batch, "target")?)?;
         for review in each(at(batch, "reviews")?)?.iter() {
             let attempt_id = at(review, "attempt_id")?;
@@ -1182,6 +1196,10 @@ fn units_of(selected: &Value, batches: &Value, tasks: &Value) -> R<Map<Value>> {
                 }
             }
         }
+        if deterministic {
+            excluded += found.len() - before;
+            found.truncate(before);
+        }
     }
     let identifiers = found
         .iter()
@@ -1203,7 +1221,7 @@ fn units_of(selected: &Value, batches: &Value, tasks: &Value) -> R<Map<Value>> {
             .into_bytes(),
         ));
     }
-    Ok(Map(found))
+    Ok((Map(found), excluded))
 }
 
 fn draw(root: &Root, current: &[u8]) -> R<Done> {
@@ -1285,10 +1303,8 @@ fn draw(root: &Root, current: &[u8]) -> R<Done> {
     let directory = root.local(current)?;
     let out = audit_dir(root, current)?;
     let tasks = task_facts(&documents)?;
-    let sample = sample_of(
-        plan,
-        &units_of(&selected, at(documents.get("grade"), "batches")?, &tasks)?,
-    )?;
+    let (units, excluded) = units_of(&selected, at(documents.get("grade"), "batches")?, &tasks)?;
+    let sample = sample_of(plan, &units, excluded)?;
     let mut record = Object::default();
     record.insert("contract".to_string(), text("evaluator-audit-sample/v2"));
     record.insert("drawn_at".to_string(), now());
@@ -3144,6 +3160,47 @@ mod tests {
         assert!(holds(b"/a/b", b"/a/b/c"));
         assert!(!holds(b"/a/b", b"/a/bc"));
         assert!(holds(b"/", b"/x"));
+    }
+
+    #[test]
+    fn a_batch_filed_without_a_grader_holds_no_sampled_unit() {
+        let parse = |text: &str| pyvalue::loads(text).unwrap();
+        let selected = parse(
+            r#"{"cells": [{"id": "c1", "configuration": "x"}, {"id": "c2", "configuration": "x"}],
+                "attempts": [{"id": "r1/a1", "cell": "c1", "admission": {"state": "admitted"}},
+                             {"id": "r1/a2", "cell": "c2", "admission": {"state": "admitted"}}]}"#,
+        );
+        let tasks = parse(
+            r#"{"t-1": {"known_problems": {"f1": null, "f2": null}, "control": "none"},
+                "t-2": {"known_problems": {"f3": null}, "control": "none"}}"#,
+        );
+        let batch = |target: &str, attempt: &str, kind: &str| {
+            format!(
+                r#"{{"run": "runs/r1", "target": "{target}", "assessor": {{"kind": "{kind}"}},
+                    "reviews": [{{"attempt_id": "{attempt}", "claims": []}}]}}"#
+            )
+        };
+        let batches = parse(&format!(
+            "[{}, {}]",
+            batch("t-1", "a1", "dispatch"),
+            batch("t-2", "a2", crate::grade::DETERMINISTIC_EMPTY)
+        ));
+        let (units, excluded) = units_of(&selected, &batches, &tasks).unwrap();
+        let identifiers: Vec<String> = units.0.iter().map(|(id, _)| id.py_str()).collect();
+        assert_eq!(identifiers, ["r1/a1#f1", "r1/a1#f2"]);
+        assert_eq!(excluded, 1);
+        let plan = parse(
+            r#"{"seed":"test","strata":[{"id":"missed","unit":"family-review"}],"sample":{"sizes":[{"stratum":"missed","size":"all"}]}}"#,
+        );
+        let sample = sample_of(&plan, &units, excluded).unwrap();
+        assert_eq!(
+            sample
+                .get("deterministic_empty_units_excluded")
+                .unwrap()
+                .py_str(),
+            "1"
+        );
+        assert_eq!(sample.get("units").unwrap().as_array().unwrap().len(), 2);
     }
 
     #[test]

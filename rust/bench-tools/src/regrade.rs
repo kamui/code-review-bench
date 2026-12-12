@@ -981,6 +981,7 @@ struct Controller<'e> {
     /// Rows whose latest attempt `grade prepare` is preparing, and rows whose latest attempt has its key.
     preparing: BTreeSet<usize>,
     prepared: HashSet<usize>,
+    deterministic: HashSet<usize>,
     /// Mapped or blocked attempts waiting for their archive, and the number being archived.
     unarchived: VecDeque<(usize, PathBuf)>,
     archiving: usize,
@@ -1166,6 +1167,7 @@ impl<'e> Controller<'e> {
             queue: VecDeque::new(),
             preparing: BTreeSet::new(),
             prepared: HashSet::new(),
+            deterministic: HashSet::new(),
             unarchived: VecDeque::new(),
             archiving: 0,
             retries_per_batch,
@@ -1453,6 +1455,28 @@ impl<'e> Controller<'e> {
             .map_or(&[], Vec::as_slice)
     }
 
+    fn eligible_for_empty(&self, index: usize) -> bool {
+        let reviews = self.reviews(index);
+        !reviews.is_empty() && reviews.iter().all(|review| {
+            if !matches!(optional(review, "items"), Some(Value::Int(n)) if n == "0")
+                || !matches!(optional(review, "parseStatus").and_then(Value::as_str), Some("parsed" | "empty"))
+                || optional(review, "admission")
+                    .and_then(|admission| optional(admission, "state"))
+                    .and_then(Value::as_str) != Some("admitted")
+            {
+                return false;
+            }
+            optional(review, "review")
+                .and_then(|pin| optional(pin, "path"))
+                .and_then(Value::as_str)
+                .and_then(|path| read_json(&self.root.join(path)).ok())
+                .is_some_and(|doc| {
+                    crate::grade::clean_parse(&doc)
+                        && matches!(optional(&doc, "items"), Some(Value::Array(items)) if items.is_empty())
+                })
+        })
+    }
+
     fn check_inputs(&self, index: usize) -> R<()> {
         if let Some(reference) = optional(&self.authorization.value, "cacheReplacements") {
             checked(&self.root, reference)?;
@@ -1736,6 +1760,9 @@ impl<'e> Controller<'e> {
         let mut runs: Vec<(String, Vec<String>)> = Vec::new();
         for index in self.queue.clone() {
             self.check_inputs(index)?;
+            if self.deterministic.contains(&index) {
+                continue;
+            }
             let (run, target) = self.batch(index);
             match runs.iter_mut().find(|(name, _)| *name == run) {
                 Some((_, targets)) => targets.push(target),
@@ -1760,6 +1787,8 @@ impl<'e> Controller<'e> {
                 self.grader.model.clone().into(),
                 "--expected-cli-version".into(),
                 self.cli_version.clone().into(),
+                "--probe-cache".into(),
+                self.directory.join("client-probe").into(),
             ];
             args.extend(self.context.iter().cloned());
             for target in targets {
@@ -1856,6 +1885,10 @@ impl<'e> Controller<'e> {
             Some(budget) => args.extend(["--max-budget-usd".into(), budget.cents().into()]),
         }
         args.extend(["--timeout".into(), self.grader.timeout.to_string().into()]);
+        args.extend([
+            "--probe-cache".into(),
+            self.directory.join("client-probe").into(),
+        ]);
         Ok(args)
     }
 
@@ -1875,9 +1908,14 @@ impl<'e> Controller<'e> {
             self.prepared.insert(index);
             return Ok(None);
         }
+        let step = if self.deterministic.contains(&index) {
+            "prepare-empty"
+        } else {
+            "prepare"
+        };
         let mut args: Vec<OsString> = vec![
             "grade".into(),
-            "prepare".into(),
+            step.into(),
             "--run".into(),
             run.into(),
             "--target".into(),
@@ -1999,6 +2037,64 @@ impl<'e> Controller<'e> {
         })))
     }
 
+    /// File a prepared empty batch's deterministic verdicts: no reservation, quota reading or session.
+    fn file_empty(&mut self, index: usize) -> R<()> {
+        let (run, target) = self.batch(index);
+        self.check_inputs(index)?;
+        let attempt = self.latest_attempt(index)?;
+        let work = resolved(&attempt.join("work"))?;
+        let key = attempt.join("key.json");
+        let fingerprint = self
+            .planned
+            .get(&(run.clone(), target.clone()))
+            .cloned()
+            .unwrap_or_default();
+        if optional(&read_json(&key)?, "input_fingerprint").and_then(Value::as_str)
+            != Some(fingerprint.as_str())
+        {
+            return Err(format!(
+                "prepared inputs differ from the authorized plan: {}",
+                shown(&attempt)
+            ));
+        }
+        let map_log = unused_log(&attempt.join("map.log"))?;
+        let code = self.step(
+            vec![
+                "grade".into(),
+                "map-empty".into(),
+                "--root".into(),
+                self.root.clone().into(),
+                "--work".into(),
+                work.into(),
+                "--key".into(),
+                key.into(),
+            ],
+            &map_log,
+        )?;
+        if code != 0 {
+            self.set(index, "state", string("mapping-failed"));
+            say(&tail(&map_log, 2400));
+            return self.block(
+                "failed",
+                format!("Mapping failed for {run}/{target}"),
+                exit(code),
+            );
+        }
+        self.set(index, "blockedChecks", Value::Array(Vec::new()));
+        self.set(index, "blockedAttempt", Value::Null);
+        self.set(index, "assessor", string(crate::grade::DETERMINISTIC_EMPTY));
+        self.set(index, "state", string("mapped"));
+        self.set(index, "inputFingerprint", string(fingerprint));
+        self.unset(index, "evidence");
+        self.unarchived.push_back((index, attempt));
+        self.completed += 1;
+        self.save_running()?;
+        say(&format!(
+            "Mapped {run}/{target} without a grader: every review is admitted, parsed and empty"
+        ));
+        Ok(())
+    }
+
     fn limited(&self, limit: Option<usize>, extra: usize) -> bool {
         limit.is_some_and(|limit| limit > 0 && self.completed + extra >= limit)
     }
@@ -2052,7 +2148,19 @@ impl<'e> Controller<'e> {
         if self.queue.is_empty() || self.stopped.is_some() || self.limited(limit, 0) {
             return Ok(());
         }
-        let quoted = self.quote(self.queue[0]);
+        for &index in &self.queue {
+            if self.eligible_for_empty(index) {
+                self.deterministic.insert(index);
+            }
+        }
+        let Some(&first_paid) = self
+            .queue
+            .iter()
+            .find(|index| !self.deterministic.contains(*index))
+        else {
+            return Ok(());
+        };
+        let quoted = self.quote(first_paid);
         let funded = match quoted {
             Ok(quote) => self.fundable(quote.budget, quote.settled),
             Err(error) => Err(error),
@@ -2096,10 +2204,20 @@ impl<'e> Controller<'e> {
         let mut jobs = Vec::new();
         while let Some(&index) = self.queue.front() {
             if self.stopped.is_some()
-                || self.active.len() >= workers
                 || self.limited(limit, self.active.len())
                 || !self.prepared.contains(&index)
             {
+                break;
+            }
+            if self.deterministic.contains(&index) {
+                self.queue.pop_front();
+                self.prepared.remove(&index);
+                let outcome = self.file_empty(index);
+                let label = self.label(index);
+                self.guarded(&label, outcome)?;
+                continue;
+            }
+            if self.active.len() >= workers {
                 break;
             }
             let outcome = self.launch(index);
@@ -2162,8 +2280,9 @@ impl<'e> Controller<'e> {
                             let _ = sender.send(Event::Prepared(index, code));
                         });
                     }
+                    let filed = self.completed;
                     let launched = self.launches(limit, workers)?;
-                    if launched.is_empty() {
+                    if launched.is_empty() && self.completed == filed {
                         break;
                     }
                     for job in launched {
