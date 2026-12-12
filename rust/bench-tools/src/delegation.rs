@@ -9,6 +9,7 @@ use crate::ruling::summary::{self, Pair};
 use crate::ruling::{Repo, record};
 
 pub mod v3;
+pub mod v4;
 
 pub const POLICY: &str = "bench/grading/delegation.v2.json";
 const GATE: &str = r#"{"blind_answers": 2, "blind_confidence": "high", "recommender": "same-outcome",
