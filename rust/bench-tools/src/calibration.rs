@@ -1076,9 +1076,9 @@ fn load(root: &Root, current: &[u8]) -> R<Documents> {
     Ok(documents)
 }
 
-fn check(root: &Root, current: &[u8]) -> R<(Vec<String>, Documents)> {
+fn check(root: &Root, current: &[u8], card_source: &[u8]) -> R<(Vec<String>, Documents)> {
     let documents = load(root, current)?;
-    let (mut problems, cards) = impact_problems(root, &documents, current)?;
+    let (mut problems, cards) = impact_problems(root, &documents, card_source)?;
     problems.extend(scope_problems(root, &documents)?);
     problems.extend(control_problems(&documents)?);
     problems.extend(audit_problems(root, &documents)?);
@@ -1172,13 +1172,15 @@ fn write_cards(
 pub fn run(
     root: &[u8],
     operation: &str,
-    current: &[u8],
+    card_source: &[u8],
+    proposed: Option<&[u8]>,
     out: Option<&[u8]>,
     key: Option<&[u8]>,
 ) -> R<Outcome> {
     let root = Root::new(root)?;
+    let current = proposed.unwrap_or(card_source);
     if operation == "check" {
-        let (problems, documents) = check(&root, current)?;
+        let (problems, documents) = check(&root, current, card_source)?;
         if !problems.is_empty() {
             return Ok(Outcome::Problems(lines(&problems)));
         }
@@ -1206,7 +1208,7 @@ pub fn run(
         return Ok(Outcome::Done(line.into_bytes()));
     }
     let documents = load(&root, current)?;
-    let (problems, cards) = impact_problems(&root, &documents, current)?;
+    let (problems, cards) = impact_problems(&root, &documents, card_source)?;
     if operation == "queue" {
         let text = format!("{}\n", current_grading::dumps(&queue(&documents, &cards)?));
         return match out {

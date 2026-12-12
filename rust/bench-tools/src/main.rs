@@ -100,6 +100,9 @@ enum Cli {
     /// Prepare, preflight, dispatch, validate, map or invalidate a blind grading batch.
     #[command(subcommand, infer_long_args = true)]
     Grade(GradeCommand),
+    /// Grade an approved cohort and route adjudications under the adopted policy.
+    #[command(subcommand)]
+    GradePipeline(bench_tools::grade_pipeline::Command),
     /// Plan the current grading queue without altering saved reviews or grades, as methodology.py does.
     #[command(infer_long_args = true)]
     Methodology(MethodologyArgs),
@@ -1773,6 +1776,9 @@ struct CalibrationArgs {
     /// The current record directory under the root.
     #[arg(long, default_value = current_grading::CURRENT, allow_negative_numbers = true)]
     current: OsString,
+    /// Read proposed records and queue here, keeping impact card pins relative to --current.
+    #[arg(long, hide = true)]
+    proposed: Option<OsString>,
     /// The new card directory for `cards`, or where `queue` writes the queue instead of printing it.
     #[arg(long, allow_negative_numbers = true)]
     out: Option<OsString>,
@@ -5827,6 +5833,10 @@ fn run_calibration(arguments: &CalibrationArgs) -> Result<ExitCode, ExitCode> {
         pytext::os_bytes(&arguments.root),
         &arguments.operation,
         pytext::os_bytes(&arguments.current),
+        arguments
+            .proposed
+            .as_ref()
+            .map(|path| pytext::os_bytes(path)),
         arguments.out.as_ref().map(|out| pytext::os_bytes(out)),
         arguments.key.as_ref().map(|key| pytext::os_bytes(key)),
     );
@@ -6438,6 +6448,12 @@ fn main() -> ExitCode {
         Cli::Runtime(command) => run_runtime(command),
         Cli::Redaction(command) => run_redaction(command),
         Cli::CurrentGrading(arguments) => run_current_grading(arguments),
+        Cli::GradePipeline(command) => bench_tools::grade_pipeline::run(command)
+            .map(|()| ExitCode::SUCCESS)
+            .map_err(|message| {
+                eprintln!("bench-tools grade-pipeline: {message}");
+                ExitCode::from(2)
+            }),
         Cli::Methodology(arguments) => run_methodology(&arguments),
         Cli::Grade(command) => run_grade(command),
         Cli::Calibration(arguments) => run_calibration(&arguments),
