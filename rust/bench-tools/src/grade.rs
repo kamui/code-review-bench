@@ -389,8 +389,7 @@ pub fn empty_verdicts<'t>(tokens: impl Iterator<Item = &'t str>) -> String {
     format!("{}\n", dumps(&verdicts, true))
 }
 
-/// `grade.render(doc)`: the normalized review as graders read it, with each source link's private attempt
-/// directory removed.
+/// The normalized review with private attempt directories removed from links and inline paths.
 pub fn render(doc: &Value) -> R<String> {
     normalize_review::render(doc)
         .map(|text| source::blind(&text))
