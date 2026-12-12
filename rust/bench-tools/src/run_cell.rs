@@ -388,6 +388,12 @@ fn read_text(path: &Path) -> R<String> {
     Ok(pytext::universal_newlines(&text))
 }
 
+fn publish_claim(directory: &Path, claim: &Object) -> R<()> {
+    let path = directory.join("cell.json");
+    file_attempt::publish(&display(&path), &indented(&Value::Object(claim.clone())))
+        .map_err(os_error(&path))
+}
+
 fn write(path: &Path, content: &str) -> R<()> {
     fs::write(path, content).map_err(os_error(path))
 }
@@ -924,7 +930,7 @@ fn check_target(run: &Run, context: &Context<'_>, target: &str) -> R<PathBuf> {
 }
 
 /// The cell to dispatch, with its predecessor and replacement index, or a refusal.
-fn choose(run: &Run, choice: &Choice, reason: Option<&str>) -> R<Object> {
+pub(crate) fn choose(run: &Run, choice: &Choice, reason: Option<&str>) -> R<Object> {
     let mut attempted: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for attempt in run.attempt_ids() {
         attempted
@@ -1554,10 +1560,7 @@ fn prepare(run: &Run, context: &Context<'_>, directory: &Path, claim: &mut Objec
     )?;
     claim.insert("input_sha256".to_string(), text(&input_sha));
     claim.insert("policy_sha256".to_string(), text(&policy_sha));
-    write(
-        &directory.join("cell.json"),
-        &indented(&Value::Object(claim.clone())),
-    )?;
+    publish_claim(directory, claim)?;
     let client = match kind.as_str() {
         "codex-skill" => Some("codex"),
         "claude-skill" => Some("claude"),
@@ -1622,10 +1625,7 @@ fn record_launch(directory: &Path, claim: &mut Object, done: &Ran, skill_runner:
                 "prompt_source".to_string(),
                 text("runner-assembled input.md"),
             );
-            write(
-                &directory.join("cell.json"),
-                &indented(&Value::Object(claim.clone())),
-            )?;
+            publish_claim(directory, claim)?;
         }
     }
     Ok(())
@@ -2082,10 +2082,7 @@ fn claim_and_run(
     let directory = context.work.join(&attempt);
     fs::create_dir(&directory).map_err(os_error(&directory))?;
     write(&directory.join("rates.json"), &indented(&snapshot))?;
-    write(
-        &directory.join("cell.json"),
-        &indented(&Value::Object(claim.clone())),
-    )?;
+    publish_claim(&directory, &claim)?;
     drop(lock);
     dispatch(&Run::load(context)?, context, &attempt, &mut claim)?;
     let record = file(&Run::load(context)?, context, &attempt, None, None)?;
