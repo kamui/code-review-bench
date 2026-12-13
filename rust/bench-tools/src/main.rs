@@ -2233,6 +2233,9 @@ enum GradingCommand {
     /// Run the installed Codex client against a local fake API that calls each grading tool, without a model call.
     #[command(infer_long_args = true)]
     ProbeCodex {
+        /// The model to exercise from the pinned grading catalogs.
+        #[arg(long, default_value = "gpt-6-luna")]
+        model: String,
         /// A new directory that keeps the fake API's requests, the client's logs and the receipt.
         #[arg(long, allow_negative_numbers = true)]
         evidence_dir: Option<PathBuf>,
@@ -6409,10 +6412,13 @@ fn main() -> ExitCode {
             "client enforcement probe failed",
             review_isolation::own_executable().and_then(|own| grade::client::probe_claude(&own)),
         ),
-        Cli::Grading(GradingCommand::ProbeCodex { evidence_dir }) => grading_probe(
+        Cli::Grading(GradingCommand::ProbeCodex {
+            model,
+            evidence_dir,
+        }) => grading_probe(
             "Codex grading compatibility probe failed",
             review_isolation::own_executable().and_then(|own| {
-                grade::client::probe_codex(Path::new("."), &own, evidence_dir.as_deref())
+                grade::client::probe_codex(Path::new("."), &own, &model, evidence_dir.as_deref())
             }),
         ),
         Cli::Grading(GradingCommand::ProbePi { model }) => grading_probe(
