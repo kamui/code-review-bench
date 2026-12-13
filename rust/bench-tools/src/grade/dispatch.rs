@@ -249,6 +249,12 @@ fn client_preflight(runner: &Runner, grader: &Client) -> R<String> {
         return client::pi::preflight(expected, &home, model).or_else(inconsistent);
     }
     if kind == Kind::Codex {
+        if model == client::ASTRA_63 && expected != client::ASTRA_63_CLI {
+            return inconsistent(format!(
+                "Astra 6.3 requires Codex CLI {}",
+                client::ASTRA_63_CLI
+            ));
+        }
         if codex_efforts(runner, model)?.is_none() {
             return inconsistent(format!(
                 "Codex model {model} has no pinned grading tool profile"
@@ -271,21 +277,7 @@ fn client_preflight(runner: &Runner, grader: &Client) -> R<String> {
 
 /// The efforts the pinned Codex catalog offers `model`, or `None` when it has no tool profile for the model.
 fn codex_efforts(runner: &Runner, model: &str) -> R<Option<Vec<String>>> {
-    let catalog = current::read_json(&runner.checkout.join(client::CATALOG.as_bytes()))?;
-    let profile = get(&catalog, "models")
-        .and_then(Value::as_array)
-        .unwrap_or_default()
-        .iter()
-        .find(|entry| get(entry, "slug").and_then(Value::as_str) == Some(model));
-    Ok(profile.map(|profile| {
-        get(profile, "supported_reasoning_levels")
-            .and_then(Value::as_array)
-            .unwrap_or_default()
-            .iter()
-            .filter_map(|level| get(level, "effort").and_then(Value::as_str))
-            .map(str::to_string)
-            .collect()
-    }))
+    client::catalog_efforts(&runner.checkout.to_path_buf(), model).map_err(input)
 }
 
 /// Refuse an effort the client does not offer for the model, before the probe, the fresh home or the session.
@@ -310,9 +302,12 @@ fn check_effort(runner: &Runner, grader: &Client, effort: &str) -> R<()> {
 /// The client's own enforcement probe against a local fake API; no model is called.
 fn client_probe(runner: &Runner, model: &str) -> R<Value> {
     let probed = match Kind::of(model) {
-        Kind::Codex => {
-            client::probe_codex(&runner.checkout.to_path_buf(), &runner.executable, None)
-        }
+        Kind::Codex => client::probe_codex(
+            &runner.checkout.to_path_buf(),
+            &runner.executable,
+            model,
+            None,
+        ),
         Kind::Claude => client::probe_claude(&runner.executable),
         Kind::Pi => client::pi::probe(&runner.executable, model),
     };
@@ -349,7 +344,9 @@ fn probe_identity(runner: &Runner, model: &str) -> R<Value> {
     if kind == Kind::Codex {
         identity.push((
             "catalog_sha256",
-            file_digest(&runner.checkout.to_path_buf().join(client::CATALOG))?,
+            Value::Str(sha256::hex_digest(
+                &client::catalog_bytes(&runner.checkout.to_path_buf(), model).map_err(input)?,
+            )),
         ));
     }
     Ok(object(identity))
@@ -1240,6 +1237,7 @@ fn run_codex(
     clean_context::prepare(work).map_err(input)?;
     client::configure_codex(
         &runner.checkout.to_path_buf(),
+        &options.client.model,
         work,
         &runner.executable,
         &[

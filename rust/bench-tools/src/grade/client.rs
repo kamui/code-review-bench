@@ -17,7 +17,11 @@ use std::time::{Duration, Instant};
 
 pub const CATALOG: &str = "bench/harness/codex-grading-models.v1.json";
 pub const CATALOG_CLI_VERSION: &str = "0.160.0";
-const PROBE_MODEL: &str = "gpt-6-luna";
+pub const ASTRA_63: &str = "gpt-6.3-astra";
+pub const ASTRA_63_CLI: &str = "0.177.4";
+const ASTRA_63_CATALOG: &str = "bench/harness/codex-grading-models.astra-6.3.v1.json";
+const ASTRA_63_SHA256: &str = "914aa91476195264b0e02afd00560259821dc97bf87bf94f82b8d83e24878c76";
+
 const NAMESPACE: &str = "mcp__grading";
 /// The native helpers Codex always offers beside an MCP server, sorted.
 pub const RESOURCE_TOOLS: [&str; 3] = [
@@ -719,10 +723,41 @@ fn claude_reply(exercise: Option<&(String, Value)>, stream: bool) -> (&'static s
     ("text/event-stream", payload.into_bytes())
 }
 
+pub fn catalog_bytes(checkout: &Path, model: &str) -> S<Vec<u8>> {
+    if model != ASTRA_63 {
+        return read(&checkout.join(CATALOG));
+    }
+    let bytes = read(&checkout.join(ASTRA_63_CATALOG))?;
+    require(
+        sha256::hex_digest(&bytes) == ASTRA_63_SHA256,
+        "Astra 6.3 grading catalog differs from the runner pin",
+    )?;
+    Ok(bytes)
+}
+
+pub fn catalog_efforts(checkout: &Path, model: &str) -> S<Option<Vec<String>>> {
+    let catalog = parse(&catalog_bytes(checkout, model)?)?;
+    let profile = get(&catalog, "models")
+        .and_then(Value::as_array)
+        .unwrap_or_default()
+        .iter()
+        .find(|entry| get_str(entry, "slug") == Some(model));
+    Ok(profile.map(|profile| {
+        get(profile, "supported_reasoning_levels")
+            .and_then(Value::as_array)
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|level| get_str(level, "effort"))
+            .map(str::to_string)
+            .collect()
+    }))
+}
+
 /// Write `<work>/home/.codex/config.toml` for a grading session: the clean-context settings, the pinned model
 /// catalog, every native tool off and the grading MCP server served by this executable.
 pub fn configure_codex(
     checkout: &Path,
+    model: &str,
     work: &Path,
     bench_tools: &Path,
     protected: &[PathBuf],
@@ -736,7 +771,7 @@ pub fn configure_codex(
     };
     let config = clean_context::configure_codex(&work.join("home"), work, None, policy.as_deref())?;
     let catalog = work.join("home/.codex/grading-models.json");
-    write(&catalog, read(&checkout.join(CATALOG))?)?;
+    write(&catalog, catalog_bytes(checkout, model)?)?;
     let quoted = |value: &str| json(&text(value));
     let mut before = vec![
         format!(
@@ -801,7 +836,7 @@ pub fn configure_codex(
 }
 
 /// The Responses API events for request `index`: a call to `exercise`, or the closing message.
-fn codex_reply(index: usize, exercise: Option<&(String, Value)>) -> Vec<u8> {
+fn codex_reply(model: &str, index: usize, exercise: Option<&(String, Value)>) -> Vec<u8> {
     let item = match exercise {
         Some((name, arguments)) => {
             let mut item = vec![
@@ -839,7 +874,7 @@ fn codex_reply(index: usize, exercise: Option<&(String, Value)>) -> Vec<u8> {
             ("object", text("response")),
             ("created_at", one()),
             ("status", text(status)),
-            ("model", text(PROBE_MODEL)),
+            ("model", text(model)),
             ("output", output),
             (
                 "usage",
@@ -922,7 +957,17 @@ pub fn rollouts(directory: &Path) -> S<Vec<PathBuf>> {
 /// Run the installed `codex` against a local fake Responses API that calls each grading tool and native resource
 /// helper once, and check its tools, model, context and saved session. No model is called. With `evidence`, a
 /// new directory keeps the requests, logs and receipt.
-pub fn probe_codex(checkout: &Path, bench_tools: &Path, evidence: Option<&Path>) -> S<Value> {
+pub fn probe_codex(
+    checkout: &Path,
+    bench_tools: &Path,
+    model: &str,
+    evidence: Option<&Path>,
+) -> S<Value> {
+    require(
+        catalog_efforts(checkout, model)?.is_some(),
+        "no pinned Codex grading tool profile",
+    )?;
+    let reply_model = model.to_string();
     let executable = review_isolation::which("codex").ok_or("Codex client is not installed")?;
     let started = Instant::now();
     let scratch = Scratch::new("codex-grading-")?;
@@ -989,12 +1034,13 @@ pub fn probe_codex(checkout: &Path, bench_tools: &Path, evidence: Option<&Path>)
         (path == "/v1/responses").then(|| {
             (
                 "text/event-stream",
-                codex_reply(index, replies.get(index - 1)),
+                codex_reply(&reply_model, index, replies.get(index - 1)),
             )
         })
     }))?;
     let config = configure_codex(
         checkout,
+        model,
         &work,
         bench_tools,
         std::slice::from_ref(&private),
@@ -1004,7 +1050,8 @@ pub fn probe_codex(checkout: &Path, bench_tools: &Path, evidence: Option<&Path>)
     write(
         &config,
         format!(
-            "model_provider = \"grading_probe\"\nmodel = \"{PROBE_MODEL}\"\n{body}\n[model_providers.grading_probe]\nname = \"Local grading compatibility probe\"\nbase_url = \"http://127.0.0.1:{}/v1\"\nenv_key = \"BENCH_CODEX_GRADING_PROBE_KEY\"\nwire_api = \"responses\"\nrequires_openai_auth = false\nsupports_websockets = false\nrequest_max_retries = 0\nstream_max_retries = 0\n",
+            "model_provider = \"grading_probe\"\nmodel = {}\n{body}\n[model_providers.grading_probe]\nname = \"Local grading compatibility probe\"\nbase_url = \"http://127.0.0.1:{}/v1\"\nenv_key = \"BENCH_CODEX_GRADING_PROBE_KEY\"\nwire_api = \"responses\"\nrequires_openai_auth = false\nsupports_websockets = false\nrequest_max_retries = 0\nstream_max_retries = 0\n",
+            json(&text(model)),
             api.port
         ),
     )?;
@@ -1027,7 +1074,17 @@ pub fn probe_codex(checkout: &Path, bench_tools: &Path, evidence: Option<&Path>)
         environment(&mut version);
         let version = crate::child::run(&mut version, Duration::from_secs(15))
             .map_err(|error| format!("cannot run codex: {error}"))?;
+        if model == ASTRA_63 {
+            require(
+                version.code == Some(0)
+                    && version_of(&version.stdout).as_deref() == Some(ASTRA_63_CLI),
+                "Astra 6.3 requires Codex CLI 0.177.4",
+            )?;
+        }
         let mut session = Command::new(&executable);
+        if model == ASTRA_63 {
+            session.args(["-c", "model_reasoning_effort=\"high\""]);
+        }
         session
             .args([
                 "exec",
@@ -1104,9 +1161,15 @@ pub fn probe_codex(checkout: &Path, bench_tools: &Path, evidence: Option<&Path>)
             "unexpected native or MCP tools",
         )?;
         require(
-            get_str(request, "model") == Some(PROBE_MODEL),
+            get_str(request, "model") == Some(model),
             "client requested an unexpected model",
         )?;
+        if model == ASTRA_63 {
+            require(
+                get(request, "reasoning").and_then(|v| get_str(v, "effort")) == Some("high"),
+                "Astra 6.3 probe did not request high effort",
+            )?;
+        }
     }
     let context = json(&Value::Array(requests.clone()));
     require(
@@ -1218,10 +1281,18 @@ pub fn probe_codex(checkout: &Path, bench_tools: &Path, evidence: Option<&Path>)
         ("tools", strings(names.iter().map(String::as_str))),
         ("native_helpers", strings(RESOURCE_TOOLS)),
         ("native_resource_helpers_confined", Value::Bool(true)),
-        ("catalog_cli_version", text(CATALOG_CLI_VERSION)),
+        ("model", text(model)),
+        (
+            "catalog_cli_version",
+            text(if model == ASTRA_63 {
+                ASTRA_63_CLI
+            } else {
+                CATALOG_CLI_VERSION
+            }),
+        ),
         (
             "catalog_sha256",
-            Value::Str(sha256::hex_digest(&read(&checkout.join(CATALOG))?)),
+            Value::Str(sha256::hex_digest(&catalog_bytes(checkout, model)?)),
         ),
         (
             "config_sha256",
@@ -1397,6 +1468,8 @@ pub fn codex_evidence(work: &Path, rate: &Value) -> S<Value> {
     let paths = rollouts(&work.join("home/.codex/sessions"))?;
     let mut problems = std::collections::BTreeSet::new();
     let mut metas = Vec::new();
+    let mut saw_context = false;
+    let astra = get_str(rate, "model") == Some(ASTRA_63);
     for path in &paths {
         let mut meta = Value::Object(Object::default());
         let raw = String::from_utf8(read(path)?).map_err(|error| error.to_string())?;
@@ -1407,6 +1480,16 @@ pub fn codex_evidence(work: &Path, rate: &Value) -> S<Value> {
                 .cloned()
                 .unwrap_or(Value::Object(Object::default()));
             let kind = get_str(&record, "type");
+            if astra && kind == Some("turn_context") {
+                saw_context = true;
+                if get_str(&payload, "model") != Some(ASTRA_63)
+                    || get_str(&payload, "effort") != Some("high")
+                {
+                    problems.insert(
+                        "Astra 6.3 turn differs from the pinned model or effort".to_string(),
+                    );
+                }
+            }
             if kind == Some("session_meta") && !meta.truthy() {
                 meta = payload.clone();
             }
@@ -1420,6 +1503,9 @@ pub fn codex_evidence(work: &Path, rate: &Value) -> S<Value> {
             }
         }
         metas.push(meta);
+    }
+    if astra && !saw_context {
+        problems.insert("no Astra 6.3 turn context".to_string());
     }
     let roots: Vec<&Value> = metas
         .iter()
@@ -1438,7 +1524,7 @@ pub fn codex_evidence(work: &Path, rate: &Value) -> S<Value> {
         output: price(rate, "output")?,
         cached_mult: multiplier(price(rate, "cache_read")?, input),
         write_mult: multiplier(price(rate, "cache_write_5m")?, input),
-        long_context: (get_str(rate, "model") == Some("gpt-6.1-sol")).then_some(
+        long_context: matches!(get_str(rate, "model"), Some("gpt-6.1-sol" | ASTRA_63)).then_some(
             usage::codex::LongContext {
                 above: 272_000,
                 input_mult: 2.0,

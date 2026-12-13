@@ -602,6 +602,9 @@ impl Bench {
 
 const CLAUDE: &str = r#""budgetCapUsd": 20, "grader": {"model": "claude-test", "effort": "high"}"#;
 
+const ASTRA_CALIBRATION: &str = r#""budgetCapUsd": null, "budgetPolicy": "codex-unbounded",
+    "quotaStopPercent": 95, "grader": {"model": "gpt-6.3-astra", "effort": "high", "cliVersion": "0.177.4"}"#;
+
 const REPLACEMENTS: &str = "cache-replacements.json";
 
 fn states(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
@@ -1271,6 +1274,83 @@ fn an_unbounded_codex_queue_reserves_no_amount() {
         field(&reservation, "maxBudgetUsd").unwrap(),
         Value::Null
     ));
+}
+
+#[test]
+fn astra_calibration_rejects_unsafe_settings_before_pinning_the_client() {
+    for (grants, workers, expected) in [
+        (
+            ASTRA_CALIBRATION.replace(r#""quotaStopPercent": 95,"#, ""),
+            1,
+            None,
+        ),
+        (ASTRA_CALIBRATION.replace("95", "95.1"), 1, None),
+        (ASTRA_CALIBRATION.replace("high", "medium"), 1, None),
+        (
+            ASTRA_CALIBRATION.replace(r#", "cliVersion": "0.177.4""#, ""),
+            1,
+            Some("0.177.4"),
+        ),
+        (ASTRA_CALIBRATION.replace("0.177.4", "0.177.3"), 1, None),
+        (ASTRA_CALIBRATION.to_string(), 1, Some("0.177.3")),
+        (ASTRA_CALIBRATION.to_string(), 2, None),
+        (
+            format!(r#"{ASTRA_CALIBRATION}, "transientRetriesPerBatch": 1"#),
+            1,
+            None,
+        ),
+        (
+            format!(r#"{ASTRA_CALIBRATION}, "maxTransientRetries": 1"#),
+            1,
+            None,
+        ),
+    ] {
+        let bench = Bench::new(&["t1"], &grants);
+        bench.script().version = "0.177.4";
+        assert!(bench.run_with(None, workers, expected).is_err(), "{grants}");
+        assert!(!bench.directory.join("client.json").exists());
+        assert!(bench.fake.calls.lock().unwrap().is_empty());
+    }
+}
+
+#[test]
+fn astra_calibration_checks_quota_before_each_reservation() {
+    let bench = Bench::new(&["t1", "t2"], &ASTRA_CALIBRATION.replace("95", "90"));
+    bench.script().version = "0.177.4";
+    bench.script().raise_after = Some(("t1".into(), 90.0));
+    assert_eq!(bench.run(), Ok(4));
+    assert_eq!(reason(&bench), "ChatGPT usage reached the quota stop");
+    assert_eq!(bench.fake.reads.load(Ordering::SeqCst), 3);
+    assert_eq!(bench.dispatched(), ["t1"]);
+    assert_eq!(bench.reservations().len(), 1);
+    let dispatch = &bench.fake.calls("dispatch")[0];
+    assert_eq!(argument(dispatch, "--model"), "gpt-6.3-astra");
+    assert_eq!(argument(dispatch, "--effort"), "high");
+    assert_eq!(argument(dispatch, "--expected-cli-version"), "0.177.4");
+    assert!(dispatch.contains(&"--allow-unbounded".to_string()));
+    bench.script().usage = Err("no reading".into());
+    assert_eq!(bench.run(), Ok(4));
+    assert_eq!(bench.reservations().len(), 1);
+    bench.script().usage = Ok(10.0);
+    assert_eq!(bench.run(), Ok(0));
+    assert_eq!(bench.dispatched(), ["t1", "t2"]);
+}
+
+#[test]
+fn astra_calibration_never_retries_a_transient_failure_even_on_resume() {
+    let bench = Bench::new(&["t1", "t2"], ASTRA_CALIBRATION);
+    bench.script().version = "0.177.4";
+    bench
+        .script()
+        .session_errors
+        .insert("t1".into(), (1, OVERLOADED));
+    assert_eq!(bench.run(), Ok(1));
+    let disposition = bench.attempt("t1", 1).join("disposition.json");
+    assert!(!disposition.exists());
+    write(&disposition, r#"{"decision": "retry"}"#);
+    assert_eq!(bench.run(), Ok(1));
+    assert_eq!(bench.dispatched(), ["t1"]);
+    assert!(!bench.attempt("t1", 2).exists());
 }
 
 #[test]
