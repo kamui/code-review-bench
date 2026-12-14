@@ -210,6 +210,7 @@ const QUOTA_MAX_AGE_SECONDS: f64 = 3600.0;
 const QUOTA_WAIT_SECONDS: f64 = 900.0;
 const HEARTBEAT_SECONDS: f64 = 60.0;
 pub const POLL_SECONDS: f64 = 5.0;
+const EXIT_POLL_SECONDS: f64 = 0.25;
 const FIRST_CLAIM_POLL_SECONDS: f64 = 0.1;
 pub const SCAN_GAP_SECONDS: f64 = 0.2;
 pub const UNREADABLE_WAIT_SECONDS: f64 = 5.0;
@@ -3646,6 +3647,22 @@ fn joined(first: Option<Failure>, next: Failure) -> Failure {
     }
 }
 
+/// Only poll children between queue checks. Child::try_wait caches the exit status for settlement.
+fn wait_for_worker(effects: &Effects<'_>, active: &mut [Launched]) {
+    let mut remaining = effects.poll_seconds;
+    while !active.is_empty() && remaining > EXIT_POLL_SECONDS {
+        (effects.sleep)(EXIT_POLL_SECONDS);
+        if active
+            .iter_mut()
+            .any(|held| !matches!(held.child.try_wait(), Ok(None)))
+        {
+            return;
+        }
+        remaining -= EXIT_POLL_SECONDS;
+    }
+    (effects.sleep)(remaining);
+}
+
 /// Launch cells, up to `workers` at once, until every run is done or something stops the queue. A stop or a failure
 /// starts nothing more, and the queue reports it once every child it started has ended and been settled.
 fn run_queue(session: &mut Session<'_, '_>, count: Option<u64>, workers: u64) -> Q<u8> {
@@ -3702,7 +3719,7 @@ fn run_queue(session: &mut Session<'_, '_>, count: Option<u64>, workers: u64) ->
                 if let Err(error) = session.tick() {
                     failure.get_or_insert(error);
                 }
-                (effects.sleep)(effects.poll_seconds);
+                wait_for_worker(effects, &mut active);
                 continue;
             }
             if let Some(failure) = failure {
@@ -3727,7 +3744,7 @@ fn run_queue(session: &mut Session<'_, '_>, count: Option<u64>, workers: u64) ->
                 if let Err(error) = session.tick() {
                     failure.get_or_insert(error);
                 }
-                (effects.sleep)(effects.poll_seconds);
+                wait_for_worker(effects, &mut active);
             }
             Next::Stop(reason) => stop = Some(reason),
             Next::Started(held) => {

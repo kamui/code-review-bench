@@ -3016,6 +3016,55 @@ fn run_gated(fx: &Fixture, workers: u64, release: impl Fn() -> bool) -> u8 {
 }
 
 #[test]
+fn a_full_queue_checks_for_worker_exit_between_queue_polls() {
+    let mut fx = fake();
+    fx.poll_seconds = POLL_SECONDS;
+    let waits = RefCell::new(Vec::new());
+    let sleep = |seconds: f64| {
+        let mut waits = waits.borrow_mut();
+        waits.push(seconds);
+        if waits.len() == 21 {
+            fx.touch("release", "");
+        }
+        short_wait(seconds);
+    };
+    fx.touch("hold", "");
+    let result = fx.command_with_sleep(
+        Action::Run {
+            count: Some(2),
+            detach: false,
+            wait: false,
+            workers: 1,
+        },
+        &sleep,
+    );
+    assert_eq!(code(result), 0, "{:?}", fx.events());
+    assert_eq!(&waits.borrow()[..21], &[0.25; 21]);
+    assert_eq!(fx.lines("filed.log").len(), 2);
+}
+
+#[test]
+fn a_finished_worker_ends_the_wait_at_the_first_exit_check() {
+    let mut fx = fake();
+    fx.poll_seconds = POLL_SECONDS;
+    let mut worker = fx.with(&no_wait, |effects| {
+        let queue = Queue::open(&fx.queue, effects).expect("queue");
+        let mut session = Session::new(&queue, "run", effects).expect("session");
+        let Next::Started(worker) = decide(&mut session, &[], 1, true).expect("dispatch") else {
+            panic!("expected a worker");
+        };
+        *worker
+    });
+    assert!(worker.child.wait().expect("worker exit").success());
+
+    let waits = RefCell::new(Vec::new());
+    fx.with(&|seconds| waits.borrow_mut().push(seconds), |effects| {
+        wait_for_worker(effects, &mut [worker]);
+    });
+    assert_eq!(waits.into_inner(), [0.25]);
+}
+
+#[test]
 fn parallel_handoff_checks_early_then_backs_off_until_the_claim_is_published() {
     let mut fx = fake();
     fx.poll_seconds = POLL_SECONDS;
@@ -3255,18 +3304,22 @@ fn measure_queue_throughput() {
         "t1/arm-a/6",
     ];
     for workers in [1, 2, 3, 2, 3, 1, 3, 1, 2] {
-        let fx = fake();
+        let mut fx = fake();
+        fx.poll_seconds = POLL_SECONDS;
         fx.freeze(RUN_A, &["arm-a"], &cells, &fx.head());
         set_in_flight(&fx, RUN_A, 3);
         fx.edit_queue("runs", texts(&[display(&fx.run_dir(RUN_A))]));
-        fx.touch("review-delay", "5");
+        fx.touch("review-delay", "1");
         let start = std::time::Instant::now();
-        let result = fx.command(Action::Run {
-            count: None,
-            detach: false,
-            wait: false,
-            workers,
-        });
+        let result = fx.command_with_sleep(
+            Action::Run {
+                count: None,
+                detach: false,
+                wait: false,
+                workers,
+            },
+            &|seconds| std::thread::sleep(Duration::from_secs_f64(seconds)),
+        );
         let elapsed = start.elapsed();
         assert_eq!(code(result), 0, "{:?}", fx.events());
         let records = fx.with(&no_wait, |effects| {
