@@ -631,16 +631,38 @@ fn a_previous_boundary_cannot_confirm_a_serious_owner_answer() -> R<()> {
     ratify_serious_label("other-material", "serious")
 }
 
-fn inspection_source(boundary: &str, outcome: &str) -> R<Value> {
-    let path = PathBuf::from(format!("{boundary}-{outcome}.before.json"));
+fn inspection_source(boundary: &str, outcome: &str, family: &str) -> R<Value> {
+    let path = PathBuf::from(format!("{boundary}-{outcome}-{family}.before.json"));
     save(
         &path,
         &format!(
             r#"{{"decision_type":"band","target":"task","filing":{{"subject":"one","revision":"head","boundary":"{boundary}"}},
-        "answers":[{{"by":"recommender","model":"reader"}},{{"blind":true,"model":"original","outcome":"{outcome}"}}]}}"#,
+        "answers":[{{"by":"recommender","model":"reader","family":"A","blind":false}},
+                   {{"by":"inspector","blind":true,"model":"original","family":"{family}","outcome":"{outcome}"}}]}}"#,
         ),
     )?;
     pin(&path)
+}
+
+#[test]
+fn a_same_family_inspector_cannot_confirm_serious() -> R<()> {
+    if !isolated("a_same_family_inspector_cannot_confirm_serious")? {
+        return Ok(());
+    }
+    let (mut decisions, _) = inspected_proposal("serious")?;
+    let source = inspection_source("boundary", "serious", "A")?;
+    let before = read_json(&checked(Path::new("."), &source)?)?;
+    let proposal = &mut rows(&mut decisions, "decisions")?[1];
+    put(
+        &mut rows(proposal, "independent_checks")?[0],
+        "source",
+        source,
+    )?;
+    let root = current_grading::Root::new(b".").unwrap();
+    assert!(!current_grading::confirmed_serious(&root, proposal).unwrap());
+    let failure = filing::check_owner_band(&before, "serious", &decisions).unwrap_err();
+    assert!(failure.contains("independent confirmation"), "{failure}");
+    Ok(())
 }
 
 fn inspected_proposal(outcome: &str) -> R<(Value, Value)> {
@@ -652,13 +674,13 @@ fn inspected_proposal(outcome: &str) -> R<(Value, Value)> {
     put(
         &mut checks[0],
         "source",
-        inspection_source("old", "other-material")?,
+        inspection_source("old", "other-material", "B")?,
     )?;
     let mut recent = checks[0].clone();
     put(
         &mut recent,
         "source",
-        inspection_source("boundary", "other-material")?,
+        inspection_source("boundary", "other-material", "B")?,
     )?;
     if outcome == "serious" {
         put(&mut recent, "result", s("refuted"))?;
@@ -851,7 +873,7 @@ fn veto_to_serious(proposed: &str) -> R<()> {
     put(
         &mut supporting,
         "source",
-        inspection_source("boundary", "serious")?,
+        inspection_source("boundary", "serious", "B")?,
     )?;
     checks.push(supporting);
     save(&path, &indented(&confirmed))?;

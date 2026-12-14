@@ -1651,6 +1651,7 @@ pub(crate) fn confirmed_serious(root: &Root, decision: &Value) -> R<bool> {
         if before.as_object().is_none()
             || !is(get(&before, "decision_type")?, "band")
             || !eq(get(&before, "target")?, item(decision, "target")?)
+            || !matches!(delegation::live::independent(&before), Ok(true))
         {
             continue;
         }

@@ -146,7 +146,7 @@ pub fn proof(repo: &Repo, before: &Value) -> Py<bool> {
     })
 }
 
-fn independent(before: &Value) -> Py<bool> {
+pub(crate) fn independent(before: &Value) -> Py<bool> {
     let (_, first) = record::recommender(before)?;
     if record::same_family(before)? {
         return Ok(false);

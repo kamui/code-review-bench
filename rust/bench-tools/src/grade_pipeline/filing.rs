@@ -20,10 +20,8 @@ pub(super) fn check_owner_band(before: &Value, outcome: &str, decisions: &Value)
         "serious" => {}
         _ => return Err("impact decision needs an applicable label".into()),
     }
-    let (recommender, inspector) = band_parties(before)?;
-    if text(inspector, "outcome")? == "serious"
-        && text(inspector, "model")? != text(recommender, "model")?
-    {
+    let (_, inspector) = band_parties(before)?;
+    if text(inspector, "outcome")? == "serious" && matches!(live::independent(before), Ok(true)) {
         return Ok(());
     }
     let filing = field(before, "filing")?;
