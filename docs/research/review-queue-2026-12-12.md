@@ -20,13 +20,27 @@ The 93 queue and meter tests passed. A single waiting queue held all launches th
 
 The overlap test for [#606](https://github.com/kamui/code-review-bench/issues/606) passed 1,000 of 1,000 repetitions across four concurrent test processes. A separate fault injection held the gate closed. The watchdog released it after 30 seconds, all four cells filed, and the test reported a timeout.
 
+## Worker exit checks, 2026-12-14
+
+The original fixture slept for 5 ms regardless of the requested delay. It could measure overlap but hid the five-second wait for a finished worker. The revised fixture uses the production polling interval and sleeps for the requested duration. Each fake review takes one second to expose the time the controller spends waiting.
+
+The same six cells and worker rotation ran on a shared host, first with the [original controller](https://github.com/kamui/code-review-bench/blob/8fca1cd132b3f446aa964f94de41841c48f6c3c3/rust/bench-tools/src/review_queue.rs) and then with child exit checks every 250 ms during queue waits.
+
+| Workers | Original seconds | Revised seconds | Median seconds |
+| ---: | ---: | ---: | ---: |
+| 1 | 30.424, 30.172, 30.618 | 7.796, 8.394, 7.950 | 30.424 → 7.950 |
+| 2 | 15.967, 15.808, 15.812 | 3.917, 3.997, 3.732 | 15.812 → 3.917 |
+| 3 | 10.858, 10.776, 10.817 | 2.649, 2.963, 3.045 | 10.817 → 2.963 |
+
+Both controllers filed all 54 synthetic attempts with unique IDs within each invocation. The short delay magnifies the benefit of faster exit checks. Measuring end-to-end speedup still requires owner approval for matched serial and parallel runs on a non-quota-bound client, including a spend cap and a new freeze permitting two or three workers.
+
 ## Reproduce
 
-Run from the repository root with Cargo's target directory on persistent storage. The timing test is opt-in and takes about three minutes.
+Run from the repository root with Cargo's target directory on persistent storage. For the original controller comparison, run only the timing test with the revised test file and the controller linked above. For the December 12 measurements, use both files from that revision and Cargo's default test optimization level for this crate.
 
 ```sh
 cd rust/bench-tools
-export CARGO_PROFILE_TEST_DEBUG=0
+export CARGO_PROFILE_TEST_DEBUG=0 CARGO_PROFILE_TEST_OPT_LEVEL=0 CARGO_BUILD_JOBS=1
 cargo test --locked --lib -- review_queue::tests subscription_meters::tests
 cargo test --locked --lib measure_queue_throughput -- --ignored --nocapture
 ```
