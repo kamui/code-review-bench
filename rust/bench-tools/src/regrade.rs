@@ -355,18 +355,19 @@ pub trait Effects: Sync {
 /// The effects of a real run, whose steps run `executable`.
 pub struct Host {
     #[cfg(target_os = "linux")]
-    pub(crate) bases: Option<crate::grade::base::snapshot::Controller>,
+    pub(crate) bases: crate::grade::base::snapshot::Controller,
     pub root: PathBuf,
     pub executable: PathBuf,
     pub started: std::time::Instant,
 }
 
-impl Effects for Host {
-    fn step(&self, args: &[OsString], log: &Path, path: &OsStr) -> std::io::Result<i32> {
-        let output = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(log)?;
+impl Host {
+    pub(crate) fn run_tool(
+        &self,
+        args: &[OsString],
+        output: std::fs::File,
+        path: &OsStr,
+    ) -> std::io::Result<i32> {
         let mut command = std::process::Command::new(&self.executable);
         command
             .args(args)
@@ -377,13 +378,19 @@ impl Effects for Host {
             .env("PATH", path)
             .env_remove(HANDED_OVER);
         #[cfg(target_os = "linux")]
-        if let Some(bases) = &self.bases
-            && args.first().is_some_and(|arg| arg == "grade")
+        if args.first().is_some_and(|arg| arg == "grade")
+            || matches!(args, [command, action, ..] if command == "evaluator-audit" && action == "second")
         {
-            return bases.run(&mut command).map(child::exit_code);
+            return self.bases.run(&mut command).map(child::exit_code);
         }
         let status = command.status()?;
         Ok(child::exit_code(status))
+    }
+}
+
+impl Effects for Host {
+    fn step(&self, args: &[OsString], log: &Path, path: &OsStr) -> std::io::Result<i32> {
+        self.run_tool(args, std::fs::File::create_new(log)?, path)
     }
 
     fn fingerprints(&self) -> R<Value> {
@@ -603,7 +610,7 @@ fn start(options: &Options) -> R<u8> {
         })?;
     let host = Host {
         #[cfg(target_os = "linux")]
-        bases: Some(Default::default()),
+        bases: Default::default(),
         root: root.clone(),
         executable: running,
         started: std::time::Instant::now(),

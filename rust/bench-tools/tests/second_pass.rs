@@ -207,6 +207,10 @@ impl Fake {
     fn dispatch(&self, args: &[String]) -> i32 {
         assert!(!args.iter().any(|arg| arg.starts_with("--allow-unbounded")));
         assert_eq!(argument(args, "--model"), "claude-sonnet-5-5");
+        assert_eq!(
+            Path::new(&argument(args, "--probe-cache")),
+            self.root.join(".local/q/client-probe")
+        );
         let work = PathBuf::from(argument(args, "--work"));
         let key = read(Path::new(&argument(args, "--key")));
         let target = get(&key, "target").py_str();
@@ -384,6 +388,11 @@ fn a_pass_saves_every_batch_with_the_documented_steps_and_never_maps_a_grade() {
     );
     let root = bench.root.display().to_string();
     let cache = bench.root.join(".local/cache").display().to_string();
+    let probe_cache = bench
+        .root
+        .join(".local/q/client-probe")
+        .display()
+        .to_string();
     let attempt = attempt.display().to_string();
     let expected: Vec<Vec<&str>> = vec![
         vec![
@@ -438,6 +447,8 @@ fn a_pass_saves_every_batch_with_the_documented_steps_and_never_maps_a_grade() {
             "6.0",
             "--timeout",
             "60",
+            "--probe-cache",
+            &probe_cache,
         ],
         vec!["evaluator-audit", "second", "--work", &work, "--key", &key],
         vec![

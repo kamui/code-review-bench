@@ -317,3 +317,83 @@ fn controller_checks_each_step_and_restarts_cold() {
         run(&snapshot::Controller::default());
     }
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "times repeated checks of a synthetic cache on a Linux host with inotify"]
+fn second_pass_base_checks() {
+    use crate::evaluator_audit::second_pass::Effects;
+    use crate::regrade::Host;
+    use std::time::Instant;
+
+    let policy_file = Path::new("second-pass-policy.json");
+    if policy_file.exists() {
+        snapshot::connect_controller().unwrap();
+        let (_, pinned) = read_receipt(policy_file).unwrap();
+        assert_eq!(pinned_problem(&pinned), None);
+        return;
+    }
+    let scratch = Scratch::new("second-pass");
+    let base = ensure(&scratch.0, &recipe(&target("aa"), &policy()), |clone| {
+        let result = build(&Cell::new(0))(clone)?;
+        let cache = clone.with_file_name("clone-cache");
+        std::fs::File::create(cache.join("dependency"))
+            .unwrap()
+            .set_len(64 * 1024 * 1024)
+            .unwrap();
+        snapshot::protect(clone).unwrap();
+        Ok(result)
+    })
+    .unwrap();
+    let pinned = object(vec![(
+        "shared_clone",
+        object(vec![
+            ("source", text(&base.clone.to_string_lossy())),
+            ("receipt_sha256", text(&base.receipt_sha256)),
+        ]),
+    )]);
+    std::fs::write(scratch.0.join(policy_file), canonical(&pinned)).unwrap();
+
+    let args = [
+        "--exact".into(),
+        "grade::base::tests::second_pass_base_checks".into(),
+        "--ignored".into(),
+        "--nocapture".into(),
+    ];
+    let path = std::env::var_os("PATH").unwrap();
+    for watched in [false, true, true, false] {
+        let host = Host {
+            bases: Default::default(),
+            root: scratch.0.clone(),
+            executable: std::env::current_exe().unwrap(),
+            started: Instant::now(),
+        };
+        let log = scratch.0.join("checks.log");
+        std::fs::write(&log, "").unwrap();
+        let start = Instant::now();
+        for index in 0..8 {
+            let mut command = if index % 2 == 0 {
+                vec!["grade".into()]
+            } else {
+                vec!["evaluator-audit".into(), "second".into()]
+            };
+            command.extend_from_slice(&args);
+            let status = if watched {
+                host.tool(&command, &log, &path)
+            } else {
+                host.driver(&command, &log)
+            };
+            assert_eq!(status.unwrap(), 0);
+        }
+        let elapsed = start.elapsed();
+        let output = std::fs::read_to_string(&log).unwrap();
+        let full = output.matches("full verification").count();
+        let reused = output.matches("verified snapshot").count();
+        println!("{full} full, {reused} reused in {elapsed:?}");
+        assert_eq!(
+            (full, reused),
+            if watched { (1, 7) } else { (8, 0) },
+            "{output}"
+        );
+    }
+}
