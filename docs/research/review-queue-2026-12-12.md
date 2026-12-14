@@ -36,7 +36,9 @@ Both controllers filed all 54 synthetic attempts with unique IDs within each inv
 
 ## Reproduce
 
-Run from the repository root with Cargo's target directory on persistent storage. For the original controller comparison, run only the timing test with the revised test file and the controller linked above. For the December 12 measurements, use both files from that revision and Cargo's default test optimization level for this crate.
+Run from the repository root with Cargo's target directory on persistent storage. For the December 14 comparison, use [`tests.rs` from `209735daf4`](https://github.com/kamui/code-review-bench/blob/209735daf4a2f80a60d21172c66b68e211c0cd4e/rust/bench-tools/src/review_queue/tests.rs) with both controllers. Run only the timing test with the original controller linked above. Later tests call `wait_for_worker`, which the original controller lacks.
+
+For the December 12 measurements, follow the [instructions from that revision](https://github.com/kamui/code-review-bench/blob/686e1dc422340e10b05bc4391a3935377c755982/docs/research/review-queue-2026-12-12.md#reproduce).
 
 ```sh
 cd rust/bench-tools
