@@ -976,7 +976,12 @@ struct Run {
 /// The selected sources, cells and attempts the current record grades, from the cohort registry and the frozen
 /// runs it names.
 pub fn inventory(root: &Root) -> R<Value> {
-    let registry = read_json(&root.path.join(b"bench/scoreboard.current.json"))?;
+    inventory_from(root, b"bench/scoreboard.current.json")
+}
+
+pub fn inventory_from(root: &Root, registry_name: &[u8]) -> R<Value> {
+    let registry_path = root.local(registry_name)?;
+    let registry = read_json(&registry_path)?;
     root.validate_schema("cohort-input", &registry)?;
     let tasks = unique(item(&registry, "tasks")?, "id", "registry tasks")?;
     let configurations = unique(
@@ -1398,10 +1403,7 @@ pub fn inventory(root: &Root) -> R<Value> {
     batches.sort();
     Ok(obj(vec![
         ("schema_version", Value::Int("1".into())),
-        (
-            "registry",
-            root.pin_file(&root.path.join(b"bench/scoreboard.current.json"))?,
-        ),
+        ("registry", root.pin_file(&registry_path)?),
         ("counts", counts),
         ("tasks", Value::Array(task_inputs)),
         (
