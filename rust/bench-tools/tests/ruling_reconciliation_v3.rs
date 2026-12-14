@@ -1291,13 +1291,17 @@ fn a_vetoed_v4_reconciliation_needs_the_exact_owner_review() {
             &std::fs::read_to_string(repository().join(path)).unwrap(),
         );
     }
+    let name = "case-1.before.json.1";
+    let names: std::collections::BTreeSet<_> = std::iter::once(name.to_owned())
+        .chain((2..=count()).map(|n| format!("case-{n}")))
+        .collect();
     let opening = format!("{ROUND}/opening.json");
     root.edit(&opening, |row| {
         row.insert("policy".into(), root.pin(policy));
         row.insert("seed".into(), text("round"));
         row.insert(
             "rulings".into(),
-            Value::Array((1..=count()).map(|n| text(&format!("case-{n}"))).collect()),
+            Value::Array(names.iter().map(|name| text(name)).collect()),
         );
     });
     root.edit(&format!("{CURRENT}/round.json"), |row| {
@@ -1331,21 +1335,31 @@ fn a_vetoed_v4_reconciliation_needs_the_exact_owner_review() {
         row.insert("tier".into(), text("unanimous"));
         row.insert("state".into(), text("provisional"));
     });
-    let veto = format!("{ROUND}/vetoes/case-1.json");
+    let before = format!("{CURRENT}/{name}.before.json");
+    let after = format!("{CURRENT}/{name}.after.json");
+    std::fs::rename(root.0.join(before_path(1)), root.0.join(&before)).unwrap();
+    std::fs::rename(root.0.join(after_path(1)), root.0.join(&after)).unwrap();
+    root.edit(&before, |record| {
+        record.insert("ruling".into(), text(name));
+    });
+    root.edit(&after, |record| {
+        record.insert("ruling".into(), text(name));
+        record.insert("before".into(), root.pin(&before));
+    });
+    let veto = format!("{ROUND}/vetoes/{name}.json");
     root.write(
         &veto,
         &format!(
-            r#"{{"round":"current","ruling":"case-1","target":{},"before":{},"settlement":{},
+            r#"{{"round":"current","ruling":"{name}","target":{},"before":{},"settlement":{},
             "settled_by":"owner","outcome":"first-correct","reason":"First grader was right."}}"#,
             dumps(target),
-            dumps(&root.pin(&before_path(1))),
-            dumps(&root.pin(&after_path(1))),
+            dumps(&root.pin(&before)),
+            dumps(&root.pin(&after)),
         ),
     );
     let digest = format!("{ROUND}/digest.json");
     let mut questions = Vec::new();
     let mut answers = Vec::new();
-    let names = (1..=count()).map(|n| format!("case-{n}")).collect();
     let blind = delegation::live::audit_calls("round", &names);
     for n in 2..=count() {
         let before = json(&root.read(&before_path(n)));
@@ -1357,26 +1371,32 @@ fn a_vetoed_v4_reconciliation_needs_the_exact_owner_review() {
             "owner"
         };
         questions.push(format!(
-            r#"{{"name":"case-{n}","type":"reconciliation","target":{},"before":{},"tier":"{tier}"}}"#,
+            r#"{{"name":"case-{n}","type":"reconciliation","target":{},"before":{},"tier":"{tier}","reason":"pending"}}"#,
             dumps(before.as_object().unwrap().get("target").unwrap()),
             dumps(&root.pin(&before_path(n))),
         ));
     }
-    root.write("digest.md", "Veto case-1.");
+    let markdown = format!("{ROUND}/digest.md");
     root.write(
         &digest,
         &format!(
-            r#"{{"digest":{}, "read":["case-1"], "vetoes":[{}],"entries":[
-            {{"name":"case-1","type":"reconciliation","target":{},"before":{},"after":{},
-             "tier":"unanimous","full":true,"outcome":"first-error"}},{}]}}"#,
-            dumps(&root.pin("digest.md")),
+            r#"{{"activity":{{"batches":0,"spentUpperUsd":0}}, "read":["{name}"], "vetoes":[{}],"entries":[
+            {{"name":"{name}","type":"reconciliation","target":{},"before":{},"after":{},
+             "tier":"unanimous","full":true,"outcome":"first-error","reason":"The case file settles it."}},{}]}}"#,
             dumps(&root.pin(&veto)),
             dumps(target),
-            dumps(&root.pin(&before_path(1))),
-            dumps(&root.pin(&after_path(1))),
+            dumps(&root.pin(&before)),
+            dumps(&root.pin(&after)),
             questions.join(","),
         ),
     );
+    let (report, _) =
+        delegation::live::render_digest(&root.repo(), ROUND, "current", &json(&root.read(&digest)))
+            .unwrap();
+    root.write(&markdown, &report);
+    root.edit(&digest, |manifest| {
+        manifest.insert("digest".into(), root.pin(&markdown));
+    });
     let receipt = format!("{ROUND}/ratification.json");
     root.write(&receipt, &format!(
         r#"{{"round":"current","policy":{},"answer":"Ratified with veto.","digest":{},"settled":[],"owner_answers":[{}]}}"#,

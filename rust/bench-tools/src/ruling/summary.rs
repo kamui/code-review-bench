@@ -44,6 +44,12 @@ fn value_error<T>(message: String) -> Py<T> {
     Err(Raised::Value(message))
 }
 
+pub(crate) fn after_path(before: &str) -> Option<String> {
+    before
+        .strip_suffix(".before.json")
+        .map(|stem| format!("{stem}.after.json"))
+}
+
 /// `Path(path).parent`, for a relative path.
 pub fn parent(path: &str) -> &str {
     path.rsplit_once('/').map_or(".", |(head, _)| head)
@@ -138,13 +144,18 @@ pub fn ordered_records(repo: &Repo) -> Py<Vec<Pair>> {
         if !pyvalue::is_file(&round_path) {
             problems.push("no round.json".into());
         }
-        let name = path
-            .as_bytes()
-            .rsplit(|byte| *byte == b'/')
-            .next()
-            .unwrap_or_default();
-        let stem = &name[..name.len() - b".before.json".len()];
-        let after_path = PyPath::new(directory).join(&[stem, b".after.json"].concat());
+        let relative = crate::pyfs::relative_to(path.as_bytes(), repo.root.as_bytes())
+            .map_err(Raised::Value)?;
+        let relative = String::from_utf8(relative).map_err(|error| {
+            Raised::Unsupported(format!(
+                "a ruling record's path is not UTF-8: {}",
+                pytext::stderr_text(error.as_bytes())
+            ))
+        })?;
+        let after_path = repo.join(
+            &after_path(&relative)
+                .ok_or_else(|| Raised::Value("invalid before-record path".into()))?,
+        );
         let after = if pyvalue::is_file(&after_path) {
             repo.load(&after_path)?
         } else {
@@ -162,14 +173,6 @@ pub fn ordered_records(repo: &Repo) -> Py<Vec<Pair>> {
         if pyvalue::has(&sheet, "replaced_by")? {
             continue;
         }
-        let relative = crate::pyfs::relative_to(path.as_bytes(), repo.root.as_bytes())
-            .map_err(Raised::Value)?;
-        let relative = String::from_utf8(relative).map_err(|error| {
-            Raised::Unsupported(format!(
-                "a ruling record's path is not UTF-8: {}",
-                pytext::stderr_text(error.as_bytes())
-            ))
-        })?;
         let hash = repo.digest(&path)?;
         pairs.push(Pair {
             before,
@@ -1967,7 +1970,11 @@ pub fn precedents(repo: &Repo, pairs: &[Pair], kind: &str, exclude: &str) -> Py<
         if skip {
             continue;
         }
-        let mut ruling_path = repo.join(&pair.path.replace(".before.json", ".md"));
+        let stem = pair
+            .path
+            .strip_suffix(".before.json")
+            .ok_or_else(|| Raised::Value("invalid before-record path".into()))?;
+        let mut ruling_path = repo.join(&format!("{stem}.md"));
         if !pyvalue::is_file(&ruling_path) {
             let entry = pyvalue::subscript(&rulings, &name)?;
             let file = item(pyvalue::subscript(&rulings, &name)?, "file")?;

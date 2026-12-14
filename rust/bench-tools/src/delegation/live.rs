@@ -1,3 +1,7 @@
+mod digest;
+pub use digest::render_digest;
+pub(crate) use digest::verify_markdown;
+
 use super::*;
 use crate::sha256::hex_digest;
 use std::collections::{BTreeMap, BTreeSet};
@@ -412,6 +416,7 @@ fn reviewed(
         return Err(invalid());
     }
     check_reads(&mut readings, candidates, &counts, item(&digest, "read")?)?;
+    verify_markdown(repo, folder, &round.py_str(), &digest).map_err(Raised::Value)?;
     Ok(readings)
 }
 
@@ -790,7 +795,7 @@ mod tests {
             r#"{{"ruling":"c{n}","group":"group","decision_type":"candidate",
             "target":"t{}","reviews":null,"rulings":"index.json","clauses":null,
             "contract":2,"reconstructed":false,"answers":[
-            {{"by":"recommender","blind":false,"model":"a","family":"A","written":"before-question","outcome":"refuted"}},
+            {{"by":"recommender","blind":false,"model":"a","family":"A","written":"before-question","outcome":"refuted","reason":"rule"}},
             {{"by":"first","blind":true,"model":"b","family":"B","written":"before-question","outcome":"refuted"}},
             {{"by":"second","blind":true,"model":"b","family":"B","written":"before-question","outcome":"refuted"}}]}}"#,
             n % 4
@@ -911,6 +916,11 @@ mod tests {
         let mut answers = Vec::new();
         let (mut entries, mut vetoes, mut settled) = (Vec::new(), Vec::new(), Vec::new());
         for (n, pair) in cases.iter_mut().enumerate() {
+            field(
+                &mut pair.before,
+                "case",
+                json(&f.save(&format!("old/cases/c{n}.md"), "Neutral case")),
+            );
             pair.opening = json(&opening);
             field(&mut pair.before, "round_opening", json(&opening));
             let before = f.save(
@@ -928,7 +938,7 @@ mod tests {
                 );
                 pair.after = json(&after);
                 answers.push(f.save(&format!("old/rulings/c{n}.after.json"), &after));
-                entries.push(format!(r#"{{"before":{before},"name":"c{n}","target":"t{}","type":"candidate","tier":"{tier}"}}"#, n%4));
+                entries.push(format!(r#"{{"before":{before},"name":"c{n}","target":"t{}","type":"candidate","tier":"{tier}","reason":"pending"}}"#, n%4));
                 continue;
             }
             let after = format!(
@@ -938,7 +948,7 @@ mod tests {
             let pin = f.save(&format!("old/rulings/c{n}.after.json"), &after);
             entries.push(format!(
                 r#"{{"before":{before},"after":{pin},"name":"c{n}","target":"t{n}",
-                "type":"candidate","tier":"unanimous","full":true,"outcome":"refuted"}}"#
+                "type":"candidate","tier":"unanimous","full":true,"outcome":"refuted","reason":"rule"}}"#
             ));
             if n < 2 {
                 let review = format!(
@@ -950,14 +960,17 @@ mod tests {
                 settled.push(pin);
             }
         }
-        let digest = f.save("old/digest.md", "Digest");
+        let mut manifest = json(&format!(
+            r#"{{"activity":{{"batches":0,"spentUpperUsd":0}},"entries":[{}],"vetoes":[{}],"read":["c0","c1","c2","c3"]}}"#,
+            entries.join(","),
+            vetoes.join(",")
+        ));
+        let (report, _) = render_digest(repo, "old", "old", &manifest).unwrap();
+        let digest = f.save("old/digest.md", &report);
+        field(&mut manifest, "digest", json(&digest));
         let manifest = f.save(
             "old/digest.json",
-            &format!(
-                r#"{{"digest":{digest},"entries":[{}],"vetoes":[{}],"read":["c0","c1","c2","c3"]}}"#,
-                entries.join(","),
-                vetoes.join(",")
-            ),
+            &crate::pyjson::dumps(&manifest, &Default::default()),
         );
         let receipt=f.save("old/ratification.json",&format!(
             r#"{{"round":"old","policy":{policy_pin},"digest":{manifest},"answer":"yes","settled":[{}],"owner_answers":[{}]}}"#,

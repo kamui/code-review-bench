@@ -978,10 +978,9 @@ fn band_reasons(repo: &Repo, pairs: &[Pair], position: usize) -> Py<Vec<String>>
     let mut reasons = Vec::new();
     let admitting = pairs[..position].iter().position(|pair| {
         pair.after.truthy()
-            && pyvalue::is(
-                item(admission, "path").unwrap_or(&Value::Null),
-                &pair.path.replace(".before.json", ".after.json"),
-            )
+            && summary::after_path(&pair.path).is_some_and(|path| {
+                pyvalue::is(item(admission, "path").unwrap_or(&Value::Null), &path)
+            })
     });
     let Some(at) = admitting else {
         reasons.push(not_admitted.to_string());
@@ -1535,19 +1534,17 @@ fn ratified(repo: &Repo, decision: &Value, before: &Value, after: &Value) -> Py<
         return Ok(false);
     }
     let path = item(item(after, "before")?, "path")?.py_str();
-    let Some(stem) = path.strip_suffix(".before.json") else {
+    let Some(after_path) = summary::after_path(&path) else {
         return Ok(false);
     };
     let pin = round_ratification(repo, &path)?;
     let settlement = item(decision, "settlement")?;
-    Ok(
-        pyvalue::is(item(settlement, "path")?, &format!("{stem}.after.json"))
-            && pin.py_eq(get(decision, "ratification")?)
-            && matches!(
-                live::ratification(repo, before, after, &pin),
-                Ok(live::Reading::Read | live::Reading::Unread)
-            ),
-    )
+    Ok(pyvalue::is(item(settlement, "path")?, &after_path)
+        && pin.py_eq(get(decision, "ratification")?)
+        && matches!(
+            live::ratification(repo, before, after, &pin),
+            Ok(live::Reading::Read | live::Reading::Unread)
+        ))
 }
 
 pub(crate) fn vetoed(repo: &Repo, pair: &Pair, review: &Value) -> Py<bool> {

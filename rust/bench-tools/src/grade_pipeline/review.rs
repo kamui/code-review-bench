@@ -20,6 +20,12 @@ impl Pipeline {
         if !field(&manifest, "entries")?.py_eq(&Value::Array(self.entries()?)) {
             return Err("settlements changed since the digest was written".into());
         }
+        live::verify_markdown(
+            &crate::ruling::Repo::new(b"."),
+            &shown(&self.round()?),
+            text(&self.auth, "round")?,
+            &manifest,
+        )?;
         Ok((path, manifest))
     }
     pub(super) fn ratified_settlement(&self, after: &Path) -> R<Value> {
@@ -126,7 +132,7 @@ impl Pipeline {
             "pre-existing-admission" | "candidate" => {
                 self.file_candidate(text(filing, "subject")?, path)
             }
-            "band" => self.file_band_override(&before, path),
+            "band" => self.file_band(path, None),
             "reconciliation" => Ok(()),
             _ => Err("veto is not a delegated decision type".into()),
         }
@@ -251,52 +257,6 @@ impl Pipeline {
                 ]),
             ),
         ]))
-    }
-    fn file_band_override(&self, before: &Value, path: &Path) -> R<()> {
-        let review = read_json(path)?;
-        let outcome = text(&review, "outcome")?;
-        if !matches!(outcome, "serious" | "other-material") {
-            return Err("impact override needs an applicable label".into());
-        }
-        let filing = field(before, "filing")?;
-        let id = text(filing, "subject")?;
-        let _lock = io(current_grading::record_lock(b"."))?;
-        let root = Path::new(CURRENT);
-        let mut decisions = read_json(&root.join("adjudications.json"))?;
-        let mut references = read_json(&root.join("references.json"))?;
-        let row = rows(&mut decisions, "decisions")?
-            .iter_mut()
-            .find(|d| text(d, "subject") == Ok(id) && text(d, "dimension") == Ok("impact"))
-            .ok_or("unknown impact proposal")?;
-        if text(row, "status")? == "approved" {
-            if field(row, "receipt")?.py_eq(&pin(path)?) {
-                return Ok(());
-            }
-            return Err("cannot replace an approved impact decision".into());
-        }
-        for (k, v) in self.owner_filing(path)?.as_object().unwrap().iter() {
-            put(row, k, v.clone())?
-        }
-        rows(row, "evidence")?.push(field(filing, "card")?.clone());
-        put(row, "status", s("approved"))?;
-        put(row, "authority", s("human"))?;
-        put(row, "outcome", s(outcome))?;
-        let task = rows(&mut references, "targets")?
-            .iter_mut()
-            .find(|r| text(r, "target") == text(before, "target"))
-            .ok_or("unknown target")?;
-        let family = rows(task, "families")?
-            .iter_mut()
-            .find(|f| text(f, "id") == Ok(id))
-            .ok_or("unknown family")?;
-        let impact = members(family)?.get_mut("impact").ok_or("missing impact")?;
-        put(impact, "band", s(outcome))?;
-        put(impact, "adjudication", field(row, "id")?.clone())?;
-        put(impact, "reason", field(&review, "reason")?.clone())?;
-        self.publish(&[
-            ("adjudications.json", &decisions),
-            ("references.json", &references),
-        ])
     }
 }
 

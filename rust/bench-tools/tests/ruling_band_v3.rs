@@ -521,6 +521,27 @@ fn an_agreed_first_label_after_an_owner_admission_settles() {
 }
 
 #[test]
+fn an_admission_name_can_contain_the_before_record_suffix() {
+    let root = family("embedded-suffix");
+    let name = "case-1.before.json.3";
+    let before = format!("{CURRENT}/{name}.before.json");
+    let after = format!("{CURRENT}/{name}.after.json");
+    std::fs::rename(root.0.join(ADMISSION), root.0.join(&before)).unwrap();
+    std::fs::rename(root.0.join(ADMITTED), root.0.join(&after)).unwrap();
+    root.edit(&before, |record| {
+        record.insert("ruling".into(), text(name));
+    });
+    root.edit(&after, |record| {
+        record.insert("ruling".into(), text(name));
+        record.insert("before".into(), root.pin(&before));
+    });
+    edit_filing(&root, |filing| {
+        filing.insert("admission".into(), root.pin(&after));
+    });
+    assert_eq!(root.route(LABEL), SETTLE);
+}
+
+#[test]
 fn a_label_without_its_filing_asks() {
     for change in [
         r#"null"#,

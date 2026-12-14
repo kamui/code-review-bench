@@ -2569,10 +2569,11 @@ fn files_veto(
     }
     let review = repo.load(&repo.path(at(receipt, "path")?)?)?;
     let settlement = at(&review, "settlement")?;
-    Ok(is(
-        at(settlement, "path")?,
-        &pair.path.replace(".before.json", ".after.json"),
-    ) && at(&review, "target")?.py_eq(at(&pair.before, "target")?)
+    let Some(path) = crate::ruling::summary::after_path(&pair.path) else {
+        return Ok(false);
+    };
+    Ok(is(at(settlement, "path")?, &path)
+        && at(&review, "target")?.py_eq(at(&pair.before, "target")?)
         && crate::delegation::reconciliation_target(
             repo,
             at(at(&pair.before, "filing")?, "comparison")?,
