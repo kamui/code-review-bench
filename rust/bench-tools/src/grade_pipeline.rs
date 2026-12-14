@@ -3,6 +3,7 @@ mod adjudicate;
 mod audit;
 mod digest_v4;
 mod filing;
+mod reconcile;
 mod review;
 use crate::delegation::live;
 
@@ -34,6 +35,15 @@ const STAGES: [&str; 7] = [
 
 #[derive(clap::Subcommand)]
 pub enum Command {
+    /// Assemble private verdicts from pinned assessments and saved owner decisions, without dispatch or filing.
+    Reconcile {
+        #[arg(long)]
+        plan: PathBuf,
+        #[arg(long)]
+        key: PathBuf,
+        #[arg(long)]
+        out: PathBuf,
+    },
     Run {
         #[arg(long)]
         dir: PathBuf,
@@ -236,7 +246,7 @@ pub fn run(command: Command) -> R<()> {
                 )?,
             )?)
         }
-        Command::Status { .. } => None,
+        Command::Status { .. } | Command::Reconcile { .. } => None,
     };
     if let Some(path) = authorization {
         let auth = read_json(&path)?;
@@ -248,6 +258,7 @@ pub fn run(command: Command) -> R<()> {
 }
 fn execute(command: Command, executable: PathBuf) -> R<()> {
     let (dir, start) = match &command {
+        Command::Reconcile { plan, key, out } => return reconcile::write(plan, key, out),
         Command::Status { dir } => {
             print!("{}", read(&dir.join("pipeline-state.json"))?);
             return Ok(());
