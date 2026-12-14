@@ -34,7 +34,8 @@ pub(super) fn check_owner_band(before: &Value, outcome: &str, decisions: &Value)
             && text(row, "outcome")? == "serious"
             && field(row, "revision")?.py_eq(field(filing, "revision")?)
             && field(row, "boundary")?.py_eq(field(filing, "boundary")?)
-            && current_grading::confirmed_independently(field(row, "independent_checks")?)
+            && current_grading::Root::new(b".")
+                .and_then(|root| current_grading::confirmed_serious(&root, row))
                 .map_err(|e| format!("invalid impact inspections: {e:?}"))?
         {
             return Ok(());

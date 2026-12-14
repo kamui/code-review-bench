@@ -1630,9 +1630,52 @@ fn independent(check: &Value, confirmed: bool) -> R<bool> {
 }
 
 /// `any(c["result"] == "confirmed" and c["checker"] != c["independent_of"] for c in checks)`, evaluated in order.
-pub(crate) fn confirmed_independently(checks: &Value) -> R<bool> {
+fn confirmed_independently(checks: &Value) -> R<bool> {
     for check in each(checks)?.iter() {
         if is(item(check, "result")?, "confirmed") && independent(check, false)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+pub(crate) fn confirmed_serious(root: &Root, decision: &Value) -> R<bool> {
+    for check in each(item(decision, "independent_checks")?)?.iter() {
+        if !independent(check, true)? {
+            continue;
+        }
+        let source = root.resolve_pin(item(check, "source")?)?;
+        let Ok(before) = read_json(&source) else {
+            continue;
+        };
+        if before.as_object().is_none()
+            || !is(get(&before, "decision_type")?, "band")
+            || !eq(get(&before, "target")?, item(decision, "target")?)
+        {
+            continue;
+        }
+        let filing = get(&before, "filing")?;
+        if filing.as_object().is_none()
+            || !eq(get(filing, "subject")?, item(decision, "subject")?)
+            || !eq(get(filing, "revision")?, item(decision, "revision")?)
+            || !eq(get(filing, "boundary")?, item(decision, "boundary")?)
+        {
+            continue;
+        }
+        let Some(answers) = get(&before, "answers")?.as_array() else {
+            continue;
+        };
+        let mut recommender = false;
+        let mut inspector = false;
+        for answer in answers {
+            let model = get(answer, "model")?;
+            recommender |=
+                is(get(answer, "by")?, "recommender") && eq(model, item(check, "independent_of")?);
+            inspector |= matches!(get(answer, "blind")?, Value::Bool(true))
+                && eq(model, item(check, "checker")?)
+                && is(get(answer, "outcome")?, "serious");
+        }
+        if recommender && inspector {
             return Ok(true);
         }
     }
@@ -1857,8 +1900,13 @@ pub fn validate_documents(
                 ),
             )?;
             if is(outcome, "serious") {
+                let confirmed = if is(get(decision, "settled_by")?, "owner") {
+                    confirmed_serious(root, decision)?
+                } else {
+                    confirmed_independently(item(decision, "independent_checks")?)?
+                };
                 require(
-                    confirmed_independently(item(decision, "independent_checks")?)?,
+                    confirmed,
                     format!(
                         "{}: serious impact needs an independent check",
                         item(decision, "id")?.py_str()
