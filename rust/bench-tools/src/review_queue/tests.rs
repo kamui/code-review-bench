@@ -3044,6 +3044,27 @@ fn a_full_queue_checks_for_worker_exit_between_queue_polls() {
 }
 
 #[test]
+fn a_finished_worker_ends_the_wait_at_the_first_exit_check() {
+    let mut fx = fake();
+    fx.poll_seconds = POLL_SECONDS;
+    let mut worker = fx.with(&no_wait, |effects| {
+        let queue = Queue::open(&fx.queue, effects).expect("queue");
+        let mut session = Session::new(&queue, "run", effects).expect("session");
+        let Next::Started(worker) = decide(&mut session, &[], 1, true).expect("dispatch") else {
+            panic!("expected a worker");
+        };
+        *worker
+    });
+    assert!(worker.child.wait().expect("worker exit").success());
+
+    let waits = RefCell::new(Vec::new());
+    fx.with(&|seconds| waits.borrow_mut().push(seconds), |effects| {
+        wait_for_worker(effects, &mut [worker]);
+    });
+    assert_eq!(waits.into_inner(), [0.25]);
+}
+
+#[test]
 fn parallel_handoff_checks_early_then_backs_off_until_the_claim_is_published() {
     let mut fx = fake();
     fx.poll_seconds = POLL_SECONDS;
