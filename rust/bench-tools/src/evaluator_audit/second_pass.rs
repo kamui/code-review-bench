@@ -66,16 +66,7 @@ impl Effects for regrade::Host {
             .create(true)
             .open(log)?;
         writeln!(output, "$ bench-tools {}", joined(args))?;
-        let status = std::process::Command::new(&self.executable)
-            .args(args)
-            .current_dir(&self.root)
-            .stdin(std::process::Stdio::null())
-            .stdout(output.try_clone()?)
-            .stderr(output)
-            .env("PATH", path)
-            .env_remove(regrade::HANDED_OVER)
-            .status()?;
-        Ok(child::exit_code(status))
+        self.run_tool(args, output, path)
     }
 
     fn driver(&self, args: &[OsString], log: &Path) -> std::io::Result<i32> {
@@ -787,6 +778,8 @@ pub fn preflight(
             config.model.clone().into(),
             "--expected-cli-version".into(),
             cli_version.into(),
+            "--probe-cache".into(),
+            scratch.join("client-probe").into(),
         ]);
         step("grade preflight", dispatch, named())?;
     }
@@ -1500,6 +1493,8 @@ impl Queue<'_> {
                     self.reserve_value.py_str().into(),
                     "--timeout".into(),
                     self.timeout.clone().into(),
+                    "--probe-cache".into(),
+                    self.plan.queue.join("client-probe").into(),
                 ],
             ),
         ];
@@ -1851,7 +1846,7 @@ fn start(root: &Path, config: &Path, operation: Operation) -> R<u8> {
     }
     let host = |executable: PathBuf| regrade::Host {
         #[cfg(target_os = "linux")]
-        bases: None,
+        bases: Default::default(),
         root: root.clone(),
         executable,
         started: std::time::Instant::now(),

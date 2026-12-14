@@ -128,6 +128,26 @@ The four workers would spend 437, 437, 480 and 494 s in sessions. This gives **3
 
 If preflight takes the measured 219.793 s before the first launch, the projection falls to **2.59×** (1,848 ÷ 713.793) even before preparation, mapping and archiving. That scenario misses the 3× target. The live time to first dispatch includes setup and preparation as well as preflight.
 
+### Replaying the recorded session times
+
+The [13 paid sessions](live.v1.json) span 503 s from first dispatch through last completion. Even removing every second before and after that interval would give only **2.91×** (1,465 ÷ 503). Faster startup alone cannot meet the 3× target on that timeline.
+
+An optimistic projection assigns those same durations in plan order to the first free worker. The four workers finish in 392 s (i, k, w), 354 s (v, s, l), 359 s (n, r, j) and 360 s (u, o, p, y). Adding the 72.642 s parallel preflight above gives 464.642 s, or 3.15×. That leaves just **23.7 s** for all other overhead, including the three empty batches. This assumes immediate handoffs and combines two different measurements. The [separate 30-batch queue](../issue-527-intake/README.md#timing-and-limits) achieved 3.08× during first-pass grading on different inputs. Neither ratio measures a paired reduction in grading and audit wall time.
+
+## Offline second-pass verification, 2026-12-14
+
+The [Linux fixture](../../../rust/bench-tools/src/grade/base/tests.rs) checked the same synthetic read-only checkout and 64 MiB sparse cache file in eight successive child processes per run. Each child checked a pinned receipt and base. The test alternated the grading and audit filing command prefixes. Across two runs per mode, wall time was **36.798 s → 4.254 s**. Runs in execution order took 15.526 s without watches, 2.075 s and 2.179 s with watches, then 21.272 s without watches. Each watched run started a new controller and verified in full once, then reused the snapshot seven times. Both controls verified in full eight times.
+
+Reproduce from the repository root with the test profile used here.
+
+```sh
+CARGO_PROFILE_TEST_DEBUG=0 CARGO_PROFILE_TEST_OPT_LEVEL=0 CARGO_INCREMENTAL=0 \
+  cargo test --locked --manifest-path rust/bench-tools/Cargo.toml --lib -- \
+  --exact grade::base::tests::second_pass_base_checks --ignored --nocapture
+```
+
+The test used an unoptimized build on a shared host with concurrent build activity. It excludes base construction, client probes, actual grading, filing and audit work. The fixture checks counts without imposing a timing threshold. A paired end-to-end comparison still needs [authorization for the specific grading queues](../../grading-readiness.md) and [separate approval for the sampled second pass](../../evaluator-audit.md), including graders, budgets and quota limits. The original Terra validation included no second pass.
+
 ## Claim evidence for [#581](https://github.com/kamui/code-review-bench/issues/581)
 
 Requests, Base UI and GraphQL JS 3457 cover 19 items in nine reviews. Their enriched preflights passed in 57.85 s. Preparing the three pairs with and without the [extracts](../../../bench/claims/evidence-extracts.selected-pr.v1.json) preserved the batch fingerprints, task packets, references, rubric, execution policy and validator inputs after matching blind tokens by review hash. The eight evidence files matched the independently generated packets byte for byte. The controls had no evidence files.
