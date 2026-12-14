@@ -143,8 +143,8 @@ pub fn ordered_records(repo: &Repo) -> Py<Vec<Pair>> {
             .rsplit(|byte| *byte == b'/')
             .next()
             .unwrap_or_default();
-        let after_name = replace_all(name, b".before.json", b".after.json");
-        let after_path = PyPath::new(directory).join(&after_name);
+        let stem = &name[..name.len() - b".before.json".len()];
+        let after_path = PyPath::new(directory).join(&[stem, b".after.json"].concat());
         let after = if pyvalue::is_file(&after_path) {
             repo.load(&after_path)?
         } else {
@@ -235,21 +235,6 @@ pub(super) fn parent_bytes(path: &[u8]) -> &[u8] {
         Some(position) => &path[..position],
         None => b".",
     }
-}
-
-fn replace_all(text: &[u8], from: &[u8], to: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(text.len());
-    let mut at = 0;
-    while at < text.len() {
-        if text[at..].starts_with(from) {
-            out.extend_from_slice(to);
-            at += from.len();
-        } else {
-            out.push(text[at]);
-            at += 1;
-        }
-    }
-    out
 }
 
 /// The walk that orders rounds after the closed rounds their opening pins.

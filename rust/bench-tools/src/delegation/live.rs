@@ -349,10 +349,14 @@ fn reviewed(
         let after_path = format!("{folder}/rulings/{name}.after.json");
         let after = &pair.after;
         if matches!(tier, "blind" | "owner") {
-            let answered = answers.remove(&after_path).is_some();
+            if let Some(pin) = answers.remove(&after_path) {
+                if !load(repo, pin)?.py_eq(after) {
+                    return Err(invalid());
+                }
+            } else if tier == "blind" {
+                return Err(invalid());
+            }
             if pyvalue::has(row, "after")?
-                || tier == "blind" && !answered
-                || answered && !after.truthy()
                 || after.truthy()
                     && (!pyvalue::is(item(after, "settled_by")?, "owner")
                         || !item(after, "before")?.py_eq(before)

@@ -1198,12 +1198,17 @@ fn v4_filing(name: &str, kind: &str, outcome: &str, tier: &str) -> (Root, Value)
     };
     open_under(&root, V4, &[]);
     let opening = format!("{ROUND}/opening.json");
+    let calls = [
+        "label-x.before.json.3",
+        "case-3",
+        "case-4",
+        "case-5",
+        "case-6",
+    ];
     root.edit(&opening, |row| {
         row.insert("seed".into(), text("round"));
-        row.insert(
-            "rulings".into(),
-            json(r#"["case-1","case-2","case-3","case-4","case-5","case-6"]"#),
-        );
+        let names = std::iter::once("case-1").chain(calls).map(text).collect();
+        row.insert("rulings".into(), Value::Array(names));
     });
     root.edit(&format!("{CURRENT}/round.json"), |row| {
         row.insert("opening".into(), root.pin(&opening));
@@ -1232,15 +1237,14 @@ fn v4_filing(name: &str, kind: &str, outcome: &str, tier: &str) -> (Root, Value)
     });
     let mut blind = Vec::new();
     let mut answers = Vec::new();
-    for n in 2..=6 {
-        let name = format!("case-{n}");
+    for name in calls {
         let before = format!("{CURRENT}/{name}.before.json");
         let decision = format!("{CURRENT}/{name}.after.json");
         root.write(&before, &root.read(BEFORE));
         root.edit(&before, |row| {
-            row.insert("ruling".into(), text(&name));
+            row.insert("ruling".into(), text(name));
         });
-        root.write(&decision, &after(&name, "owner", Value::Null, 1, outcome));
+        root.write(&decision, &after(name, "owner", Value::Null, 1, outcome));
         root.edit(&decision, |row| {
             row.insert("before".into(), root.pin(&before));
             row.insert("miss".into(), Value::Null);
@@ -1437,6 +1441,45 @@ fn v4_rejects_a_changed_or_unrelated_ratification_and_a_veto() {
         row.insert("ratification".into(), ratification_pin(&root));
     }
     assert_ne!(faults(&decision), [] as [String; 0]);
+}
+
+#[test]
+fn a_blind_ruling_name_can_contain_the_before_record_suffix() {
+    let (root, decision) = v4_filing("v4-suffix", "candidate", "refuted", "unanimous");
+    let check = || {
+        let repo = root.repo();
+        assert_eq!(
+            delegation::decision_faults(&repo, &decision, &[]).unwrap(),
+            Vec::<String>::new()
+        );
+        let pairs = summary::ordered_records(&repo).unwrap();
+        let pair = pairs
+            .iter()
+            .find(|p| p.path.ends_with("/label-x.before.json.3.before.json"))
+            .unwrap();
+        assert!(pair.after.py_eq(&json(
+            &root.read(&format!("{CURRENT}/label-x.before.json.3.after.json"))
+        )));
+    };
+    check();
+    let decoy = format!("{CURRENT}/label-x.after.json.3.after.json");
+    root.write(
+        &decoy,
+        &after(
+            "label-x.before.json.3",
+            "owner",
+            Value::Null,
+            1,
+            "suggestion",
+        ),
+    );
+    root.edit(&decoy, |row| {
+        row.insert(
+            "before".into(),
+            root.pin(&format!("{CURRENT}/label-x.before.json.3.before.json")),
+        );
+    });
+    check();
 }
 
 #[test]
