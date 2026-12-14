@@ -215,6 +215,18 @@ fn independent(decision: &Value) -> R<Vec<Value>> {
     Ok(found)
 }
 
+fn pending_first_label(problem: &Value, impact: &Value, admission: Option<&Value>) -> R<bool> {
+    let Some(admission) = admission else {
+        return Ok(false);
+    };
+    Ok(is(pyvalue::get(admission, "settled_by")?, "agents")
+        && is(pyvalue::get(admission, "state")?, "ratified")
+        && is(at(at(problem, "impact")?, "band")?, "unknown")
+        && !is(at(impact, "status")?, "approved")
+        && at(impact, "target")?.py_eq(at(admission, "target")?)
+        && at(impact, "revision")?.py_eq(at(admission, "revision")?))
+}
+
 fn impact_problems(
     root: &Root,
     documents: &Documents,
@@ -222,6 +234,7 @@ fn impact_problems(
 ) -> R<(Vec<String>, Map<Value>)> {
     let (mut problems, mut cards) = (Vec::new(), Map::default());
     let decisions = subject_decisions(documents, "impact")?;
+    let by_id = by_id(documents)?;
     let mut admitted = Vec::new();
     for (_reference, problem) in pre_existing(documents)? {
         admitted.push(at(&problem, "id")?.clone());
@@ -283,6 +296,10 @@ fn impact_problems(
             ));
         }
         if is_admitted && !approved {
+            let admission = by_id.get(at(family, "admission")?);
+            if pending_first_label(family, decision, admission)? {
+                continue;
+            }
             problems.push(format!(
                 "{}: an admitted pre-existing problem needs an approved impact label",
                 identifier.py_str()
@@ -653,7 +670,7 @@ fn first(groups: &Map<Vec<Value>>, key: &Value) -> Option<Value> {
 }
 
 /// Every decision a person still owes and every unknown, with the measures each one blocks.
-fn queue(documents: &Documents, cards: &Map<Value>) -> R<Value> {
+pub(crate) fn queue(documents: &Documents, cards: &Map<Value>) -> R<Value> {
     let by_id = by_id(documents)?;
     let impact = subject_decisions(documents, "impact")?;
     let eligibility = subject_decisions(documents, "eligibility")?;
@@ -1239,6 +1256,23 @@ pub fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_ratified_agent_admission_can_await_its_first_label() {
+        let json = |s| pyvalue::loads(s).unwrap();
+        let problem = json(r#"{"impact":{"band":"unknown"}}"#);
+        let impact = json(r#"{"status":"proposed","target":"t","revision":"r"}"#);
+        let allowed =
+            |admission| pending_first_label(&problem, &impact, Some(&json(admission))).unwrap();
+        assert!(allowed(
+            r#"{"settled_by":"agents","state":"ratified","target":"t","revision":"r"}"#
+        ));
+        assert!(!allowed(r#"{"settled_by":"agents","state":"provisional"}"#));
+        assert!(!allowed(r#"{"settled_by":"owner"}"#));
+        assert!(!allowed(
+            r#"{"settled_by":"agents","state":"ratified","target":"t","revision":"another"}"#
+        ));
+    }
 
     #[test]
     fn a_seed_is_named_only_as_a_whole_word() {

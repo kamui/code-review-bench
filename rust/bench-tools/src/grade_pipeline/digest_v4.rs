@@ -1,7 +1,6 @@
 use super::*;
 use crate::delegation;
 use crate::ruling::{Repo, record};
-use std::collections::BTreeMap;
 
 fn py<T>(result: crate::pyvalue::Py<T>) -> R<T> {
     result.map_err(|e| e.describe())
@@ -78,6 +77,7 @@ impl Pipeline {
             return Err("ruling did not bind adopted policy v4".into());
         }
         let after = path.with_file_name(format!("{name}.after.json"));
+        let ratified = self.round()?.join("ratification.json").is_file();
         let case = text(field(&before, "case")?, "path")?;
         let mut row = obj([
             ("name", s(name)),
@@ -124,9 +124,10 @@ impl Pipeline {
             let blind = !route.withheld.is_empty();
             put(&mut row, "tier", s(if blind { "blind" } else { "owner" }))?;
             put(&mut row, "reason", s(route.reasons.join(", ")))?;
-            if !list(&self.state, "pending")?
-                .iter()
-                .any(|n| n.as_str() == Some(name))
+            if !ratified
+                && !list(&self.state, "pending")?
+                    .iter()
+                    .any(|n| n.as_str() == Some(name))
             {
                 rows(&mut self.state, "pending")?.push(s(name));
             }
@@ -135,10 +136,10 @@ impl Pipeline {
             &self.round()?.join(format!("digest/{name}.json")),
             &indented(&row),
         )?;
-        if self.round()?.join("ratification.json").is_file() && self.veto_path(name)?.is_file() {
+        if ratified && self.veto_path(name)?.is_file() {
             return self.veto_path(name).map(Some);
         }
-        if self.round()?.join("ratification.json").is_file() && after.is_file() {
+        if ratified && after.is_file() {
             self.tool(&["ruling", "check", &shown(path), &shown(&after)])?;
             return Ok(Some(after));
         }
@@ -214,9 +215,7 @@ impl Pipeline {
                 return Err("digest does not withhold exactly the selected blind calls".into());
             }
         }
-        let mut vetoed = BTreeSet::new();
         let mut reviews = Vec::new();
-        let mut vetoes = BTreeMap::new();
         for row in &entries {
             let name = text(row, "name")?;
             let veto = self.veto_path(name)?;
@@ -233,170 +232,41 @@ impl Pipeline {
                 if !field(&saved, "settlement")?.py_eq(field(row, "after")?) {
                     return Err("veto names another settlement".into());
                 }
-                vetoed.insert(name);
                 reviews.push(applied);
-                *vetoes.entry(text(row, "type")?).or_insert(0usize) += 1;
             }
         }
-        let mut report = format!(
-            "# Provisional grading digest for {}\n\n{} batches, upper spend ${}.\n\n## Circuit breaker\n",
+        let mut activity = obj([
+            ("batches", int(self.count("batches")?)),
+            (
+                "spentUpperUsd",
+                field(&self.state, "spentUpperUsd")?.clone(),
+            ),
+        ]);
+        for key in ["unregistered", "auditDeferred"] {
+            if let Some(value) = optional(&self.state, key) {
+                put(&mut activity, key, value.clone())?;
+            }
+        }
+        let mut manifest = obj([
+            ("vetoes", Value::Array(reviews)),
+            ("entries", Value::Array(entries)),
+            ("activity", activity),
+        ]);
+        let (report, selected) = live::render_digest(
+            &Repo::new(b"."),
+            &shown(&self.round()?),
             text(&self.auth, "round")?,
-            self.count("batches")?,
-            field(&self.state, "spentUpperUsd")?.py_str()
-        );
-        let mut paused = BTreeSet::new();
-        for (kind, n) in vetoes {
-            if n >= 2 {
-                paused.insert(kind);
-                let _ = writeln!(
-                    report,
-                    "- {kind} paused after {n} vetoes. Review every settlement."
-                );
-            }
-        }
-        if paused.is_empty() {
-            report += "\nNo types paused.\n"
-        }
-        let (mut queue, mut full, mut audit, mut sample) =
-            (String::new(), String::new(), String::new(), Vec::new());
-        let deferred = match optional(&self.state, "unregistered") {
-            Some(value) => value.as_array().ok_or("invalid deferred list")?,
-            None => &[],
-        };
-        let mut owner = 0;
-        let mut totals = BTreeMap::new();
-        let mut selected = BTreeSet::new();
-        for row in &entries {
-            let name = text(row, "name")?;
-            let kind = text(row, "type")?;
-            let tier = text(row, "tier")?;
-            let case = text(row, "case")?;
-            let case = Path::new(case)
-                .strip_prefix(self.round()?)
-                .map_err(|_| "case outside round")?
-                .display();
-            let before = read_json(&checked(Path::new("."), field(row, "before")?)?)?;
-            let line = format!("- [{name}]({case}) ({kind}, {})", text(row, "target")?);
-            if tier == "blind" {
-                let _ = writeln!(audit, "{line}");
-                continue;
-            }
-            let mut picks = String::new();
-            for party in list(&before, "answers")? {
-                let _ = write!(
-                    picks,
-                    " {} chose {}.",
-                    text(party, "by")?,
-                    text(party, "outcome")?
-                );
-                for k in ["rule_gap", "conflict"] {
-                    if let Some(value) = optional(party, k).filter(|v| v.truthy()) {
-                        let _ = write!(picks, " {k} “{}”.", value.py_str());
-                    }
-                }
-            }
-            if tier == "owner" {
-                owner += 1;
-                let _ = writeln!(queue, "{line} {}.{picks}", text(row, "reason")?);
-                continue;
-            }
-            let counts = totals.entry((kind, tier)).or_insert([0usize; 3]);
-            counts[0] += 1;
-            let mut line = format!("{line} {} by {tier}.", text(row, "outcome")?);
-            if vetoed.contains(name) {
-                let veto = read_json(&self.veto_path(name)?)?;
-                let _ = write!(
-                    line,
-                    " Vetoed to {}. {}",
-                    text(&veto, "outcome")?,
-                    text(&veto, "reason")?
-                );
-                counts[1] += 1;
-            }
-            if field(row, "full")?.truthy() || paused.contains(kind) || vetoed.contains(name) {
-                let _ = writeln!(full, "{line} {}{picks}", text(row, "reason")?);
-                if let Some(proof) = optional(&before, "proof") {
-                    let evidence = Path::new(text(field(proof, "source")?, "path")?)
-                        .strip_prefix(self.round()?)
-                        .map_err(|_| "proof outside round")?;
-                    let _ = writeln!(full, "  [Evidence]({})", evidence.display());
-                }
-                counts[2] += 1;
-                selected.insert(name);
-            } else {
-                sample.push((
-                    text(field(row, "before")?, "sha256")?,
-                    name,
-                    kind,
-                    tier,
-                    line,
-                ));
-            }
-        }
-        if !deferred.is_empty() {
-            report += "\n## Deferred candidates\n\n";
-            for name in deferred {
-                let _ = writeln!(
-                    report,
-                    "- {} needs a new round. It was absent from the opening roster.",
-                    name.py_str()
-                );
-            }
-        }
-        let mut sampled = String::new();
-        sample.sort();
-        for (_, name, kind, tier, line) in sample.iter().step_by(5) {
-            let _ = writeln!(sampled, "{line}");
-            selected.insert(name);
-            totals.get_mut(&(*kind, *tier)).unwrap()[2] += 1;
-        }
-        for (heading, lines) in [
-            ("Owner queue", queue),
-            ("Read in full", full),
-            ("Blind audit calls", audit),
-            ("Sample", sampled),
-        ] {
-            let _ = writeln!(report, "\n## {heading}\n");
-            report += if lines.is_empty() { "None.\n" } else { &lines };
-        }
-        report += "\n## Counts\n\n";
-        let settled: usize = totals.values().map(|counts| counts[0]).sum();
-        let _ = writeln!(
-            report,
-            "| Measure | Count |\n\
-             | --- | ---: |\n\
-             | Registered rulings | {} |\n\
-             | Agent settlements before vetoes | {settled} |\n\
-             | Owner questions | {owner} |\n\
-             | Blind audit calls | {} |\n\
-             | Vetoed settlements | {} |\n\
-             | Candidates outside the roster | {} |\n",
-            names.len(),
-            blind.len(),
-            vetoed.len(),
-            deferred.len(),
-        );
-        if names.is_empty() {
-            report += "No rulings were registered, so this round cannot measure adjudication automation. Owner ratification is still required.\n";
-        }
-        for ((kind, tier), [settled, vetoes, read]) in totals {
-            let _ = writeln!(
-                report,
-                "- {kind} ({tier}, entry bar met) {settled} settled, {vetoes} vetoed, {read} selected for reading."
-            );
-        }
-        if let Some(reason) = optional(&self.state, "auditDeferred") {
-            let _ = writeln!(report, "\nAudit deferred pending {}.", reason.py_str());
-        }
+            &manifest,
+        )?;
         let path = self.round()?.join("digest.md");
         save(&path, &report)?;
         save(&self.dir.join("digest.md"), &report)?;
-        let manifest = obj([
-            ("vetoes", Value::Array(reviews)),
-            ("digest", pin(&path)?),
-            ("entries", Value::Array(entries.clone())),
-            ("read", Value::Array(selected.into_iter().map(s).collect())),
-        ]);
+        put(&mut manifest, "digest", pin(&path)?)?;
+        put(
+            &mut manifest,
+            "read",
+            Value::Array(selected.into_iter().map(s).collect()),
+        )?;
         let path = self.round()?.join("digest.json");
         save(&path, &indented(&manifest))?;
         put(&mut self.state, "digest", pin(&path)?)

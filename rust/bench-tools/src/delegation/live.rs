@@ -1,3 +1,7 @@
+mod digest;
+pub use digest::render_digest;
+pub(crate) use digest::verify_markdown;
+
 use super::*;
 use crate::sha256::hex_digest;
 use std::collections::{BTreeMap, BTreeSet};
@@ -142,7 +146,7 @@ pub fn proof(repo: &Repo, before: &Value) -> Py<bool> {
     })
 }
 
-fn independent(before: &Value) -> Py<bool> {
+pub(crate) fn independent(before: &Value) -> Py<bool> {
     let (_, first) = record::recommender(before)?;
     if record::same_family(before)? {
         return Ok(false);
@@ -183,14 +187,265 @@ pub(super) enum Reading {
     Vetoed,
 }
 
-fn reading(repo: &Repo, pair: &Pair) -> Py<Reading> {
-    let sheet = repo.load(&repo.join(&format!("{}/round.json", summary::parent(&pair.path))))?;
-    ratification(
-        repo,
-        &pair.before,
-        &pair.after,
-        item(&sheet, "ratification")?,
+pub(crate) fn veto_outcome(kind: &str, outcome: &str) -> bool {
+    matches!(
+        (kind, outcome),
+        (
+            "candidate",
+            "problem" | "suggestion" | "minor-defect" | "refuted" | "outside-scope" | "unproven"
+        ) | ("pre-existing-admission", "admitted" | "not-admitted")
+            | ("band", "serious" | "other-material")
+            | (
+                "reconciliation",
+                "first-error" | "first-correct" | "undetermined"
+            )
     )
+}
+
+fn valid_veto(veto: &Value, round: &Value, row: &Value) -> Py<bool> {
+    let outcome = item(veto, "outcome")?;
+    Ok(item(veto, "settlement")?.py_eq(item(row, "after")?)
+        && item(veto, "round")?.py_eq(round)
+        && pyvalue::is(item(veto, "settled_by")?, "owner")
+        && item(veto, "target")?.py_eq(item(row, "target")?)
+        && item(veto, "ruling")?.py_eq(item(row, "name")?)
+        && item(veto, "before")?.py_eq(item(row, "before")?)
+        && !outcome.py_eq(item(row, "outcome")?)
+        && veto_outcome(
+            item(row, "type")?.as_str().unwrap_or_default(),
+            outcome.as_str().unwrap_or_default(),
+        )
+        && item(veto, "reason")?
+            .as_str()
+            .is_some_and(|s| !s.trim().is_empty()))
+}
+
+pub(crate) const SAMPLE_INTERVAL: usize = 5;
+pub(crate) const VETO_LIMIT: usize = 2;
+
+fn full_read(before: &Value, tier: &str, first: bool) -> Py<bool> {
+    if first || tier != "unanimous" {
+        return Ok(true);
+    }
+    for a in array(before, "answers")? {
+        if get(a, "rule_gap")?.truthy() || get(a, "conflict")?.truthy() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn previous_setup<'a>(
+    history: impl DoubleEndedIterator<Item = &'a Pair>,
+    kind: &Value,
+    tier: &str,
+) -> Py<Option<(Value, Vec<Value>)>> {
+    for prior in history.rev() {
+        if prior.after.truthy()
+            && item(&prior.before, "decision_type")?.py_eq(kind)
+            && v3::settled_by_agents(prior)?
+            && pyvalue::is(get(&prior.after, "tier")?, tier)
+        {
+            return setup(&prior.before).map(Some);
+        }
+    }
+    Ok(None)
+}
+
+fn receipts_by_path<'a>(
+    repo: &Repo,
+    receipt: &'a Value,
+    key: &str,
+) -> Py<BTreeMap<String, &'a Value>> {
+    let mut pins = BTreeMap::new();
+    for pin in array(receipt, key)? {
+        if !pinned(repo, pin)? || pins.insert(item(pin, "path")?.py_str(), pin).is_some() {
+            return Err(Raised::Value(format!(
+                "missing, duplicate or changed {key} record"
+            )));
+        }
+    }
+    Ok(pins)
+}
+
+pub(crate) fn check_receipt(repo: &Repo, opening: &Value, receipt: &Value) -> Py<()> {
+    let pairs = summary::ordered_records(repo)?;
+    reviewed(repo, opening, receipt, &pairs).map(|_| ())
+}
+
+fn reviewed(
+    repo: &Repo,
+    opening_pin: &Value,
+    receipt: &Value,
+    pairs: &[Pair],
+) -> Py<BTreeMap<String, Reading>> {
+    let opening = load(repo, opening_pin)?;
+    let round = item(&opening, "round")?;
+    let invalid = || Raised::Value(format!("invalid ratification for {}", round.py_str()));
+    let policy = item(receipt, "policy")?;
+    if !item(receipt, "round")?.py_eq(round)
+        || !policy.py_eq(item(&opening, "policy")?)
+        || !pyvalue::is(item(policy, "path")?, POLICY)
+        || !pyvalue::is(item(policy, "sha256")?, POLICY_HASH)
+        || !pinned(repo, policy)?
+        || item(receipt, "answer")?
+            .as_str()
+            .is_none_or(|s| s.trim().is_empty())
+    {
+        return Err(invalid());
+    }
+    let digest = load(repo, item(receipt, "digest")?)?;
+    let mut roster = if array(&opening, "rulings")?.is_empty() {
+        BTreeSet::new()
+    } else {
+        audit_roster(&opening)?
+    };
+    let blind = audit_calls(&item(&opening, "seed")?.py_str(), &roster);
+    let folder = summary::parent(item(opening_pin, "path")?.as_str().ok_or_else(invalid)?);
+    let mut records = BTreeMap::new();
+    let mut earlier = None;
+    for (index, pair) in pairs
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| p.round.py_eq(round))
+    {
+        if !pair.opening.py_eq(opening_pin)
+            || !item(&pair.before, "round_opening")?.py_eq(opening_pin)
+            || records
+                .insert(item(&pair.before, "ruling")?.py_str(), pair)
+                .is_some()
+        {
+            return Err(invalid());
+        }
+        if earlier.is_none() {
+            earlier = Some(opening_rounds(repo, index, pairs)?);
+        }
+    }
+    if !pinned(repo, item(&digest, "digest")?)? || records.len() != roster.len() {
+        return Err(invalid());
+    }
+    let closed = earlier.unwrap_or_default();
+    let history = pairs
+        .iter()
+        .filter(|p| closed.iter().any(|r| r.py_eq(&p.round)));
+    let mut accepted = receipts_by_path(repo, receipt, "settled")?;
+    let mut answers = receipts_by_path(repo, receipt, "owner_answers")?;
+    let mut vetoes = receipts_by_path(repo, &digest, "vetoes")?;
+    let mut readings = BTreeMap::new();
+    let mut counts = BTreeMap::new();
+    let mut candidates = Vec::new();
+    for row in array(&digest, "entries")? {
+        let name = item(row, "name")?.as_str().ok_or_else(invalid)?;
+        let pair = records.get(name).ok_or_else(invalid)?;
+        let before = item(row, "before")?;
+        let kind = item(row, "type")?.as_str().ok_or_else(invalid)?;
+        let tier = item(row, "tier")?.as_str().ok_or_else(invalid)?;
+        if !roster.remove(name)
+            || (tier == "blind") != blind.contains(name)
+            || !pyvalue::is(item(&pair.before, "decision_type")?, kind)
+            || !item(&pair.before, "target")?.py_eq(item(row, "target")?)
+            || pair.path != format!("{folder}/rulings/{name}.before.json")
+            || !pyvalue::is(item(before, "path")?, &pair.path)
+            || !pinned(repo, before)?
+        {
+            return Err(invalid());
+        }
+        let after_path = format!("{folder}/rulings/{name}.after.json");
+        let after = &pair.after;
+        if matches!(tier, "blind" | "owner") {
+            if let Some(pin) = answers.remove(&after_path) {
+                if !load(repo, pin)?.py_eq(after) {
+                    return Err(invalid());
+                }
+            } else if tier == "blind" {
+                return Err(invalid());
+            }
+            if pyvalue::has(row, "after")?
+                || after.truthy()
+                    && (!pyvalue::is(item(after, "settled_by")?, "owner")
+                        || !item(after, "before")?.py_eq(before)
+                        || !item(after, "contract")?.py_eq(&Value::Int("2".into())))
+            {
+                return Err(invalid());
+            }
+            continue;
+        }
+        let settlement = item(row, "after")?;
+        let setup = setup(&pair.before)?;
+        let first = previous_setup(history.clone(), item(row, "type")?, tier)?
+            .is_none_or(|old| !same_setup(&old, &setup));
+        let full =
+            full_read(&pair.before, tier, first)? || pyvalue::is(item(row, "outcome")?, "admitted");
+        if !matches!(tier, "unanimous" | "panel" | "new-problem")
+            || !matches!(item(row, "full")?, Value::Bool(value) if *value == full)
+            || !pyvalue::is(item(settlement, "path")?, &after_path)
+            || !load(repo, settlement)?.py_eq(after)
+            || !pyvalue::is(item(after, "settled_by")?, "agents")
+            || !pyvalue::is(item(after, "state")?, "provisional")
+            || !item(after, "policy")?.py_eq(policy)
+            || !item(after, "before")?.py_eq(before)
+            || !item(after, "tier")?.py_eq(item(row, "tier")?)
+            || !item(after, "outcome")?.py_eq(item(row, "outcome")?)
+        {
+            return Err(invalid());
+        }
+        let veto_path = format!("{folder}/vetoes/{name}.json");
+        let reading = if let Some(pin) = vetoes.remove(&veto_path) {
+            let veto = load(repo, pin)?;
+            if !valid_veto(&veto, round, row)? {
+                return Err(invalid());
+            }
+            *counts.entry(kind).or_insert(0usize) += 1;
+            Reading::Vetoed
+        } else {
+            if pyvalue::is_file(&repo.join(&veto_path))
+                || !accepted
+                    .remove(&after_path)
+                    .is_some_and(|pin| pin.py_eq(settlement))
+            {
+                return Err(invalid());
+            }
+            if !full {
+                candidates.push((item(before, "sha256")?.py_str(), name, kind));
+            }
+            Reading::Read
+        };
+        readings.insert(name.to_owned(), reading);
+    }
+    if !roster.is_empty() || !accepted.is_empty() || !answers.is_empty() || !vetoes.is_empty() {
+        return Err(invalid());
+    }
+    check_reads(&mut readings, candidates, &counts, item(&digest, "read")?)?;
+    verify_markdown(repo, folder, &round.py_str(), &digest).map_err(Raised::Value)?;
+    Ok(readings)
+}
+
+fn check_reads(
+    readings: &mut BTreeMap<String, Reading>,
+    mut candidates: Vec<(String, &str, &str)>,
+    counts: &BTreeMap<&str, usize>,
+    saved: &Value,
+) -> Py<()> {
+    candidates.retain(|(_, _, kind)| counts.get(kind).copied().unwrap_or_default() < VETO_LIMIT);
+    candidates.sort();
+    for (i, (_, name, _)) in candidates.iter().enumerate() {
+        if i % SAMPLE_INTERVAL != 0 {
+            readings.insert(name.to_string(), Reading::Unread);
+        }
+    }
+    let read = Value::Array(
+        readings
+            .iter()
+            .filter(|(_, r)| **r != Reading::Unread)
+            .map(|(n, _)| pyvalue::text(n))
+            .collect(),
+    );
+    if !read.py_eq(saved) {
+        return Err(Raised::Value(
+            "digest read list differs from the required full review and sample".into(),
+        ));
+    }
+    Ok(())
 }
 
 pub(super) fn ratification(
@@ -199,92 +454,18 @@ pub(super) fn ratification(
     after: &Value,
     receipt_pin: &Value,
 ) -> Py<Reading> {
-    let before_pin = item(after, "before")?;
-    let path = item(before_pin, "path")?.py_str();
-    let invalid = || Raised::Value(format!("invalid ratification for {path}"));
-    let opening = load(repo, item(before, "round_opening")?)?;
-    let round = item(&opening, "round")?;
+    let pairs = summary::ordered_records(repo)?;
+    let opening = item(before, "round_opening")?;
     let receipt = load(repo, receipt_pin)?;
-    let policy = item(&receipt, "policy")?;
-    if !item(&receipt, "round")?.py_eq(round)
-        || !policy.py_eq(item(after, "policy")?)
-        || !policy.py_eq(item(&opening, "policy")?)
-        || !pyvalue::is(item(policy, "path")?, POLICY)
-        || !pinned(repo, policy)?
-        || !load(repo, before_pin)?.py_eq(before)
-        || item(&receipt, "answer")?
-            .as_str()
-            .is_none_or(|s| s.trim().is_empty())
-    {
-        return Err(invalid());
-    }
-    let digest = load(repo, item(&receipt, "digest")?)?;
-    if !pinned(repo, item(&digest, "digest")?)? {
-        return Err(invalid());
-    }
-    let name = item(before, "ruling")?;
-    let mut matches = array(&digest, "entries")?
+    let mut readings = reviewed(repo, opening, &receipt, &pairs)?;
+    if pairs
         .iter()
-        .filter(|row| get(row, "name").is_ok_and(|n| n.py_eq(name)));
-    let entry = matches.next().ok_or_else(invalid)?;
-    let settlement = item(entry, "after")?;
-    let stem = path.strip_suffix(".before.json").ok_or_else(invalid)?;
-    if matches.next().is_some()
-        || !item(entry, "before")?.py_eq(item(after, "before")?)
-        || !item(entry, "type")?.py_eq(item(before, "decision_type")?)
-        || !item(entry, "target")?.py_eq(item(before, "target")?)
-        || !item(entry, "tier")?.py_eq(item(after, "tier")?)
-        || !item(entry, "outcome")?.py_eq(item(after, "outcome")?)
-        || !pyvalue::is(item(settlement, "path")?, &format!("{stem}.after.json"))
-        || !load(repo, settlement)?.py_eq(after)
+        .any(|p| p.before.py_eq(before) && p.after.py_eq(after))
+        && let Some(reading) = readings.remove(&item(before, "ruling")?.py_str())
     {
-        return Err(invalid());
+        return Ok(reading);
     }
-    let read = array(&digest, "read")?.iter().any(|n| n.py_eq(name));
-    let key = item(settlement, "path")?;
-    let mut accepted = BTreeSet::new();
-    for pin in array(&receipt, "settled")? {
-        if !pinned(repo, pin)? || !accepted.insert(item(pin, "path")?.py_str()) {
-            return Err(invalid());
-        }
-    }
-    let mut vetoed = BTreeSet::new();
-    for pin in array(&digest, "vetoes")? {
-        let veto = load(repo, pin)?;
-        let original = item(&veto, "settlement")?;
-        let path = item(original, "path")?;
-        if accepted.contains(&path.py_str())
-            || !vetoed.insert(path.py_str())
-            || !pinned(repo, original)?
-            || !item(&veto, "round")?.py_eq(round)
-            || !pyvalue::is(item(&veto, "settled_by")?, "owner")
-            || item(&veto, "reason")?
-                .as_str()
-                .is_none_or(|s| s.trim().is_empty())
-        {
-            return Err(invalid());
-        }
-        if path.py_eq(key)
-            && (!original.py_eq(settlement)
-                || !read
-                || !item(&veto, "target")?.py_eq(item(before, "target")?)
-                || !item(&veto, "ruling")?.py_eq(name)
-                || !item(&veto, "before")?.py_eq(before_pin)
-                || item(&veto, "outcome")?.py_eq(item(entry, "outcome")?))
-        {
-            return Err(invalid());
-        }
-    }
-    if vetoed.contains(&key.py_str()) {
-        return Ok(Reading::Vetoed);
-    }
-    if !accepted.contains(&key.py_str())
-        || !read
-            && (item(entry, "full")?.truthy() || !pyvalue::is(item(entry, "tier")?, "unanimous"))
-    {
-        return Err(invalid());
-    }
-    Ok(if read { Reading::Read } else { Reading::Unread })
+    Err(Raised::Value("not a ratified settlement".into()))
 }
 
 fn reopened(repo: &Repo, opening: &Value, kind: &Value, paused: &Value) -> Py<bool> {
@@ -323,13 +504,26 @@ fn history(
         .collect();
     let mut targets = BTreeSet::new();
     let (mut passed, mut stands) = (0, 0);
-    let mut last = None;
+    let last = previous_setup(history.iter(), kind, tier)?;
+    let mut readings = BTreeMap::new();
     let mut vetoes = BTreeMap::new();
     let mut paused = None;
     let mut previous_round = None;
     for (i, prior) in history.iter().enumerate() {
         if previous_round != prior.round.as_str() {
             previous_round = prior.round.as_str();
+            readings.clear();
+            if prior.opening.truthy()
+                && let Some(policy) = load(repo, &prior.opening)?
+                    .as_object()
+                    .and_then(|o| o.get("policy"))
+                && pyvalue::is(get(policy, "path")?, POLICY)
+            {
+                let sheet =
+                    repo.load(&repo.join(&format!("{}/round.json", summary::parent(&prior.path))))?;
+                let receipt = load(repo, item(&sheet, "ratification")?)?;
+                readings = reviewed(repo, &prior.opening, &receipt, pairs)?;
+            }
             if let Some(round) = paused
                 && prior.opening.truthy()
                 && reopened(repo, &load(repo, &prior.opening)?, kind, round)?
@@ -342,10 +536,9 @@ fn history(
         }
         let agents = v3::settled_by_agents(prior)?;
         let read = if agents && get(&prior.after, "tier")?.truthy() {
-            if pyvalue::is(item(&prior.after, "tier")?, tier) {
-                last = Some(setup(&prior.before)?);
-            }
-            reading(repo, prior)?
+            readings
+                .remove(&item(&prior.before, "ruling")?.py_str())
+                .ok_or_else(|| Raised::Value("missing v4 ratification".into()))?
         } else {
             Reading::Unread
         };
@@ -493,10 +686,7 @@ pub(super) fn route(
                     .push("owner decides whether a label is needed".into());
             }
             let first = history(repo, policy, pairs, pos, gates, name, &mut result.reasons)?;
-            let mut full = first || name != "unanimous";
-            for a in pyvalue::iterate(item(before, "answers")?)? {
-                full |= get(&a, "rule_gap")?.truthy() || get(&a, "conflict")?.truthy();
-            }
+            let full = full_read(before, name, first)?;
             result.selection = Some(Selection {
                 answer: settled,
                 tier: name,
@@ -605,7 +795,7 @@ mod tests {
             r#"{{"ruling":"c{n}","group":"group","decision_type":"candidate",
             "target":"t{}","reviews":null,"rulings":"index.json","clauses":null,
             "contract":2,"reconstructed":false,"answers":[
-            {{"by":"recommender","blind":false,"model":"a","family":"A","written":"before-question","outcome":"refuted"}},
+            {{"by":"recommender","blind":false,"model":"a","family":"A","written":"before-question","outcome":"refuted","reason":"rule"}},
             {{"by":"first","blind":true,"model":"b","family":"B","written":"before-question","outcome":"refuted"}},
             {{"by":"second","blind":true,"model":"b","family":"B","written":"before-question","outcome":"refuted"}}]}}"#,
             n % 4
@@ -631,7 +821,65 @@ mod tests {
     }
 
     #[test]
-    fn only_read_settlements_count_and_reopening_does_not_restore_vetoed_standing() {
+    fn a_veto_must_reverse_the_same_settlement_to_a_supported_owner_outcome() {
+        let round = pyvalue::text("old");
+        let row = json(
+            r#"{"name":"one","target":"task","type":"candidate","outcome":"refuted","before":"b","after":"a"}"#,
+        );
+        let veto = json(
+            r#"{"round":"old","ruling":"one","target":"task","before":"b","settlement":"a","settled_by":"owner","outcome":"suggestion","reason":"Not a fault."}"#,
+        );
+        assert!(valid_veto(&veto, &round, &row).unwrap());
+        for (key, value) in [
+            ("outcome", "serious"),
+            ("outcome", "refuted"),
+            ("target", "other"),
+            ("before", "other"),
+            ("settlement", "other"),
+            ("ruling", "two"),
+            ("settled_by", "agents"),
+            ("reason", " "),
+        ] {
+            let mut changed = veto.clone();
+            field(&mut changed, key, pyvalue::text(value));
+            assert!(
+                !valid_veto(&changed, &round, &row).unwrap(),
+                "{key}={value}"
+            );
+        }
+    }
+
+    #[test]
+    fn only_the_hash_sample_counts_until_the_type_is_paused() {
+        let check = |vetoes, saved| {
+            let mut rows = BTreeMap::new();
+            let mut sample = Vec::new();
+            for (hash, name) in ["f", "b", "a", "c", "d", "e"].into_iter().enumerate() {
+                rows.insert(name.to_owned(), Reading::Read);
+                sample.push((hash.to_string(), name, "candidate"));
+            }
+            sample.reverse();
+            check_reads(
+                &mut rows,
+                sample,
+                &BTreeMap::from([("candidate", vetoes)]),
+                &json(saved),
+            )?;
+            Ok::<_, Raised>(rows)
+        };
+        let sampled = r#"["e","f"]"#;
+        let full = r#"["a","b","c","d","e","f"]"#;
+        let readings = check(1, sampled).unwrap();
+        assert_eq!(readings["e"], Reading::Read);
+        assert_eq!(readings["b"], Reading::Unread);
+        assert!(check(1, full).is_err());
+        assert!(check(1, r#"["a","f"]"#).is_err());
+        assert!(check(2, sampled).is_err());
+        assert!(check(2, full).is_ok());
+    }
+
+    #[test]
+    fn reopening_does_not_restore_vetoed_standing() {
         let f = Fixture::new();
         let repo = &f.0;
         let policy_pin = f.save(
@@ -651,18 +899,48 @@ mod tests {
             "index.json",
             r#"{"rulings":{"c3":{"aliases":[]},"c24":{"aliases":[]}}}"#,
         );
+        let mut cases: Vec<_> = (0..20).map(case).collect();
+        let names = (0..cases.len())
+            .map(|n| format!("c{n}"))
+            .collect::<BTreeSet<_>>();
+        let blind = audit_calls("0", &names);
+        let roster = names
+            .into_iter()
+            .map(|n| format!(r#""{n}""#))
+            .collect::<Vec<_>>()
+            .join(",");
         let opening = f.save(
             "old/opening.json",
-            &format!(r#"{{"round":"old","policy":{policy_pin}}}"#),
+            &format!(r#"{{"round":"old","policy":{policy_pin},"source_commit":"{}","closed_rounds":[],"seed":"0","rulings":[{roster}]}}"#, "c".repeat(40)),
         );
-        let mut cases: Vec<_> = (0..21).map(case).collect();
+        let mut answers = Vec::new();
         let (mut entries, mut vetoes, mut settled) = (Vec::new(), Vec::new(), Vec::new());
-        for (n, pair) in cases.iter_mut().enumerate().take(4) {
+        for (n, pair) in cases.iter_mut().enumerate() {
+            field(
+                &mut pair.before,
+                "case",
+                json(&f.save(&format!("old/cases/c{n}.md"), "Neutral case")),
+            );
+            pair.opening = json(&opening);
             field(&mut pair.before, "round_opening", json(&opening));
             let before = f.save(
                 &pair.path,
                 &crate::pyjson::dumps(&pair.before, &Default::default()),
             );
+            if n >= 4 {
+                let tier = if blind.contains(&format!("c{n}")) {
+                    "blind"
+                } else {
+                    "owner"
+                };
+                let after = format!(
+                    r#"{{"contract":2,"ruling":"c{n}","before":{before},"settled_by":"owner","outcome":"refuted"}}"#
+                );
+                pair.after = json(&after);
+                answers.push(f.save(&format!("old/rulings/c{n}.after.json"), &after));
+                entries.push(format!(r#"{{"before":{before},"name":"c{n}","target":"t{}","type":"candidate","tier":"{tier}","reason":"pending"}}"#, n%4));
+                continue;
+            }
             let after = format!(
                 r#"{{"before":{before},"policy":{policy_pin},"ruling":"c{n}","tier":"unanimous","outcome":"refuted","settled_by":"agents","state":"provisional"}}"#
             );
@@ -670,7 +948,7 @@ mod tests {
             let pin = f.save(&format!("old/rulings/c{n}.after.json"), &after);
             entries.push(format!(
                 r#"{{"before":{before},"after":{pin},"name":"c{n}","target":"t{n}",
-                "type":"candidate","tier":"unanimous","full":false,"outcome":"refuted"}}"#
+                "type":"candidate","tier":"unanimous","full":true,"outcome":"refuted","reason":"rule"}}"#
             ));
             if n < 2 {
                 let review = format!(
@@ -682,26 +960,33 @@ mod tests {
                 settled.push(pin);
             }
         }
-        let digest = f.save("old/digest.md", "Digest");
+        let mut manifest = json(&format!(
+            r#"{{"activity":{{"batches":0,"spentUpperUsd":0}},"entries":[{}],"vetoes":[{}],"read":["c0","c1","c2","c3"]}}"#,
+            entries.join(","),
+            vetoes.join(",")
+        ));
+        let (report, _) = render_digest(repo, "old", "old", &manifest).unwrap();
+        let digest = f.save("old/digest.md", &report);
+        field(&mut manifest, "digest", json(&digest));
         let manifest = f.save(
             "old/digest.json",
-            &format!(
-                r#"{{"digest":{digest},"entries":[{}],"vetoes":[{}],"read":["c0","c1","c3"]}}"#,
-                entries.join(","),
-                vetoes.join(",")
-            ),
+            &crate::pyjson::dumps(&manifest, &Default::default()),
         );
         let receipt=f.save("old/ratification.json",&format!(
-            r#"{{"round":"old","policy":{policy_pin},"digest":{manifest},"answer":"yes","settled":[{}]}}"#,
-            settled.join(",")
+            r#"{{"round":"old","policy":{policy_pin},"digest":{manifest},"answer":"yes","settled":[{}],"owner_answers":[{}]}}"#,
+            settled.join(","),answers.join(",")
         ));
         let sheet = f.save(
             "old/rulings/round.json",
             &format!(r#"{{"round":"old","closed":true,"ratification":{receipt}}}"#),
         );
+        let review = f.save(
+            "review/rulings/round.json",
+            r#"{"round":"review","closed":true}"#,
+        );
         let open = |cases: &mut Vec<Pair>, reopen: &str| {
             let snapshot = format!(
-                r#"{{"round":"next","source_commit":"{}","closed_rounds":[{sheet}],"reopen":{reopen}}}"#,
+                r#"{{"round":"next","source_commit":"{}","closed_rounds":[{sheet},{review}],"reopen":{reopen}}}"#,
                 "c".repeat(40)
             );
             let opening = f.save(&format!("next/opening-{}.json", cases.len()), &snapshot);
@@ -759,7 +1044,10 @@ mod tests {
             "reviews",
             json(r#"{"ruling":"c24"}"#),
         );
-        cases[outside].round = pyvalue::text("old");
+        for pair in [&mut cases[outside], &mut replacement] {
+            pair.round = pyvalue::text("review");
+            pair.path = pair.path.replace("old/", "review/");
+        }
         cases.push(replacement);
         open(&mut cases, &reopen);
         let (full, reasons) = check(&cases);

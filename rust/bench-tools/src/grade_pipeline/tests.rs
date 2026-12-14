@@ -343,10 +343,12 @@ fn provisional_round(target: &str, subject: &str) -> R<(Pipeline, String, String
         let subject = if name == first { subject } else { "two" };
         let pick = if blind.contains(name) {
             "secret-pick"
-        } else {
+        } else if name == first {
             "problem"
+        } else {
+            "suggestion"
         };
-        let before = obj([
+        let mut before = obj([
             ("ruling", s(name)),
             ("case", pin(&case)?),
             ("round_opening", pin(&opening)?),
@@ -356,12 +358,22 @@ fn provisional_round(target: &str, subject: &str) -> R<(Pipeline, String, String
             (
                 "answers",
                 Value::Array(vec![obj([
-                    ("by", s("assessor")),
+                    ("by", s("recommender")),
+                    ("reason", s("rule")),
                     ("outcome", s(pick)),
                     ("rule_gap", s("needs evidence")),
                 ])]),
             ),
         ]);
+        if name == first {
+            let proof = root.join(format!("cases/{name}/proof.md"));
+            save(&proof, "Trace from the changed line.")?;
+            put(
+                &mut before,
+                "proof",
+                obj([("kind", s("code-trace")), ("source", pin(&proof)?)]),
+            )?;
+        }
         save(&path, &indented(&before))?;
         let mut row = obj([
             ("name", s(name)),
@@ -560,6 +572,441 @@ fn v4_digest_veto_and_regrade() -> R<()> {
             .veto(second, "refuted", "The change is safe.")
             .is_err()
     );
+    Ok(())
+}
+
+fn pre_existing_label() -> R<(Value, Value)> {
+    let root = Path::new(CURRENT);
+    let admission = Path::new("prior.after.json");
+    save(admission, r#"{"settled_by":"agents","outcome":"admitted"}"#)?;
+    let mut decisions = json(
+        r#"{"decisions":[
+        {"id":"admission","dimension":"pre-existing-admission","target":"task","subject":"one",
+         "state":"ratified","status":"approved","revision":"head","authority":"human","settled_by":"agents","outcome":"admitted","reason":"Prior ruling."},
+        {"id":"label","dimension":"impact","target":"task","subject":"one","boundary":"boundary","revision":"head",
+         "status":"proposed","independent_checks":[{"checker":"original","independent_of":"reader","result":"refuted","reason":"Limited exposure."}]}
+    ]}"#,
+    );
+    put(
+        &mut rows(&mut decisions, "decisions")?[0],
+        "settlement",
+        pin(admission)?,
+    )?;
+    let mut filing =
+        json(r#"{"subject":"one","candidate":"one","revision":"head","boundary":"boundary"}"#);
+    put(&mut filing, "admission", pin(admission)?)?;
+    let card = root.join("impact-cards/one.json");
+    save(&card, "{}")?;
+    put(&mut filing, "card", pin(&card)?)?;
+    save(&root.join("adjudications.json"), &indented(&decisions))?;
+    save(
+        &root.join("references.json"),
+        r#"{"targets":[{"target":"task","families":[],"control":{"status":"known-problems","reason":"Pre-existing"},
+        "pre_existing_problems":[{"id":"one","admission":"admission","impact":{}}]}]}"#,
+    )?;
+    Ok((decisions, filing))
+}
+
+#[test]
+fn ratify_a_blind_first_label() -> R<()> {
+    if !isolated("ratify_a_blind_first_label")? {
+        return Ok(());
+    }
+    ratify_serious_label("serious", "other-material")
+}
+
+#[test]
+fn confirming_a_lower_band_does_not_confirm_serious() -> R<()> {
+    if !isolated("confirming_a_lower_band_does_not_confirm_serious")? {
+        return Ok(());
+    }
+    ratify_serious_label("other-material", "other-material")
+}
+
+#[test]
+fn a_previous_boundary_cannot_confirm_a_serious_owner_answer() -> R<()> {
+    if !isolated("a_previous_boundary_cannot_confirm_a_serious_owner_answer")? {
+        return Ok(());
+    }
+    ratify_serious_label("other-material", "serious")
+}
+
+fn inspection_source(boundary: &str, outcome: &str, family: &str) -> R<Value> {
+    let path = PathBuf::from(format!("{boundary}-{outcome}-{family}.before.json"));
+    save(
+        &path,
+        &format!(
+            r#"{{"decision_type":"band","target":"task","filing":{{"subject":"one","revision":"head","boundary":"{boundary}"}},
+        "answers":[{{"by":"recommender","model":"reader","family":"A","blind":false}},
+                   {{"by":"inspector","blind":true,"model":"original","family":"{family}","outcome":"{outcome}"}}]}}"#,
+        ),
+    )?;
+    pin(&path)
+}
+
+#[test]
+fn a_same_family_inspector_cannot_confirm_serious() -> R<()> {
+    if !isolated("a_same_family_inspector_cannot_confirm_serious")? {
+        return Ok(());
+    }
+    let (mut decisions, _) = inspected_proposal("serious")?;
+    let source = inspection_source("boundary", "serious", "A")?;
+    let before = read_json(&checked(Path::new("."), &source)?)?;
+    let proposal = &mut rows(&mut decisions, "decisions")?[1];
+    put(
+        &mut rows(proposal, "independent_checks")?[0],
+        "source",
+        source,
+    )?;
+    let root = current_grading::Root::new(b".").unwrap();
+    assert!(!current_grading::confirmed_serious(&root, proposal).unwrap());
+    let failure = filing::check_owner_band(&before, "serious", &decisions).unwrap_err();
+    assert!(failure.contains("independent confirmation"), "{failure}");
+    Ok(())
+}
+
+fn inspected_proposal(outcome: &str) -> R<(Value, Value)> {
+    let (mut decisions, filing) = pre_existing_label()?;
+    let proposal = &mut rows(&mut decisions, "decisions")?[1];
+    put(proposal, "outcome", s(outcome))?;
+    let checks = rows(proposal, "independent_checks")?;
+    put(&mut checks[0], "result", s("confirmed"))?;
+    put(
+        &mut checks[0],
+        "source",
+        inspection_source("old", "other-material", "B")?,
+    )?;
+    let mut recent = checks[0].clone();
+    put(
+        &mut recent,
+        "source",
+        inspection_source("boundary", "other-material", "B")?,
+    )?;
+    if outcome == "serious" {
+        put(&mut recent, "result", s("refuted"))?;
+    }
+    checks.push(recent);
+    save(
+        &Path::new(CURRENT).join("adjudications.json"),
+        &indented(&decisions),
+    )?;
+    Ok((decisions, filing))
+}
+
+fn ratify_serious_label(inspector: &str, proposed: &str) -> R<()> {
+    let mut auth = fixture()?;
+    let (decisions, filing) = inspected_proposal(proposed)?;
+    let decision_path = Path::new(CURRENT).join("adjudications.json");
+    put(&mut auth, "bands", Value::Array(vec![filing.clone()]))?;
+    let round = Path::new("docs/research/fixture");
+    save(
+        Path::new(live::POLICY),
+        include_str!("../../../../bench/grading/delegation.v4.json"),
+    )?;
+    save(
+        Path::new("bench/grading/rulings/delegation.v4.md"),
+        include_str!("../../../../bench/grading/rulings/delegation.v4.md"),
+    )?;
+    let opening = round.join("opening.json");
+    let mut snapshot =
+        json(r#"{"round":"fixture","seed":"seed","rulings":["label-one"],"closed_rounds":[]}"#);
+    put(&mut snapshot, "source_commit", s("a".repeat(40)))?;
+    put(&mut snapshot, "policy", pin(Path::new(live::POLICY))?)?;
+    save(&opening, &indented(&snapshot))?;
+    put(&mut auth, "opening", pin(&opening)?)?;
+    let mut sheet =
+        json(r#"{"round":"fixture","opened":"2026-12-12","closed":false,"no_record":{}}"#);
+    put(&mut sheet, "opening", pin(&opening)?)?;
+    save(&round.join("rulings/round.json"), &indented(&sheet))?;
+    let mut pipeline = Pipeline {
+        dir: ".local/test".into(),
+        executable: io(Path::new("tools").canonicalize())?,
+        auth,
+        state: json(
+            r#"{"stage":"awaiting-ratification","pending":[],"spentUpperUsd":0,"batches":0,"auditDeferred":"later"}"#,
+        ),
+    };
+    let record = round.join("rulings/label-one.before.json");
+    let case_path = round.join("cases/label-one/case.md");
+    save(&case_path, "Neutral case.")?;
+    let mut case = pin(&case_path)?;
+    put(&mut case, "written_by", s("reader"))?;
+    put(&mut case, "precedents", Value::Null)?;
+    save(Path::new("index.json"), r#"{"rulings":{}}"#)?;
+    let mut before = json(
+        r#"{"contract":2,"decision_type":"band","group":"one","ruling":"label-one",
+        "target":"task","reconstructed":false,"dossier":null,"clauses":null,"rulings":"index.json","reviews":null,"answers":[]}"#,
+    );
+    put(&mut before, "round_opening", pin(&opening)?)?;
+    put(&mut before, "filing", filing)?;
+    put(&mut before, "case", case)?;
+    put(&mut before, "rule", pin(&case_path)?)?;
+    for role in ["recommender", "inspector"] {
+        let mut answer = json(
+            r#"{"effort":"high","written":"before-question","exposure":"case",
+            "outcome":"serious","clauses":[],"conflict":null,"nearest":[],"confidence":"medium",
+            "short_of_high":["no-precedent"],"would_settle":false,"rule_gap":null,"reason":"Permanent data loss."}"#,
+        );
+        for key in ["by", "family", "model"] {
+            put(&mut answer, key, s(role))?;
+        }
+        put(&mut answer, "blind", Value::Bool(role == "inspector"))?;
+        if role == "inspector" {
+            put(&mut answer, "outcome", s(inspector))?;
+        }
+        put(&mut answer, "brief", pin(&case_path)?)?;
+        rows(&mut before, "answers")?.push(answer);
+    }
+    save(&record, &indented(&before))?;
+    pipeline.bands()?;
+    pipeline.digest_v4()?;
+    let digest = digest(&round.join("digest.json"))?;
+    let entry = read_json(&round.join("digest/label-one.json"))?;
+    assert_eq!(text(&entry, "tier")?, "blind");
+    assert!(pipeline.ratify(&digest, "yes").is_err());
+    assert!(!round.join("ratification.json").exists());
+    let after = round.join("rulings/label-one.after.json");
+    let mut answer = json(
+        r#"{"contract":2,"ruling":"label-one","settled_by":"owner","policy":null,"asked":1,
+        "outcome":"serious","by_default":false,"ground":null,"miss":null,"lesson":null}"#,
+    );
+    put(&mut answer, "before", pin(&record)?)?;
+    save(&after, &indented(&answer))?;
+    let proposal = &list(&decisions, "decisions")?[1];
+    let filing_error = pipeline.file_band(&after, Some(proposal)).unwrap_err();
+    if inspector == "other-material" {
+        assert!(
+            filing_error.contains("independent confirmation"),
+            "{filing_error}"
+        );
+        let failure = pipeline.ratify(&digest, "yes").unwrap_err();
+        assert!(failure.contains("independent confirmation"), "{failure}");
+        assert!(!round.join("ratification.json").exists());
+        assert!(read_json(&decision_path)?.py_eq(&decisions));
+        return Ok(());
+    }
+    pipeline.ratify(&digest, "yes")?;
+    assert_eq!(text(&pipeline.state, "stage")?, "ratified");
+    assert!(list(&pipeline.state, "pending")?.is_empty());
+    let receipt = read_json(&round.join("ratification.json"))?;
+    assert!(list(&receipt, "settled")?.is_empty());
+    assert!(list(&receipt, "owner_answers")?[0].py_eq(&pin(&after)?));
+    let saved = read_json(&decision_path)?;
+    let label = &list(&saved, "decisions")?[1];
+    assert_eq!(text(label, "settled_by")?, "owner");
+    let root = current_grading::Root::new(b".").unwrap();
+    assert!(current_grading::confirmed_serious(&root, label).unwrap());
+    assert!(field(label, "receipt")?.py_eq(&pin(&after)?));
+    assert!(read(&after)?.contains(text(label, "receipt_scope")?));
+    assert_eq!(text(label, "outcome")?, "serious");
+    assert_eq!(
+        text(list(label, "independent_checks")?.last().unwrap(), "result")?,
+        "confirmed"
+    );
+    Ok(())
+}
+
+#[test]
+fn veto_to_serious_requires_confirmation_of_serious() -> R<()> {
+    if !isolated("veto_to_serious_requires_confirmation_of_serious")? {
+        return Ok(());
+    }
+    veto_to_serious("other-material")
+}
+
+#[test]
+fn a_previous_boundary_cannot_confirm_a_veto_to_serious() -> R<()> {
+    if !isolated("a_previous_boundary_cannot_confirm_a_veto_to_serious")? {
+        return Ok(());
+    }
+    veto_to_serious("serious")
+}
+
+fn veto_to_serious(proposed: &str) -> R<()> {
+    let (mut pipeline, _, name) = provisional_round("task", "one")?;
+    let round = pipeline.round()?;
+    let (decisions, filing) = inspected_proposal(proposed)?;
+    let path = Path::new(CURRENT).join("adjudications.json");
+    let before_path = round.join(format!("rulings/{name}.before.json"));
+    let after_path = round.join(format!("rulings/{name}.after.json"));
+    let entry_path = round.join(format!("digest/{name}.json"));
+    let mut before = read_json(&before_path)?;
+    put(&mut before, "decision_type", s("band"))?;
+    put(&mut before, "filing", filing)?;
+    put(
+        &mut before,
+        "answers",
+        json(
+            r#"[{"by":"recommender","model":"reader","outcome":"other-material","reason":"Limited exposure."},
+                 {"by":"inspector","blind":true,"model":"inspector","outcome":"other-material","reason":"Limited exposure."}]"#,
+        ),
+    )?;
+    save(&before_path, &indented(&before))?;
+    let mut after = read_json(&after_path)?;
+    let mut entry = read_json(&entry_path)?;
+    for row in [&mut after, &mut entry] {
+        put(row, "before", pin(&before_path)?)?;
+        put(row, "outcome", s("other-material"))?;
+    }
+    save(&after_path, &indented(&after))?;
+    put(&mut entry, "type", s("band"))?;
+    put(&mut entry, "reason", s("Limited exposure."))?;
+    put(&mut entry, "after", pin(&after_path)?)?;
+    save(&entry_path, &indented(&entry))?;
+    pipeline.digest_v4()?;
+    pipeline.checkpoint()?;
+    let checkpoint = pin(&pipeline.dir.join("pipeline-state.json"))?;
+    let reason = "Permanent data loss.";
+    let failure = pipeline.veto(&name, "serious", reason).unwrap_err();
+    assert!(failure.contains("independent confirmation"), "{failure}");
+    assert!(!pipeline.veto_path(&name)?.exists());
+    assert!(optional(&pipeline.state, "applyingVeto").is_none());
+    checked(Path::new("."), &checkpoint)?;
+    assert!(read_json(&path)?.py_eq(&decisions));
+
+    let mut confirmed = decisions.clone();
+    let proposal = &mut rows(&mut confirmed, "decisions")?[1];
+    put(proposal, "outcome", s("serious"))?;
+    let checks = rows(proposal, "independent_checks")?;
+    let mut supporting = checks[0].clone();
+    put(&mut supporting, "reason", s(reason))?;
+    put(
+        &mut supporting,
+        "source",
+        inspection_source("boundary", "serious", "B")?,
+    )?;
+    checks.push(supporting);
+    save(&path, &indented(&confirmed))?;
+    pipeline.veto(&name, "serious", reason)?;
+    let saved = read_json(&path)?;
+    let label = &list(&saved, "decisions")?[1];
+    assert_eq!(text(label, "outcome")?, "serious");
+    let veto = pipeline.veto_path(&name)?;
+    assert!(field(label, "receipt")?.py_eq(&pin(&veto)?));
+    let root = current_grading::Root::new(b".").unwrap();
+    assert!(current_grading::confirmed_serious(&root, label).unwrap());
+    for key in ["target", "subject", "revision", "boundary"] {
+        let mut changed = label.clone();
+        put(&mut changed, key, s("different"))?;
+        assert!(
+            !current_grading::confirmed_serious(&root, &changed).unwrap(),
+            "{key}"
+        );
+    }
+
+    save(&path, &indented(&decisions))?;
+    let failure = pipeline.file_band(&veto, None).unwrap_err();
+    assert!(failure.contains("independent confirmation"), "{failure}");
+    assert!(read_json(&path)?.py_eq(&decisions));
+    Ok(())
+}
+
+#[test]
+fn a_ratified_pre_existing_admission_can_be_labelled_or_vetoed() -> R<()> {
+    if !isolated("a_ratified_pre_existing_admission_can_be_labelled_or_vetoed")? {
+        return Ok(());
+    }
+    let (mut pipeline, name, _) = provisional_round("task", "one")?;
+    let root = Path::new(CURRENT);
+    let round = pipeline.round()?;
+    let (decisions, filing) = pre_existing_label()?;
+    let proposal = &list(&decisions, "decisions")?[1];
+    let mut wrong = decisions.clone();
+    put(
+        &mut rows(&mut wrong, "decisions")?[0],
+        "dimension",
+        s("eligibility"),
+    )?;
+    assert!(pipeline.band_collection(&filing, proposal, &wrong).is_err());
+    let auth = std::mem::replace(&mut pipeline.auth, obj([]));
+    assert!(
+        pipeline
+            .band_collection(&filing, proposal, &decisions)
+            .is_err()
+    );
+    pipeline.auth = auth;
+    let mut before = json(
+        r#"{"target":"task","answers":[{"by":"recommender","model":"reader"},{"blind":true,"model":"inspector","reason":"Evidence","outcome":"serious"}]}"#,
+    );
+    put(&mut before, "filing", filing)?;
+    let record = round.join(format!("rulings/{name}.before.json"));
+    save(&record, &indented(&before))?;
+    let after = round.join(format!("rulings/{name}.after.json"));
+    save(
+        &after,
+        &indented(&obj([
+            ("ruling", s(&name)),
+            ("before", pin(&record)?),
+            ("settled_by", s("agents")),
+            ("tier", s("unanimous")),
+            ("outcome", s("serious")),
+        ])),
+    )?;
+    let veto = pipeline.veto_path(&name)?;
+    save(
+        &veto,
+        &indented(&obj([
+            ("ruling", s(&name)),
+            ("before", pin(&record)?),
+            ("settlement", pin(&after)?),
+            ("settled_by", s("owner")),
+            ("outcome", s("other-material")),
+            ("reason", s("Limited exposure.")),
+        ])),
+    )?;
+    save(
+        Path::new(live::POLICY),
+        r#"{"receipt":{},"adoption_scope":"approved"}"#,
+    )?;
+    let references = root.join("references.json");
+    let original = read(&references)?;
+    for (path, expected, band, checker) in [
+        (&veto, None, "other-material", "original"),
+        (&after, Some(proposal), "serious", "inspector"),
+    ] {
+        save(&root.join("adjudications.json"), &indented(&decisions))?;
+        save(&references, &original)?;
+        if expected.is_some() {
+            save(
+                &round.join("ratification.json"),
+                &indented(&obj([("settled", Value::Array(vec![pin(&after)?]))])),
+            )?;
+        }
+        pipeline.file_band(path, expected)?;
+        let catalog = read_json(&references)?;
+        let task = &list(&catalog, "targets")?[0];
+        assert!(list(task, "families")?.is_empty());
+        let impact = field(&list(task, "pre_existing_problems")?[0], "impact")?;
+        assert_eq!(text(impact, "band")?, band);
+        assert_eq!(text(impact, "adjudication")?, "label");
+        let saved = read_json(&root.join("adjudications.json"))?;
+        let label = &list(&saved, "decisions")?[1];
+        let checks = list(label, "independent_checks")?;
+        assert!(checks[0].py_eq(&list(proposal, "independent_checks")?[0]));
+        assert_eq!(text(checks.last().unwrap(), "checker")?, checker);
+        assert_eq!(text(label, "outcome")?, band);
+        let docs = current_grading::Documents {
+            kinds: vec![
+                ("adjudication", saved),
+                ("reference", catalog),
+                ("candidate", json(r#"{"candidates":[]}"#)),
+                (
+                    "audit",
+                    json(
+                        r#"{"plan":{"sample":{"state":"pending"},"tolerances":{"state":"pending"}},"state":"pending","reason":"Pending"}"#,
+                    ),
+                ),
+            ],
+            remedy_policy: None,
+            redacted: Vec::new(),
+        };
+        let queue = crate::calibration::queue(&docs, &Default::default()).unwrap();
+        let impact = field(&list(&queue, "pre_existing_problems")?[0], "impact")?;
+        assert!(field(impact, "disagreement")?.truthy());
+        let inspections = list(impact, "independent")?;
+        assert_eq!(text(&inspections[0], "result")?, "refuted");
+        assert_eq!(text(inspections.last().unwrap(), "checker")?, checker);
+    }
     Ok(())
 }
 

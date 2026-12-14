@@ -1641,6 +1641,50 @@ fn confirmed_independently(checks: &Value) -> R<bool> {
     Ok(false)
 }
 
+pub(crate) fn confirmed_serious(root: &Root, decision: &Value) -> R<bool> {
+    for check in each(item(decision, "independent_checks")?)?.iter() {
+        if !independent(check, true)? {
+            continue;
+        }
+        let source = root.resolve_pin(item(check, "source")?)?;
+        let Ok(before) = read_json(&source) else {
+            continue;
+        };
+        if before.as_object().is_none()
+            || !is(get(&before, "decision_type")?, "band")
+            || !eq(get(&before, "target")?, item(decision, "target")?)
+            || !matches!(delegation::live::independent(&before), Ok(true))
+        {
+            continue;
+        }
+        let filing = get(&before, "filing")?;
+        if filing.as_object().is_none()
+            || !eq(get(filing, "subject")?, item(decision, "subject")?)
+            || !eq(get(filing, "revision")?, item(decision, "revision")?)
+            || !eq(get(filing, "boundary")?, item(decision, "boundary")?)
+        {
+            continue;
+        }
+        let Some(answers) = get(&before, "answers")?.as_array() else {
+            continue;
+        };
+        let mut recommender = false;
+        let mut inspector = false;
+        for answer in answers {
+            let model = get(answer, "model")?;
+            recommender |=
+                is(get(answer, "by")?, "recommender") && eq(model, item(check, "independent_of")?);
+            inspector |= matches!(get(answer, "blind")?, Value::Bool(true))
+                && eq(model, item(check, "checker")?)
+                && is(get(answer, "outcome")?, "serious");
+        }
+        if recommender && inspector {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// A family or a pre-existing problem names the approved decision behind its impact label, and none while the label
 /// is unknown. `inspected` requires an independent inspection whatever the label, as a pre-existing problem's does.
 fn require_impact(
@@ -1859,8 +1903,13 @@ pub fn validate_documents(
                 ),
             )?;
             if is(outcome, "serious") {
+                let confirmed = if is(get(decision, "settled_by")?, "owner") {
+                    confirmed_serious(root, decision)?
+                } else {
+                    confirmed_independently(item(decision, "independent_checks")?)?
+                };
                 require(
-                    confirmed_independently(item(decision, "independent_checks")?)?,
+                    confirmed,
                     format!(
                         "{}: serious impact needs an independent check",
                         item(decision, "id")?.py_str()
