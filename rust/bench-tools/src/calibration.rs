@@ -670,7 +670,7 @@ fn first(groups: &Map<Vec<Value>>, key: &Value) -> Option<Value> {
 }
 
 /// Every decision a person still owes and every unknown, with the measures each one blocks.
-fn queue(documents: &Documents, cards: &Map<Value>) -> R<Value> {
+pub(crate) fn queue(documents: &Documents, cards: &Map<Value>) -> R<Value> {
     let by_id = by_id(documents)?;
     let impact = subject_decisions(documents, "impact")?;
     let eligibility = subject_decisions(documents, "eligibility")?;

@@ -77,6 +77,7 @@ impl Pipeline {
             return Err("ruling did not bind adopted policy v4".into());
         }
         let after = path.with_file_name(format!("{name}.after.json"));
+        let ratified = self.round()?.join("ratification.json").is_file();
         let case = text(field(&before, "case")?, "path")?;
         let mut row = obj([
             ("name", s(name)),
@@ -123,9 +124,10 @@ impl Pipeline {
             let blind = !route.withheld.is_empty();
             put(&mut row, "tier", s(if blind { "blind" } else { "owner" }))?;
             put(&mut row, "reason", s(route.reasons.join(", ")))?;
-            if !list(&self.state, "pending")?
-                .iter()
-                .any(|n| n.as_str() == Some(name))
+            if !ratified
+                && !list(&self.state, "pending")?
+                    .iter()
+                    .any(|n| n.as_str() == Some(name))
             {
                 rows(&mut self.state, "pending")?.push(s(name));
             }
@@ -134,10 +136,10 @@ impl Pipeline {
             &self.round()?.join(format!("digest/{name}.json")),
             &indented(&row),
         )?;
-        if self.round()?.join("ratification.json").is_file() && self.veto_path(name)?.is_file() {
+        if ratified && self.veto_path(name)?.is_file() {
             return self.veto_path(name).map(Some);
         }
-        if self.round()?.join("ratification.json").is_file() && after.is_file() {
+        if ratified && after.is_file() {
             self.tool(&["ruling", "check", &shown(path), &shown(&after)])?;
             return Ok(Some(after));
         }

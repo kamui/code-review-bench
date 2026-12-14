@@ -248,10 +248,7 @@ impl Pipeline {
 
     pub(super) fn file_band(&self, path: &Path, proposal: Option<&Value>) -> R<()> {
         let result = read_json(path)?;
-        let owner = proposal.is_none();
-        if text(&result, "settled_by")? != if owner { "owner" } else { "agents" } {
-            return Err("unexpected authority for impact decision".into());
-        }
+        let authority = text(&result, "settled_by")?;
         let outcome = text(&result, "outcome")?;
         if !matches!(outcome, "serious" | "other-material") {
             return Err("impact decision needs an applicable label".into());
@@ -274,7 +271,10 @@ impl Pipeline {
             .ok_or("unknown impact proposal")?;
         let current = &list(&decisions, "decisions")?[position];
         if text(current, "status")? == "approved" {
-            if owner && field(current, "receipt")?.py_eq(&pin(path)?) {
+            if proposal.is_none()
+                && authority == "owner"
+                && field(current, "receipt")?.py_eq(&pin(path)?)
+            {
                 return Ok(());
             }
             return Err("cannot replace an approved impact decision".into());
@@ -287,21 +287,56 @@ impl Pipeline {
         }
         let collection = self.band_collection(filing, current, &decisions)?;
         let row = &mut rows(&mut decisions, "decisions")?[position];
-        let settlement = if owner {
-            self.owner_filing(path)?
-        } else {
+        let settlement = match (proposal, authority) {
+            (None, "owner") => self.owner_filing(path)?,
+            (Some(_), "owner") if self.v4() => {
+                let receipt = read_json(&self.round()?.join("ratification.json"))?;
+                let answer = pin(path)?;
+                if !list(&receipt, "owner_answers")?
+                    .iter()
+                    .any(|pin| pin.py_eq(&answer))
+                {
+                    return Err("impact answer missing from ratification".into());
+                }
+                let reason = field(&result, "ground")?
+                    .as_str()
+                    .map(s)
+                    .unwrap_or_else(|| s(format!("The owner selected {outcome}.")));
+                obj([
+                    ("settled_by", s("owner")),
+                    ("receipt", answer),
+                    ("receipt_scope", s(indented(&s(outcome)).trim())),
+                    ("reason", reason),
+                    ("evidence", Value::Array(vec![source.clone()])),
+                ])
+            }
+            (Some(_), "agents") => self.settlement(path)?,
+            _ => return Err("unexpected authority for impact decision".into()),
+        };
+        if proposal.is_some() {
             let answers = list(&before, "answers")?;
-            let inspector = answers.get(1).ok_or("missing inspector")?;
+            let recommender = answers
+                .iter()
+                .find(|a| text(a, "by") == Ok("recommender"))
+                .ok_or("missing recommender")?;
+            let inspector = answers
+                .iter()
+                .find(|a| optional(a, "blind").is_some_and(Value::truthy))
+                .ok_or("missing inspector")?;
+            let inspection = match text(inspector, "outcome")? {
+                label if label == outcome => "confirmed",
+                "unknown" => "unresolved",
+                _ => "refuted",
+            };
             let check = obj([
                 ("checker", field(inspector, "model")?.clone()),
-                ("independent_of", field(&answers[0], "model")?.clone()),
-                ("result", s("confirmed")),
+                ("independent_of", field(recommender, "model")?.clone()),
+                ("result", s(inspection)),
                 ("reason", field(inspector, "reason")?.clone()),
                 ("source", source.clone()),
             ]);
-            put(row, "independent_checks", Value::Array(vec![check]))?;
-            self.settlement(path)?
-        };
+            rows(row, "independent_checks")?.push(check);
+        }
         for (k, v) in settlement.as_object().ok_or("expected settlement")?.iter() {
             put(row, k, v.clone())?;
         }
