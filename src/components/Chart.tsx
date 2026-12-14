@@ -17,7 +17,7 @@ type Point = { summary: Summary; range: Range; metric: number | null; bounded: b
 
 const seriesKeys: Record<string, string> = {
   'claude-builtin': 'claude', codex: 'codex', 'ce-code-review': 'ce', 'thermo-nuclear-review': 'thermo-nuclear',
-  'review-code/v5b-30-x382': 'review-a',
+  'review-code/v5b-30-x382': 'review-a', 'review-code/9aeab17': 'review-b', 'review-code/0d8dd70': 'review-c',
 }
 
 export function reviewColor(configuration: Pick<Configuration, 'method' | 'reviewEdition'>) {
