@@ -97,6 +97,13 @@ enum Cli {
     /// batch's input fingerprint and state.
     #[command(infer_long_args = true)]
     CurrentGrading(CurrentGradingArgs),
+    /// Verify a separate cohort and print its inventory without changing the current selection.
+    CohortInventory {
+        /// Cohort registry relative to the repository root.
+        registry: OsString,
+        #[arg(long, default_value = ".")]
+        root: OsString,
+    },
     /// Prepare, preflight, dispatch, validate, map or invalidate a blind grading batch.
     #[command(subcommand, infer_long_args = true)]
     Grade(GradeCommand),
@@ -5985,6 +5992,20 @@ fn run_evaluator_audit(arguments: &EvaluatorAuditArgs) -> Result<ExitCode, ExitC
     Ok(ExitCode::from(1))
 }
 
+fn run_cohort_inventory(registry: &OsStr, root: &OsStr) -> Result<ExitCode, ExitCode> {
+    use current_grading::Failure;
+    let selected = current_grading::Root::new(pytext::os_bytes(root))
+        .and_then(|root| current_grading::inventory_from(&root, pytext::os_bytes(registry)))
+        .map_err(|error| {
+            refused("cohort-inventory")(match error {
+                Failure::Inconsistent(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+                Failure::Input(message) | Failure::Crash(message) => message,
+            })
+        })?;
+    write_stdout(format!("{}\n", current_grading::dumps(&selected)).as_bytes())?;
+    Ok(ExitCode::SUCCESS)
+}
+
 fn run_current_grading(arguments: CurrentGradingArgs) -> Result<ExitCode, ExitCode> {
     use current_grading::Failure;
     let current = pytext::os_bytes(&arguments.current);
@@ -6474,6 +6495,7 @@ fn main() -> ExitCode {
         Cli::Runtime(command) => run_runtime(command),
         Cli::Redaction(command) => run_redaction(command),
         Cli::CurrentGrading(arguments) => run_current_grading(arguments),
+        Cli::CohortInventory { registry, root } => run_cohort_inventory(&registry, &root),
         Cli::GradePipeline(command) => bench_tools::grade_pipeline::run(command)
             .map(|()| ExitCode::SUCCESS)
             .map_err(|message| {
