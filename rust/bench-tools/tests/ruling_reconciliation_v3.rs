@@ -1343,24 +1343,44 @@ fn a_vetoed_v4_reconciliation_needs_the_exact_owner_review() {
         ),
     );
     let digest = format!("{ROUND}/digest.json");
+    let mut questions = Vec::new();
+    let mut answers = Vec::new();
+    let names = (1..=count()).map(|n| format!("case-{n}")).collect();
+    let blind = delegation::live::audit_calls("round", &names);
+    for n in 2..=count() {
+        let before = json(&root.read(&before_path(n)));
+        let tier = if blind.contains(&format!("case-{n}")) {
+            decided(&root, n, "owner", "first-error");
+            answers.push(dumps(&root.pin(&after_path(n))));
+            "blind"
+        } else {
+            "owner"
+        };
+        questions.push(format!(
+            r#"{{"name":"case-{n}","type":"reconciliation","target":{},"before":{},"tier":"{tier}"}}"#,
+            dumps(before.as_object().unwrap().get("target").unwrap()),
+            dumps(&root.pin(&before_path(n))),
+        ));
+    }
     root.write("digest.md", "Veto case-1.");
     root.write(
         &digest,
         &format!(
             r#"{{"digest":{}, "read":["case-1"], "vetoes":[{}],"entries":[
             {{"name":"case-1","type":"reconciliation","target":{},"before":{},"after":{},
-             "tier":"unanimous","full":true,"outcome":"first-error"}}]}}"#,
+             "tier":"unanimous","full":true,"outcome":"first-error"}},{}]}}"#,
             dumps(&root.pin("digest.md")),
             dumps(&root.pin(&veto)),
             dumps(target),
             dumps(&root.pin(&before_path(1))),
             dumps(&root.pin(&after_path(1))),
+            questions.join(","),
         ),
     );
     let receipt = format!("{ROUND}/ratification.json");
     root.write(&receipt, &format!(
-        r#"{{"round":"current","policy":{},"answer":"Ratified with veto.","digest":{},"settled":[]}}"#,
-        dumps(&root.pin(policy)), dumps(&root.pin(&digest)),
+        r#"{{"round":"current","policy":{},"answer":"Ratified with veto.","digest":{},"settled":[],"owner_answers":[{}]}}"#,
+        dumps(&root.pin(policy)), dumps(&root.pin(&digest)),answers.join(","),
     ));
     root.edit(&format!("{CURRENT}/round.json"), |sheet| {
         sheet.insert("ratification".into(), root.pin(&receipt));

@@ -84,23 +84,7 @@ impl Pipeline {
         if !allowed || reason.trim().is_empty() || outcome == text(row, "outcome")? {
             return Err("veto requires a different valid outcome and the owner's reason".into());
         }
-        if !matches!(
-            (kind, outcome),
-            (
-                "candidate",
-                "problem"
-                    | "suggestion"
-                    | "minor-defect"
-                    | "refuted"
-                    | "outside-scope"
-                    | "unproven"
-            ) | ("pre-existing-admission", "admitted" | "not-admitted")
-                | ("band", "serious" | "other-material")
-                | (
-                    "reconciliation",
-                    "first-error" | "first-correct" | "undetermined"
-                )
-        ) {
+        if !live::veto_outcome(kind, outcome) {
             return Err("outcome needs a separate owner filing".into());
         }
         if matches!(outcome, "problem" | "admitted") {
@@ -208,6 +192,12 @@ impl Pipeline {
             ("answer", s(answer)),
             ("owner_answers", Value::Array(answers)),
         ]);
+        live::check_receipt(
+            &crate::ruling::Repo::new(b"."),
+            field(&self.auth, "opening")?,
+            &receipt,
+        )
+        .map_err(|error| error.describe())?;
         once(
             &self.round()?.join("ratification.json"),
             &indented(&receipt),

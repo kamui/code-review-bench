@@ -235,7 +235,9 @@ bench/tools/bench-tools grade-pipeline --veto "$ruling" --dir .local/cohort --ou
 bench/tools/bench-tools grade-pipeline ratify --dir .local/cohort --digest "$reviewed_manifest_sha256" --answer "$owner_answer"
 ```
 
-Use the SHA-256 of the reviewed `digest.json` after the last veto. Ratification pins the digest, lists the accepted settlements, records the owner's answer and files the ratified decisions. Verify the current records and calibration, close the round only once every question has an after-record, and merge the reviewed staging PR. A later reversal needs a new review of the saved ruling.
+Use the SHA-256 of the reviewed `digest.json` after the last veto. Ratification pins the digest, lists the accepted settlements, records the owner's answer and files the ratified decisions. The receipt's `owner_answers` must pin every blind after-record and any ordinary answers already given. Ordinary questions can still be answered later.
+
+Before saving the receipt, filing a settlement or counting a closed round toward an entry bar, the tool checks the digest against the opening roster and the saved rulings. It verifies each veto and reconstructs the full reading list and one-in-five sample. Verify the current records and calibration, close the round only once every question has an after-record, and merge the reviewed staging PR. A later reversal needs a new review of the saved ruling.
 
 ## Fingerprints and coverage
 

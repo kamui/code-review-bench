@@ -246,7 +246,7 @@ impl Pipeline {
         );
         let mut paused = BTreeSet::new();
         for (kind, n) in vetoes {
-            if n >= 2 {
+            if n >= live::VETO_LIMIT {
                 paused.insert(kind);
                 let _ = writeln!(
                     report,
@@ -345,7 +345,7 @@ impl Pipeline {
         }
         let mut sampled = String::new();
         sample.sort();
-        for (_, name, kind, tier, line) in sample.iter().step_by(5) {
+        for (_, name, kind, tier, line) in sample.iter().step_by(live::SAMPLE_INTERVAL) {
             let _ = writeln!(sampled, "{line}");
             selected.insert(name);
             totals.get_mut(&(*kind, *tier)).unwrap()[2] += 1;
