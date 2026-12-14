@@ -359,12 +359,12 @@ fn epoch_seconds() -> u64 {
 }
 
 /// The receipt `probe` gives, reused from `cache` when a receipt there has the same `identity` and was probed less
-/// than `PROBE_CACHE_SECONDS` before `at`. The receipt carries `cache`: the identity, when it was probed, how long
+/// than `PROBE_CACHE_SECONDS` before the locked lookup. The receipt carries `cache`: the identity, when it was probed, how long
 /// that probe took and whether this dispatch reused it. One dispatch probes at a time, so the others reuse its receipt.
 fn cached_probe(
     cache: &Path,
     identity: &Value,
-    at: u64,
+    clock: impl FnOnce() -> u64,
     probe: impl FnOnce() -> R<Value>,
 ) -> R<Value> {
     std::fs::create_dir_all(cache).map_err(|error| input(shown(&error, cache)))?;
@@ -383,6 +383,7 @@ fn cached_probe(
     let saved = std::fs::read_to_string(&path)
         .ok()
         .and_then(|text| pyjson::loads(&text, pyjson::Duplicates::Refuse).ok());
+    let at = clock();
     let fresh = saved.as_ref().is_some_and(|saved| {
         let probed = get(saved, "probed_at_epoch").and_then(|at| at.py_str().parse::<u64>().ok());
         get(saved, "identity").map(json) == Some(json(identity))
@@ -459,7 +460,7 @@ fn probe_with(runner: &Runner, model: &str, cache: Option<&Path>) -> R<Value> {
         Some(cache) => cached_probe(
             cache,
             &probe_identity(runner, model)?,
-            epoch_seconds(),
+            epoch_seconds,
             || client_probe(runner, model),
         ),
     }
@@ -1521,7 +1522,13 @@ mod tests {
 
         let probe = || {
             let digest = super::probe_client_digest(super::Kind::Pi, &launcher).unwrap();
-            cached_probe(&root, &identity(&digest), 1000, || Ok(successful_probe(1))).unwrap()
+            cached_probe(
+                &root,
+                &identity(&digest),
+                || 1000,
+                || Ok(successful_probe(1)),
+            )
+            .unwrap()
         };
         assert!(!reused(&probe()));
         assert!(reused(&probe()));
@@ -1540,9 +1547,15 @@ mod tests {
             probes.set(probes.get() + 1);
             Ok(successful_probe(probes.get()))
         };
-        let first = cached_probe(&cache, &identity("a"), 1000, probe).unwrap();
+        let first = cached_probe(&cache, &identity("a"), || 1000, probe).unwrap();
         assert!(!reused(&first));
-        let again = cached_probe(&cache, &identity("a"), 1001, probe).unwrap();
+        let again = cached_probe(
+            &cache,
+            &identity("a"),
+            || 1000 + PROBE_CACHE_SECONDS - 1,
+            probe,
+        )
+        .unwrap();
         assert!(reused(&again));
         assert_eq!(get(&again, "run").map(Value::py_str).as_deref(), Some("1"));
         assert_eq!(
@@ -1551,18 +1564,31 @@ mod tests {
         );
         assert_eq!(probes.get(), 1);
 
-        let changed = cached_probe(&cache, &identity("other"), 1002, probe).unwrap();
+        let changed = cached_probe(
+            &cache,
+            &identity("other"),
+            || 1000 + PROBE_CACHE_SECONDS - 1,
+            probe,
+        )
+        .unwrap();
         assert!(!reused(&changed));
         assert_eq!(probes.get(), 2);
 
-        let expired =
-            cached_probe(&cache, &identity("a"), 1000 + PROBE_CACHE_SECONDS, probe).unwrap();
+        let at_expiry = || {
+            let lock = std::fs::File::open(cache.join("probe.lock")).unwrap();
+            assert!(matches!(
+                lock.try_lock(),
+                Err(std::fs::TryLockError::WouldBlock)
+            ));
+            1000 + PROBE_CACHE_SECONDS
+        };
+        let expired = cached_probe(&cache, &identity("a"), at_expiry, probe).unwrap();
         assert!(!reused(&expired));
         assert_eq!(
             get(&expired, "run").map(Value::py_str).as_deref(),
             Some("3")
         );
-        let earlier = cached_probe(&cache, &identity("a"), 999, probe).unwrap();
+        let earlier = cached_probe(&cache, &identity("a"), || 999, probe).unwrap();
         assert!(!reused(&earlier), "a receipt from the future is not reused");
         assert_eq!(probes.get(), 4);
         for changed in [
@@ -1570,7 +1596,7 @@ mod tests {
             r#"{"client_sha256":"a","bench_tools_sha256":"b","model":"other"}"#,
         ] {
             assert!(!reused(
-                &cached_probe(&cache, &parse(changed), 1000, probe).unwrap()
+                &cached_probe(&cache, &parse(changed), || 1000, probe).unwrap()
             ));
         }
         assert_eq!(probes.get(), 6);
@@ -1584,15 +1610,24 @@ mod tests {
         let start = std::sync::Barrier::new(2);
         let dispatch = |run| {
             start.wait();
-            cached_probe(&cache, &identity("a"), 1000, || Ok(successful_probe(run))).unwrap()
+            cached_probe(
+                &cache,
+                &identity("a"),
+                || 1000,
+                || Ok(successful_probe(run)),
+            )
+            .unwrap()
         };
         let (left, right) = std::thread::scope(|scope| {
             let worker = scope.spawn(|| dispatch(1));
             (dispatch(2), worker.join().unwrap())
         });
-        let other = cached_probe(&root.join("second"), &identity("a"), 1000, || {
-            Ok(successful_probe(3))
-        })
+        let other = cached_probe(
+            &root.join("second"),
+            &identity("a"),
+            || 1000,
+            || Ok(successful_probe(3)),
+        )
         .unwrap();
         std::fs::remove_dir_all(root).unwrap();
 
@@ -1613,15 +1648,23 @@ mod tests {
     fn a_failed_probe_leaves_nothing_to_reuse() {
         let cache = std::env::temp_dir().join(format!("probe-failed-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&cache);
-        let failed = cached_probe(&cache, &identity("a"), 1000, || {
-            Err(Failure::Inconsistent(b"probe failed".to_vec()))
-        });
+        let failed = cached_probe(
+            &cache,
+            &identity("a"),
+            || 1000,
+            || Err(Failure::Inconsistent(b"probe failed".to_vec())),
+        );
         assert!(failed.is_err());
         let probed = Cell::new(false);
-        let receipt = cached_probe(&cache, &identity("a"), 1001, || {
-            probed.set(true);
-            Ok(parse(r#"{"client": "claude"}"#))
-        })
+        let receipt = cached_probe(
+            &cache,
+            &identity("a"),
+            || 1001,
+            || {
+                probed.set(true);
+                Ok(parse(r#"{"client": "claude"}"#))
+            },
+        )
         .unwrap();
         assert!(probed.get() && !reused(&receipt));
         let _ = std::fs::remove_dir_all(&cache);
