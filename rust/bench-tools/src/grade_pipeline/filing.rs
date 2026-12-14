@@ -328,7 +328,7 @@ impl Pipeline {
             return Err("impact proposal changed".into());
         }
         let collection = self.band_collection(filing, current, &decisions)?;
-        if proposal.is_some() && authority == "owner" && self.v4() {
+        if authority == "owner" && self.v4() {
             check_owner_band(&before, outcome, &decisions)?;
         }
         let row = &mut rows(&mut decisions, "decisions")?[position];

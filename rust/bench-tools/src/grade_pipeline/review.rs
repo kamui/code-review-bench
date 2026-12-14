@@ -93,6 +93,13 @@ impl Pipeline {
         if !live::veto_outcome(kind, outcome) {
             return Err("outcome needs a separate owner filing".into());
         }
+        if kind == "band" {
+            filing::check_owner_band(
+                &read_json(&before)?,
+                outcome,
+                &read_json(&Path::new(CURRENT).join("adjudications.json"))?,
+            )?;
+        }
         if matches!(outcome, "problem" | "admitted") {
             let record = read_json(&before)?;
             let id = text(field(&record, "filing")?, "subject")?;

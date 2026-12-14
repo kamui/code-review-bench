@@ -623,10 +623,8 @@ fn confirming_a_lower_band_does_not_confirm_serious() -> R<()> {
     ratify_serious_label("other-material")
 }
 
-fn ratify_serious_label(inspector: &str) -> R<()> {
-    let mut auth = fixture()?;
+fn confirmed_other_material_proposal() -> R<(Value, Value)> {
     let (mut decisions, filing) = pre_existing_label()?;
-    let decision_path = Path::new(CURRENT).join("adjudications.json");
     let proposal = &mut rows(&mut decisions, "decisions")?[1];
     put(proposal, "outcome", s("other-material"))?;
     put(
@@ -634,7 +632,17 @@ fn ratify_serious_label(inspector: &str) -> R<()> {
         "result",
         s("confirmed"),
     )?;
-    save(&decision_path, &indented(&decisions))?;
+    save(
+        &Path::new(CURRENT).join("adjudications.json"),
+        &indented(&decisions),
+    )?;
+    Ok((decisions, filing))
+}
+
+fn ratify_serious_label(inspector: &str) -> R<()> {
+    let mut auth = fixture()?;
+    let (decisions, filing) = confirmed_other_material_proposal()?;
+    let decision_path = Path::new(CURRENT).join("adjudications.json");
     put(&mut auth, "bands", Value::Array(vec![filing.clone()]))?;
     let round = Path::new("docs/research/fixture");
     save(
@@ -735,6 +743,75 @@ fn ratify_serious_label(inspector: &str) -> R<()> {
         text(&list(label, "independent_checks")?[1], "result")?,
         "confirmed"
     );
+    Ok(())
+}
+
+#[test]
+fn veto_to_serious_requires_confirmation_of_serious() -> R<()> {
+    if !isolated("veto_to_serious_requires_confirmation_of_serious")? {
+        return Ok(());
+    }
+    let (mut pipeline, _, name) = provisional_round("task", "one")?;
+    let round = pipeline.round()?;
+    let (decisions, filing) = confirmed_other_material_proposal()?;
+    let path = Path::new(CURRENT).join("adjudications.json");
+    let before_path = round.join(format!("rulings/{name}.before.json"));
+    let after_path = round.join(format!("rulings/{name}.after.json"));
+    let entry_path = round.join(format!("digest/{name}.json"));
+    let mut before = read_json(&before_path)?;
+    put(&mut before, "decision_type", s("band"))?;
+    put(&mut before, "filing", filing)?;
+    put(
+        &mut before,
+        "answers",
+        json(
+            r#"[{"by":"recommender","model":"reader","outcome":"other-material","reason":"Limited exposure."},
+                 {"by":"inspector","blind":true,"model":"inspector","outcome":"other-material","reason":"Limited exposure."}]"#,
+        ),
+    )?;
+    save(&before_path, &indented(&before))?;
+    let mut after = read_json(&after_path)?;
+    let mut entry = read_json(&entry_path)?;
+    for row in [&mut after, &mut entry] {
+        put(row, "before", pin(&before_path)?)?;
+        put(row, "outcome", s("other-material"))?;
+    }
+    save(&after_path, &indented(&after))?;
+    put(&mut entry, "type", s("band"))?;
+    put(&mut entry, "reason", s("Limited exposure."))?;
+    put(&mut entry, "after", pin(&after_path)?)?;
+    save(&entry_path, &indented(&entry))?;
+    pipeline.digest_v4()?;
+    pipeline.checkpoint()?;
+    let checkpoint = pin(&pipeline.dir.join("pipeline-state.json"))?;
+    let reason = "Permanent data loss.";
+    let failure = pipeline.veto(&name, "serious", reason).unwrap_err();
+    assert!(failure.contains("independent confirmation"), "{failure}");
+    assert!(!pipeline.veto_path(&name)?.exists());
+    assert!(optional(&pipeline.state, "applyingVeto").is_none());
+    checked(Path::new("."), &checkpoint)?;
+    assert!(read_json(&path)?.py_eq(&decisions));
+
+    let mut confirmed = decisions.clone();
+    let proposal = &mut rows(&mut confirmed, "decisions")?[1];
+    put(proposal, "outcome", s("serious"))?;
+    put(
+        &mut rows(proposal, "independent_checks")?[0],
+        "reason",
+        s(reason),
+    )?;
+    save(&path, &indented(&confirmed))?;
+    pipeline.veto(&name, "serious", reason)?;
+    let saved = read_json(&path)?;
+    let label = &list(&saved, "decisions")?[1];
+    assert_eq!(text(label, "outcome")?, "serious");
+    let veto = pipeline.veto_path(&name)?;
+    assert!(field(label, "receipt")?.py_eq(&pin(&veto)?));
+
+    save(&path, &indented(&decisions))?;
+    let failure = pipeline.file_band(&veto, None).unwrap_err();
+    assert!(failure.contains("independent confirmation"), "{failure}");
+    assert!(read_json(&path)?.py_eq(&decisions));
     Ok(())
 }
 
