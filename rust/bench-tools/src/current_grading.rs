@@ -1630,7 +1630,7 @@ fn independent(check: &Value, confirmed: bool) -> R<bool> {
 }
 
 /// `any(c["result"] == "confirmed" and c["checker"] != c["independent_of"] for c in checks)`, evaluated in order.
-fn confirmed_independently(checks: &Value) -> R<bool> {
+pub(crate) fn confirmed_independently(checks: &Value) -> R<bool> {
     for check in each(checks)?.iter() {
         if is(item(check, "result")?, "confirmed") && independent(check, false)? {
             return Ok(true);

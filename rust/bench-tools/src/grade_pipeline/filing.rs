@@ -1,6 +1,48 @@
 use super::adjudicate::Case;
 use super::*;
 
+fn band_parties(before: &Value) -> R<(&Value, &Value)> {
+    let answers = list(before, "answers")?;
+    let recommender = answers
+        .iter()
+        .find(|a| text(a, "by") == Ok("recommender"))
+        .ok_or("missing recommender")?;
+    let inspector = answers
+        .iter()
+        .find(|a| optional(a, "blind").is_some_and(Value::truthy))
+        .ok_or("missing inspector")?;
+    Ok((recommender, inspector))
+}
+
+pub(super) fn check_owner_band(before: &Value, outcome: &str, decisions: &Value) -> R<()> {
+    match outcome {
+        "other-material" => return Ok(()),
+        "serious" => {}
+        _ => return Err("impact decision needs an applicable label".into()),
+    }
+    let (recommender, inspector) = band_parties(before)?;
+    if text(inspector, "outcome")? == "serious"
+        && text(inspector, "model")? != text(recommender, "model")?
+    {
+        return Ok(());
+    }
+    let filing = field(before, "filing")?;
+    for row in list(decisions, "decisions")? {
+        if text(row, "dimension") == Ok("impact")
+            && text(row, "target")? == text(before, "target")?
+            && text(row, "subject")? == text(filing, "subject")?
+            && text(row, "outcome")? == "serious"
+            && field(row, "revision")?.py_eq(field(filing, "revision")?)
+            && field(row, "boundary")?.py_eq(field(filing, "boundary")?)
+            && current_grading::confirmed_independently(field(row, "independent_checks")?)
+                .map_err(|e| format!("invalid impact inspections: {e:?}"))?
+        {
+            return Ok(());
+        }
+    }
+    Err("serious impact needs an independent confirmation of that label".into())
+}
+
 impl Pipeline {
     pub(super) fn apply_links(&self) -> R<()> {
         let Some(reference) = optional(&self.auth, "claimLinks") else {
@@ -286,6 +328,9 @@ impl Pipeline {
             return Err("impact proposal changed".into());
         }
         let collection = self.band_collection(filing, current, &decisions)?;
+        if proposal.is_some() && authority == "owner" && self.v4() {
+            check_owner_band(&before, outcome, &decisions)?;
+        }
         let row = &mut rows(&mut decisions, "decisions")?[position];
         let settlement = match (proposal, authority) {
             (None, "owner") => self.owner_filing(path)?,
@@ -314,15 +359,7 @@ impl Pipeline {
             _ => return Err("unexpected authority for impact decision".into()),
         };
         if proposal.is_some() {
-            let answers = list(&before, "answers")?;
-            let recommender = answers
-                .iter()
-                .find(|a| text(a, "by") == Ok("recommender"))
-                .ok_or("missing recommender")?;
-            let inspector = answers
-                .iter()
-                .find(|a| optional(a, "blind").is_some_and(Value::truthy))
-                .ok_or("missing inspector")?;
+            let (recommender, inspector) = band_parties(&before)?;
             let inspection = match text(inspector, "outcome")? {
                 label if label == outcome => "confirmed",
                 "unknown" => "unresolved",

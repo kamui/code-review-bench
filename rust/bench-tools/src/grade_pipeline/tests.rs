@@ -612,8 +612,29 @@ fn ratify_a_blind_first_label() -> R<()> {
     if !isolated("ratify_a_blind_first_label")? {
         return Ok(());
     }
+    ratify_serious_label("serious")
+}
+
+#[test]
+fn confirming_a_lower_band_does_not_confirm_serious() -> R<()> {
+    if !isolated("confirming_a_lower_band_does_not_confirm_serious")? {
+        return Ok(());
+    }
+    ratify_serious_label("other-material")
+}
+
+fn ratify_serious_label(inspector: &str) -> R<()> {
     let mut auth = fixture()?;
-    let (decisions, filing) = pre_existing_label()?;
+    let (mut decisions, filing) = pre_existing_label()?;
+    let decision_path = Path::new(CURRENT).join("adjudications.json");
+    let proposal = &mut rows(&mut decisions, "decisions")?[1];
+    put(proposal, "outcome", s("other-material"))?;
+    put(
+        &mut rows(proposal, "independent_checks")?[0],
+        "result",
+        s("confirmed"),
+    )?;
+    save(&decision_path, &indented(&decisions))?;
     put(&mut auth, "bands", Value::Array(vec![filing.clone()]))?;
     let round = Path::new("docs/research/fixture");
     save(
@@ -668,6 +689,9 @@ fn ratify_a_blind_first_label() -> R<()> {
             put(&mut answer, key, s(role))?;
         }
         put(&mut answer, "blind", Value::Bool(role == "inspector"))?;
+        if role == "inspector" {
+            put(&mut answer, "outcome", s(inspector))?;
+        }
         put(&mut answer, "brief", pin(&case_path)?)?;
         rows(&mut before, "answers")?.push(answer);
     }
@@ -688,13 +712,20 @@ fn ratify_a_blind_first_label() -> R<()> {
     save(&after, &indented(&answer))?;
     let proposal = &list(&decisions, "decisions")?[1];
     assert!(pipeline.file_band(&after, Some(proposal)).is_err());
+    if inspector == "other-material" {
+        let failure = pipeline.ratify(&digest, "yes").unwrap_err();
+        assert!(failure.contains("independent confirmation"), "{failure}");
+        assert!(!round.join("ratification.json").exists());
+        assert!(read_json(&decision_path)?.py_eq(&decisions));
+        return Ok(());
+    }
     pipeline.ratify(&digest, "yes")?;
     assert_eq!(text(&pipeline.state, "stage")?, "ratified");
     assert!(list(&pipeline.state, "pending")?.is_empty());
     let receipt = read_json(&round.join("ratification.json"))?;
     assert!(list(&receipt, "settled")?.is_empty());
     assert!(list(&receipt, "owner_answers")?[0].py_eq(&pin(&after)?));
-    let saved = read_json(&Path::new(CURRENT).join("adjudications.json"))?;
+    let saved = read_json(&decision_path)?;
     let label = &list(&saved, "decisions")?[1];
     assert_eq!(text(label, "settled_by")?, "owner");
     assert!(field(label, "receipt")?.py_eq(&pin(&after)?));
