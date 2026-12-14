@@ -287,7 +287,7 @@ fn unattended_pipeline() -> R<()> {
 
 fn isolated(test: &str) -> R<bool> {
     if std::env::var_os("PIPELINE_TEST_CHILD").is_none() {
-        let tmp = std::env::temp_dir().join(clean_context::uuid4()?);
+        let tmp = io(std::env::temp_dir().canonicalize())?.join(clean_context::uuid4()?);
         io(fs::create_dir(&tmp))?;
         let status = io(Process::new(io(std::env::current_exe())?)
             .current_dir(&tmp)

@@ -28,6 +28,7 @@
 
 use crate::grade::runtime::NAME;
 use crate::pyjson::{self, Duplicates, Object, Value};
+use std::ffi::OsString;
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 
@@ -142,19 +143,28 @@ fn amendments(run: &Path) -> Result<Vec<String>, String> {
     }
     let entries = std::fs::read_dir(&directory)
         .map_err(|error| format!("{}: {error}", directory.display()))?;
+    amendment_names(
+        &directory,
+        entries.map(|entry| entry.map(|e| e.file_name())),
+    )
+}
+
+fn amendment_names(
+    directory: &Path,
+    entries: impl Iterator<Item = std::io::Result<OsString>>,
+) -> Result<Vec<String>, String> {
     let mut found = Vec::new();
     for entry in entries {
-        let entry = entry.map_err(|error| format!("{}: {error}", directory.display()))?;
-        let raw = entry.file_name();
+        let raw = entry.map_err(|error| format!("{}: {error}", directory.display()))?;
         if !raw.as_bytes().starts_with(b"run-amendment") || !raw.as_bytes().ends_with(b".json") {
             continue;
         }
-        let Ok(name) = raw.into_string() else {
-            return Err(format!(
+        let name = raw.into_string().map_err(|raw| {
+            format!(
                 "{}: a run amendment is named {PREFIX}<N>.json, N from 1",
-                directory.join(entry.file_name()).display()
-            ));
-        };
+                directory.join(raw).display()
+            )
+        })?;
         let version = name
             .strip_prefix(PREFIX)
             .and_then(|rest| rest.strip_suffix(".json"))
@@ -640,11 +650,10 @@ pub(crate) mod tests {
 
     #[test]
     fn a_misnamed_amendment_is_refused_not_skipped() {
-        use std::os::unix::ffi::OsStringExt;
         let run = scratch("names");
         let deviations = run.join("deviations");
-        let named = |name: std::ffi::OsString| {
-            let path = deviations.join(&name);
+        for name in ["run-amendment.v01.json", "run-amendment.v+1.json"] {
+            let path = deviations.join(name);
             std::fs::write(&path, amendment(RUN, 1, "", &raised(100, 150))).unwrap();
             let refused = read(&run).unwrap_err();
             std::fs::remove_file(&path).unwrap();
@@ -655,12 +664,22 @@ pub(crate) mod tests {
                     path.display()
                 )
             );
-        };
-        named("run-amendment.v01.json".into());
-        named("run-amendment.v+1.json".into());
-        named(std::ffi::OsString::from_vec(
-            b"run-amendment.v1\xff.json".to_vec(),
-        ));
+        }
+    }
+
+    #[test]
+    fn a_non_utf8_amendment_is_refused_not_skipped() {
+        use std::os::unix::ffi::OsStringExt;
+        let directory = Path::new("deviations");
+        let name = OsString::from_vec(b"run-amendment.v1\xff.json".to_vec());
+        let path = directory.join(&name);
+        assert_eq!(
+            amendment_names(directory, std::iter::once(Ok(name))).unwrap_err(),
+            format!(
+                "{}: a run amendment is named run-amendment.v<N>.json, N from 1",
+                path.display()
+            )
+        );
     }
 
     #[test]
