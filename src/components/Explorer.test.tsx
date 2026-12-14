@@ -387,6 +387,29 @@ describe('chart', () => {
 describe('a linked view', () => {
   const fixture = scorecardFixture()
 
+  test('shows the experiment switch above the chart even when chart options are collapsed', () => {
+    const home = markup(fixture, 'scorecard')
+    const intro = home.slice(0, home.indexOf('id="scorecard"'))
+    expect(text(intro)).toContain('Include skill experiments /ce-code-review · 1 setup · 6 graded reviews')
+    expect(home.match(/Include skill experiments/g)).toHaveLength(1)
+    expect(intro).toMatch(/data-checked="false"[^>]*role="switch"/)
+    expect(text(home)).toContain('Review setups (6/6)')
+    const enabled = markup(fixture, 'scorecard', { experiments: true })
+    expect(enabled).toMatch(/data-checked="true"[^>]*role="switch"/)
+    expect(text(enabled)).toContain('Review setups (7/7)')
+  })
+
+  test('counts only admitted, assessed experiment reviews and hides the switch without experiments', () => {
+    const subject = task('one', [family('f')])
+    const dataset = build([subject], {
+      standard: [[subject, [review(subject, ['f'])]]],
+      experiment: [[subject, [review(subject, ['f']), review(subject, null), review(subject, [], { admitted: false })]]],
+    }, { experimental: ['experiment'] })
+    expect(text(markup(dataset, 'scorecard'))).toContain('1 setup · 1 graded review')
+    const standard = { ...dataset, configurations: dataset.configurations.map(c => ({ ...c, experimental: false })) }
+    expect(markup(standard, 'scorecard')).not.toContain('Include skill experiments')
+  })
+
   test('opens on the chart, measure, selection and dimension the link names', () => {
     const linked = markup(fixture, 'scorecard', { chart: 'skills', axis: 'tokens', band: 'serious', average: 'equalPr', dimension: 'delivery', experiments: true })
     for (const value of ['skills', 'tokens']) expect(linked).toMatch(new RegExp(`checked="" value="${value}"`))
