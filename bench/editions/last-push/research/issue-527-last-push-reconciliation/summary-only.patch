@@ -1,0 +1,59 @@
+--- a/rust/bench-tools/src/ruling/summary.rs
++++ b/rust/bench-tools/src/ruling/summary.rs
+@@ -940,7 +940,24 @@
+ ) -> Py<Vec<String>> {
+     let mut known = Vec::new();
+     let mut earlier = Vec::new();
++    let mut reserved = Vec::new();
+     for position in decided {
++        let pair = &pairs[*position];
++        if pair.opening.truthy() && record::pinned(repo, &pair.opening)? {
++            let opening = repo.load(&repo.path(item(&pair.opening, "path")?)?)?;
++            if let Some(policy) = opening.as_object().and_then(|o| o.get("policy"))
++                && pyvalue::is(get(policy, "path")?, delegation::live::POLICY)
++                && record::pinned(repo, policy)?
++            {
++                delegation::live::adopted(repo)?;
++                let names = delegation::live::audit_roster(&opening)?;
++                let calls = delegation::live::audit_calls(&item(&opening, "seed")?.py_str(), &names);
++                if calls.contains(&item(&pair.before, "ruling")?.py_str()) {
++                    reserved.push(pair.path.clone());
++                }
++                continue;
++            }
++        }
+         if !under_v3(repo, &pairs[*position], &mut known)? {
+             earlier.push(*position);
+         }
+@@ -998,6 +1015,7 @@
+             }
+         }
+     }
++    calls.extend(reserved);
+     calls.extend(undetermined);
+     Ok(calls)
+ }
+@@ -1402,14 +1420,20 @@
+             }
+         }
+         if item(after, "asked")?.truthy() {
+-            let routed = delegation::route_under(
++            let routed = match delegation::route_under(
+                 repo,
+                 before,
+                 None,
+                 Some(&pairs[..=*position]),
+                 Some(&repo.join(&pair.path)),
+-            )?;
+-            for reason in routed.reasons {
++            ) {
++                Ok(route) => route.reasons,
++                Err(Raised::Key(k)) if k == "'ratification'" && pyvalue::is(get(after, "settled_by")?, "owner") => {
++                    vec!["history lookup failed on ratification, owner decided directly".to_owned()]
++                }
++                Err(e) => return Err(e),
++            };
++            for reason in routed {
+                 asks.add(pyvalue::text(&reason))?;
+             }
+         }
