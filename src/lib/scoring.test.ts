@@ -833,6 +833,27 @@ describe('export and command line', () => {
     await rm(root, { recursive: true })
   })
 
+  test('the default fixture preview keeps both editions and their evidence under the deployed base path', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'fixture-editions-'))
+    try {
+      const result = Bun.spawnSync([process.execPath, join(import.meta.dir, '../../tools/fixture_preview.ts')], {
+        cwd: root, stdout: 'ignore', env: { ...process.env, BASE_PATH: '/bench/' },
+      })
+      if (result.exitCode !== 0) throw new Error(result.stderr.toString())
+      for (const edition of ['', '/last-push']) {
+        const directory = join(root, 'public', edition, 'data')
+        const data = datasetSchema.parse(await Bun.file(join(directory, 'benchmark.json')).json())
+        const attempt = data.attempts[0]!
+        expect(attempt.detailUrl).toBe(`/bench${edition}/data/attempts/${attempt.id}.json`)
+        const detail = detailSchema.parse(await Bun.file(join(directory, 'attempts', `${attempt.id}.json`)).json())
+        expect(detail.recordUrl).toBe(`/bench${edition}/data/fixture-evidence.json`)
+        expect(await Bun.file(join(directory, 'fixture-evidence.json')).exists()).toBe(true)
+      }
+    } finally {
+      await rm(root, { recursive: true })
+    }
+  })
+
   test('the scorecard command reports the same kernel selection and values as the explorer', async () => {
     const single = task('single', [family('one')]), many = task('many', Array.from({ length: 10 }, (_, index) => family(`m${index}`)))
     const data = build([single, many], {

@@ -166,8 +166,11 @@ export function skillReleaseLabel(configurations: Pick<Configuration, 'skillRele
   )))).join('; ')
 }
 
-export async function fetchDataset(): Promise<Dataset> {
-  const response = await fetch(`${import.meta.env.BASE_URL}data/benchmark.json`)
+export const datasetUrl = (edition?: 'last-push', base = import.meta.env.BASE_URL ?? '/') =>
+  `${base}${edition ? 'last-push/' : ''}data/benchmark.json`
+
+export async function fetchDataset(edition?: 'last-push'): Promise<Dataset> {
+  const response = await fetch(datasetUrl(edition))
   if (!response.ok) throw new Error('Benchmark data could not be loaded. Run bun run data, then reload.')
   return datasetSchema.parse(await response.json())
 }
