@@ -15,6 +15,7 @@ export type Inspection = { kind: 'task' | 'configuration'; id: string; attemptId
 const lenient = <T extends z.ZodType>(schema: T) => schema.optional().catch(undefined)
 
 export const explorerSearch = z.object({
+  edition: lenient(z.literal('last-push')),
   chart: lenient(z.enum(chartViews)), axis: lenient(z.enum(axes)), band: lenient(z.enum(bands)), average: lenient(z.enum(estimators)),
   experiments: lenient(z.boolean()), setups: lenient(z.string()), models: lenient(z.string()),
   dimension: lenient(z.enum(scorecardTabs)), inspect: lenient(z.string()), attempt: lenient(z.string()), drawer: lenient(z.enum(drawerTabs)),

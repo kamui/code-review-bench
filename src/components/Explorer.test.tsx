@@ -187,6 +187,28 @@ describe('scorecard page on the fixture', () => {
     expect(rendered).toContain('PR tasks 6 provisional problems 10 review methods 2 models tested 4')
   })
 
+  test('opens the last-push edition separately with experiments included unless explicitly hidden', () => {
+    const main = markup(fixture, 'scorecard', { setups: 'steady', models: 'fixture-a' })
+    expect(main).toContain('href="/?edition=last-push"')
+    expect(text(main)).toContain('Review setups (1/6)')
+    const lastPush = markup(fixture, 'scorecard', { edition: 'last-push' })
+    expect(text(lastPush)).toContain('Review setups (7/7)')
+    expect(text(markup(fixture, 'scorecard', { edition: 'last-push', experiments: false }))).toContain('Review setups (6/6)')
+    expect(lastPush).toContain('aria-current="true">Last push')
+    expect(lastPush).toMatch(/href="\/"[^>]*>Main<\/a>/)
+  })
+
+  test('keeps methodology, audit and data download specific to the selected edition', () => {
+    const main = markup(fixture, 'methodology')
+    expect(main).toContain('href="/data/benchmark.json"')
+    expect(main).toContain('all 29 batches')
+    expect(main).not.toContain('437 of 448')
+    const lastPush = markup(fixture, 'methodology', { edition: 'last-push' })
+    expect(lastPush).toContain('href="/last-push/data/benchmark.json"')
+    expect(lastPush).toContain('437 of 448')
+    expect(lastPush).not.toContain('all 29 batches')
+  })
+
   test('calls approved references known problems while reviews are ungraded and the audit is open', () => {
     const subject = task('pr', [family('f')])
     const ungraded = build([subject], { a: [[subject, [review(subject, null)]]] }, { audit: 'unassessed', coverage: { requiredReviews: 1, complete: false, reason: 'Ungraded.' } })
