@@ -5,15 +5,22 @@ import { preExistingScorecardFixture } from '../src/lib/fixture'
 
 const usage = `Usage: bun tools/fixture_preview.ts [--out DIRECTORY]
 
-Replaces the generated explorer data with the scorecard fixture, so the interface can be inspected in
+Replaces both editions' generated data (or just DIRECTORY) with the scorecard fixture, so the interface can be inspected in
 states the saved evidence does not reach yet. The fixture is not benchmark evidence; \`bun run data\`
 restores the real export. Exit codes: 0 written; 2 the directory cannot be written.`
 
 export async function main(args: string[], out: (text: string) => void) {
   if (args.includes('--help')) { out(`${usage}\n`); return 0 }
-  const directory = args[0] === '--out' && args[1] ? args[1] : 'public/data'
+  if (args[0] === '--out' && args[1]) return writeFixture(args[1], '', out)
+  const base = (process.env.BASE_PATH ?? '').replace(/\/+$/, '')
+  if (await writeFixture('public/data', base, out)) return 2
+  return writeFixture('public/last-push/data', `${base}/last-push`, out)
+}
+
+async function writeFixture(directory: string, base: string, out: (text: string) => void) {
   const dataset = preExistingScorecardFixture()
-  const placeholder = '/data/fixture-evidence.json'
+  for (const attempt of dataset.attempts) attempt.detailUrl = base + attempt.detailUrl
+  const placeholder = `${base}/data/fixture-evidence.json`
   try {
     await rm(directory, { recursive: true, force: true })
     await mkdir(directory, { recursive: true })

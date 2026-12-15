@@ -143,7 +143,7 @@ describe('moved commands', () => {
     expect(scripts['import:preserve']).toBe('bench/tools/bench-tools import-benchmark --preserve')
     expect(scripts['verify:current']).toBe(
       'bun run evidence:fetch && bench/tools/bench-tools current-grading check && bench/tools/bench-tools calibration check')
-    expect(scripts.data).toBe('bun run evidence:fetch:explorer && bench/tools/bench-tools export-explorer')
+    expect(scripts.data).toBe('bun run evidence:fetch:explorer && bench/tools/bench-tools export-explorer && bun tools/export_last_push.ts')
     expect(scripts['plan:methodology']).toBe('bench/tools/bench-tools methodology')
     expect(scripts['test:bench']).toContain('cargo test --locked --test behavior_contracts -- check-manifest::')
     expect(scripts['evidence:fetch']).toBe(

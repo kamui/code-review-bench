@@ -5,6 +5,12 @@ import { explorerSearch, inspectionOf, inspectionParams, listParam, listValue } 
 describe('view links', () => {
   const known = ['a', 'b', 'c']
 
+  test('retains a known edition with filters and ignores unknown editions', () => {
+    const search = { edition: 'last-push', models: 'a,b', experiments: false } as const
+    expect(explorerSearch.parse(search)).toEqual(search)
+    expect(explorerSearch.parse({ edition: 'other' })).toEqual({ edition: undefined })
+  })
+
   test('a selection equal to its default stays out of the link, in any order', () => {
     expect(listParam(['b', 'a'], known, ['a', 'b'])).toBeUndefined()
     expect(listValue(undefined, known, ['a', 'b'])).toEqual(['a', 'b'])
