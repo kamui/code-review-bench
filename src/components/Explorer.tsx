@@ -5,7 +5,7 @@ import { ActionIcon, Alert, Anchor, Badge, Button, Checkbox, Container, Group, L
 import { useClickOutside, useMediaQuery } from '@mantine/hooks'
 import { Link, Navigate, useLocation, useMatch, useNavigate, useSearch } from '@tanstack/react-router'
 import { ArrowDown, ArrowDownToLine, ArrowUp, ArrowUpDown, ArrowUpRight, ChartBarStacked, ChartNoAxesGantt, Check, ChevronDown, ChevronRight, CircleDashed, CodeXml, Cpu, Database,
-  EyeOff, FileCheck2, Grid3x3, Hourglass, LayoutGrid, Moon, RotateCcw, Scale, Search, ShieldCheck, SlidersHorizontal, Sun, X } from 'lucide-react'
+  EyeOff, FileCheck2, FlaskConical, Grid3x3, Hourglass, LayoutGrid, Moon, RotateCcw, Scale, Search, ShieldCheck, SlidersHorizontal, Sun, X } from 'lucide-react'
 import type { LucideIcon } from 'lucide-react'
 import { datasetUrl, fetchDataset, impactBands, skillReleaseLabel } from '../lib/data'
 import type { Configuration, Dataset, Task } from '../lib/data'
@@ -87,6 +87,13 @@ export function Dashboard({ dataset: recorded, page, search, onSearch, now = new
   const { dataset, effort } = useMemo(() => withoutSharedEffort(recorded), [recorded])
   const hash = useLocation({ select: location => location.hash })
   const setupIds = dataset.configurations.map(item => item.id)
+  const experiments = useMemo(() => {
+    const setups = dataset.configurations.filter(item => item.experimental)
+    const ids = new Set(setups.map(item => item.id))
+    const attempts = new Set(dataset.outcomes.filter(row => ids.has(row.configurationId)).flatMap(row => row.attemptIds))
+    const graded = dataset.attempts.filter(a => attempts.has(a.id) && a.admitted && a.assessment?.state === 'assessed').length
+    return { ids, graded, methods: [...new Set(setups.map(methodName))].join(', ') }
+  }, [dataset])
   const defaultSetups = (experiments: boolean) => dataset.configurations.filter(item => experiments || !item.experimental).map(item => item.id)
   const lastPush = search.edition === 'last-push'
   const includeExperiments = search.experiments ?? lastPush
@@ -189,8 +196,7 @@ export function Dashboard({ dataset: recorded, page, search, onSearch, now = new
     setSelected(ids.every(id => selected.includes(id)) ? selected.filter(value => !ids.includes(value)) : [...selected, ...ids])
   }
   const toggleExperiments = (checked: boolean) => {
-    const ids = dataset.configurations.filter(item => item.experimental).map(item => item.id)
-    const next = checked ? [...selected, ...ids] : selected.filter(value => !ids.includes(value))
+    const next = checked ? [...selected, ...experiments.ids] : selected.filter(value => !experiments.ids.has(value))
     onSearch({ experiments: unlessDefault(checked, lastPush), setups: listParam(next, setupIds, defaultSetups(checked)) }, 'scorecard')
   }
   const resetFilters = () => { setQuery(''); setArea(null); setChange(null); setTechnology(null); setConcern(null); setFindingConcern(null) }
@@ -200,7 +206,6 @@ export function Dashboard({ dataset: recorded, page, search, onSearch, now = new
     concern && { label: `Task concern: ${concern}`, clear: () => setConcern(null) }, findingConcern && { label: `Findings: ${findingConcern}`, clear: () => setFindingConcern(null) },
   ].flatMap(item => item ? [item] : [])
   const hero = heroCounts(dataset)
-  const experimentNote = hero.experiments > 0 && `${hero.experiments === 1 ? 'One method is a skill experiment' : `${hero.experiments} methods are skill experiments`}, ${lastPush ? 'on' : 'off'} by default.`
   return <>
     <header className="site-header"><Container size="xl" className="nav-inner">
       <Link className="brand" to="/" search={{ ...clearedSearch, edition: search.edition }} hash={undefined} aria-label="codereviewbench home"><span className="brand-mark"><CodeXml size={22} strokeWidth={2} /></span><span>code<span className="brand-review">review</span>bench<span className="brand-dot">.</span></span></Link>
@@ -228,7 +233,7 @@ export function Dashboard({ dataset: recorded, page, search, onSearch, now = new
           {!status.complete || unresolved
             ? <div className="intro-meta"><StatusNotice label={status.label} limits={status.limits} unresolved={unresolved}>
               <p className="status-summary">Claude Opus 5.5 grades reviews, including reviews written by Claude models.{dataset.evidence.audit.state !== 'assessed' && ' The audit of its grades has not passed yet.'} <Link to="/methodology">How the benchmark is run and judged</Link></p>
-              <p className="status-summary">{experimentNote} Charts use the PRs every selected setup ran.</p></StatusNotice></div>
+              <p className="status-summary">Charts use the PRs every selected setup ran.</p></StatusNotice></div>
             : <><div className="intro-meta"><Badge variant="outline" color="gray" radius="sm" className="status-badge">{status.label}</Badge></div>
               <p className="intro-disclosure">Claude Opus 5.5 grades reviews, including reviews written by Claude models.{dataset.evidence.audit.state !== 'assessed' && ' The audit of its grades has not passed yet.'} <Link to="/methodology">How the benchmark is run and judged</Link></p></>}
         </div>
@@ -237,7 +242,12 @@ export function Dashboard({ dataset: recorded, page, search, onSearch, now = new
           <div><dt>{hero.awaitingEligibility ? 'provisional problems' : 'known problems'}</dt><dd>{hero.problems}</dd></div>
           <div><dt>review methods</dt><dd>{hero.methods}</dd></div>
           <div><dt>models tested</dt><dd>{hero.models}</dd></div>
-        </dl>{experimentNote && <p className="corpus-note">{experimentNote}</p>}</div>
+        </dl>
+          {experiments.ids.size > 0 && <Switch className="experiments-switch" labelPosition="left" checked={includeExperiments}
+            onChange={event => toggleExperiments(event.currentTarget.checked)}
+            label={<><FlaskConical size={16} aria-hidden="true" />Include skill experiments</>}
+            description={`${experiments.methods} · ${plural(experiments.ids.size, 'setup')} · ${plural(experiments.graded, 'graded review')}`} />}
+        </div>
       </section>
 
       <section id="scorecard" className="leaderboard-section">
@@ -284,7 +294,6 @@ export function Dashboard({ dataset: recorded, page, search, onSearch, now = new
                   {modelChoices.map(model => <Checkbox key={model.value} label={<><VendorMark configuration={{ models: [model.value] }} />{model.label}</>} aria-label={model.label} checked={selectedModels.includes(model.value)} onChange={() => setSelectedModels(selectedModels.includes(model.value) ? selectedModels.filter(value => value !== model.value) : [...selectedModels, model.value])} size="xs" />)}
                 </Stack></Popover.Dropdown>
               </Popover>
-              <Switch className="experiments-switch" checked={includeExperiments} onChange={event => toggleExperiments(event.currentTarget.checked)} label="Include skill experiments" size="xs" />
             </div>
           </div>
           <div className="chart-main">
