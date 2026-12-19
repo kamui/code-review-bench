@@ -227,3 +227,9 @@ Did the implementer need to know about this before release?
 A. Serious — they needed to know, even if they chose to ship.
 B. Other material — shipping without their knowing was acceptable.
 C. Unknown — the evidence does not settle it.
+
+### Owner decision
+
+> B. Other material — shipping without their knowing was acceptable.
+
+The owner retained **other material** for PE-j1. One label covers optional fields, class instances, callable inputs and named fields added to indexed contexts. The owner selected the supplied option without giving a separate reason. Both assessments stayed hidden until the owner answered.
