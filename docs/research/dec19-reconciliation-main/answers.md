@@ -1206,3 +1206,9 @@ The first grader recorded **refuted**. The second recorded **outside-this-change
 
 Choose **first-correct** if the original judgment stands, **first-error** if it was wrong even if both graders were wrong, or **undetermined** if the evidence cannot decide. An unresolved grade can itself be correct.
 ```
+
+## Batch 1 owner answer
+
+Approve all
+
+The owner upheld all 11 first judgments across 10 topics. Units 00070, 00071 and 00181 keep the unresolved label. The other eight claims remain refuted. The array question appeared individually and again in the batch. It counts once toward the audit.
