@@ -405,13 +405,19 @@ fn cached_probe(
                 .is_some_and(|time| !time.is_empty())
             && matches!(get(saved, "probe_seconds"), Some(Value::Float(seconds)) if *seconds >= 0.0)
             && get(saved, "receipt").is_some_and(|receipt| {
-                [
-                    "all_tools_completed",
-                    "ambient_markers_absent",
-                    "inspection_completed",
-                ]
-                .iter()
-                .all(|key| matches!(get(receipt, key), Some(Value::Bool(true))))
+                let checks: &[&str] =
+                    if get(identity, "model").and_then(Value::as_str) == Some(client::NEON) {
+                        &["agent_discovered", "mcp_exercised_directly"]
+                    } else {
+                        &[
+                            "all_tools_completed",
+                            "ambient_markers_absent",
+                            "inspection_completed",
+                        ]
+                    };
+                checks
+                    .iter()
+                    .all(|key| matches!(get(receipt, key), Some(Value::Bool(true))))
                     && matches!(get(receipt, "paid_calls"), Some(Value::Int(n)) if n == "0")
                     && get(receipt, "tools")
                         .and_then(Value::as_array)
@@ -1633,6 +1639,20 @@ mod tests {
         }
         assert_eq!(probes.get(), 6);
         let _ = std::fs::remove_dir_all(&cache);
+    }
+
+    #[test]
+    fn neon_reuses_only_its_own_completed_probe() {
+        let cache = std::env::temp_dir().join(crate::evidence::random_name("neon-probe-"));
+        let identity = parse(r#"{"model":"gemini-4-neon"}"#);
+        let receipt = parse(
+            r#"{"tools":["validate"],"agent_discovered":true,"mcp_exercised_directly":true,"paid_calls":0}"#,
+        );
+        cached_probe(&cache, &identity, || 1000, || Ok(successful_probe(1))).unwrap();
+        let run = || cached_probe(&cache, &identity, || 1000, || Ok(receipt.clone())).unwrap();
+        assert!(!reused(&run()));
+        assert!(reused(&run()));
+        std::fs::remove_dir_all(cache).unwrap();
     }
 
     #[test]
