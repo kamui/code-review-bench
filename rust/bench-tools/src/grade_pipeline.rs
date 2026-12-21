@@ -6,6 +6,7 @@ mod filing;
 mod reconcile;
 mod review;
 use crate::delegation::live;
+use crate::grade::client::{NEON, OPUS_56, PRODUCTION_EFFORT};
 
 use crate::pyjson::{Object, Value};
 use crate::regrade::{
@@ -164,16 +165,25 @@ fn local(name: &str) -> R<&str> {
     }
     Ok(name)
 }
+fn standing_cap(auth: &Value) -> R<Usd> {
+    match crate::regrade::authorized_cap(auth)? {
+        Some(cap) => Ok(cap),
+        None => Usd::of(field(auth, "adjudicationBudgetCapUsd")?),
+    }
+}
+
 fn validate(auth: &Value, dir: &Path) -> R<()> {
     let grader = field(auth, "grader")?;
-    if text(grader, "model")? != "claude-opus-5-5"
-        || text(grader, "effort")? != "high"
-        || Usd::of(field(auth, "budgetCapUsd")?)? <= Usd::default()
+    if !matches!(text(grader, "model")?, OPUS_56 | NEON)
+        || text(grader, "effort")? != PRODUCTION_EFFORT
         || !matches!(field(auth, "approved")?, Value::Bool(true))
     {
-        return Err(
-            "require approved Opus 5.5 high authorization with positive budgetCapUsd".into(),
-        );
+        return Err(format!(
+            "require approved {OPUS_56} or {NEON} authorization at {PRODUCTION_EFFORT} effort"
+        ));
+    }
+    if standing_cap(auth)? <= Usd::default() {
+        return Err("require a positive standing budget for adjudication".into());
     }
     quota_stop_percent(auth, f64::NAN)?;
     if Path::new(text(auth, "directory")?) != dir
@@ -296,6 +306,9 @@ fn execute(command: Command, executable: PathBuf) -> R<()> {
     let auth = read_json(&checked(Path::new("."), field(&state, "authorization")?)?)?;
     validate(&auth, &dir)?;
 
+    if text(field(&auth, "grader")?, "model")? == NEON && start.is_some() {
+        put(&mut state, "gradingListPriceUsd", int(0))?;
+    }
     put(&mut state, "error", Value::Null)?;
     let mut pipeline = Pipeline {
         dir,
@@ -355,15 +368,19 @@ impl Pipeline {
             .map_err(|_| format!("bad {k}"))
     }
     fn remaining(&self) -> R<Usd> {
-        Ok(Usd::of(field(&self.auth, "budgetCapUsd")?)?
-            .minus(Usd::of(field(&self.state, "spentUpperUsd")?)?))
+        Ok(standing_cap(&self.auth)?.minus(Usd::of(field(&self.state, "spentUpperUsd")?)?))
     }
     fn charge(&mut self, key: &str, cost: Usd, batches: usize) -> R<()> {
         if optional(&self.state, key).is_none() {
-            let spent = Usd::of(field(&self.state, "spentUpperUsd")?)?.plus(cost);
+            let ledger = if batches > 0 && text(field(&self.auth, "grader")?, "model")? == NEON {
+                "gradingListPriceUsd"
+            } else {
+                "spentUpperUsd"
+            };
+            let spent = Usd::of(field(&self.state, ledger)?)?.plus(cost);
             let count = self.count("batches")? + batches as u64;
             put(&mut self.state, key, cost.json())?;
-            put(&mut self.state, "spentUpperUsd", spent.json())?;
+            put(&mut self.state, ledger, spent.json())?;
             put(&mut self.state, "batches", int(count))?;
             self.checkpoint()?;
         }
@@ -487,6 +504,13 @@ impl Pipeline {
             now().saturating_sub(self.count("started")?),
             pending.len()
         );
+        if let Some(price) = optional(&self.state, "gradingListPriceUsd") {
+            let _ = writeln!(
+                report,
+                "\nGemini subscription usage at list price ${}.",
+                price.py_str()
+            );
+        }
         for item in pending {
             let _ = write!(report, "\n- {}", item.py_str());
         }
@@ -632,7 +656,8 @@ impl Pipeline {
         }
         let auth_key = format!("{name}-authorization");
         if optional(&self.state, &auth_key).is_none() {
-            if self.remaining()? <= Usd::default() {
+            let bounded = crate::regrade::authorized_cap(&self.auth)?.is_some();
+            if bounded && self.remaining()? <= Usd::default() {
                 return Err("standing budget exhausted".into());
             }
             if order.iter().any(|b| text(b, "state") == Ok("stale")) {
@@ -665,7 +690,9 @@ impl Pipeline {
             }
             put(&mut queue, "sourcePlan", pin(&plan)?)?;
             put(&mut queue, "executionPlan", pin(&file)?)?;
-            put(&mut queue, "budgetCapUsd", self.remaining()?.json())?;
+            if bounded {
+                put(&mut queue, "budgetCapUsd", self.remaining()?.json())?;
+            }
             once(&auth, &indented(&queue))?;
             put(&mut self.state, &auth_key, pin(&auth)?)?;
             self.checkpoint()?;

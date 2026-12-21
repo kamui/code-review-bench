@@ -241,6 +241,7 @@ impl Fake {
                 &work.join("home/.claude/projects/fixture/session.jsonl"),
                 "fixture transcript\n",
             );
+            write(&work.join("home/.gemini/antigravity-cli/brain/session/.system_generated/logs/transcript_full.jsonl"),"fixture transcript\n");
         }
         let lost = script.lost.contains(&target);
         drop(script);
@@ -354,12 +355,21 @@ impl Effects for Fake {
         read_json(&self.root.join("fingerprints.json"))
     }
 
-    fn meters(&self, _clients: &[Pinned], path: &OsStr) -> Result<Value, Unreadable> {
+    fn meters(&self, clients: &[Pinned], path: &OsStr) -> Result<Value, Unreadable> {
         assert!(path.to_string_lossy().contains("client-bin"));
         self.reads.fetch_add(1, Ordering::SeqCst);
         let script = self.script.lock().unwrap();
         *self.clock.lock().unwrap() += script.meter_delay;
         match script.usage.clone() {
+            Ok(percent) if clients.first().is_some_and(|c| c.name == "antigravity") => {
+                assert!(clients[0].path.ends_with("client-bin/agy"));
+                Ok(json(&format!(
+                    r#"{{"at":"now","antigravity":{{"buckets":[
+                    {{"window":"weekly","remaining_fraction":{},"reset_time":"next week"}},
+                    {{"window":"5h","remaining_fraction":1,"reset_time":"later"}}]}}}}"#,
+                    1.0 - percent / 100.0
+                )))
+            }
             Ok(percent) => Ok(self.reading(percent, script.expires)),
             Err(message) => Err(Unreadable {
                 message,
@@ -956,6 +966,7 @@ fn a_command_blocked_check_is_archived_and_the_queue_continues_without_retrying_
         "work/dispatch.json",
         "work/clean-context.json",
         "work/home/.claude/projects/fixture/session.jsonl",
+        "work/home/.gemini/antigravity-cli/brain/session/.system_generated/logs/transcript_full.jsonl",
     ] {
         let file = files
             .iter()
@@ -1256,6 +1267,31 @@ fn a_changed_authorization_is_refused() {
         authorize(&bench.root, &path).err().unwrap(),
         "pinned input changed: deviation.md"
     );
+}
+
+#[test]
+fn neon_checks_google_quota_for_each_reservation_and_resumes() {
+    let bench = Bench::new(
+        &["t1", "t2"],
+        r#""budgetCapUsd": null, "budgetPolicy": "antigravity-unbounded",
+        "quotaStopPercent": 90, "grader": {"model":"gemini-4-neon","effort":"high"}"#,
+    );
+    bench.script().raise_after = Some(("t1".into(), 90.0));
+    assert_eq!(bench.run(), Ok(4));
+    assert!(
+        reason(&bench).contains("Gemini weekly usage"),
+        "{}",
+        reason(&bench)
+    );
+    assert_eq!(bench.dispatched(), ["t1"]);
+    let dispatch = &bench.fake.calls("dispatch")[0];
+    assert!(dispatch.contains(&"--allow-unbounded".to_string()));
+    assert!(!dispatch.contains(&"--max-budget-usd".to_string()));
+    assert_eq!(argument(dispatch, "--model"), "gemini-4-neon");
+    assert_eq!(argument(dispatch, "--effort"), "high");
+    bench.script().usage = Ok(10.0);
+    assert_eq!(bench.run(), Ok(0));
+    assert_eq!(bench.dispatched(), ["t1", "t2"]);
 }
 
 #[test]

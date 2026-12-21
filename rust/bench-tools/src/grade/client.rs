@@ -1,5 +1,4 @@
-//! The grader clients: their preflight, the probes that run each against a local fake API before a paid session,
-//! the Codex settings a grading session runs under, and the Codex transcript evidence a dispatch records.
+//! Grader client preflight, offline compatibility probes, session settings and transcript evidence.
 
 use crate::grading_tools::{self, Host, Refusal, Tools};
 use crate::pyjson::{self, Dumps, Duplicates, Object, Value};
@@ -17,6 +16,9 @@ use std::time::{Duration, Instant};
 
 pub const CATALOG: &str = "bench/harness/codex-grading-models.v1.json";
 pub const CATALOG_CLI_VERSION: &str = "0.160.0";
+pub(crate) const OPUS_56: &str = "claude-opus-5-6";
+pub(crate) const NEON: &str = "gemini-4-neon";
+pub(crate) const PRODUCTION_EFFORT: &str = "high";
 pub const ASTRA_63: &str = "gpt-6.3-astra";
 pub const ASTRA_63_CLI: &str = "0.177.4";
 const ASTRA_63_CATALOG: &str = "bench/harness/codex-grading-models.astra-6.3.v1.json";
@@ -49,12 +51,14 @@ const CLAUDE_MARKERS: [&str; 2] = [
 
 type S<T> = Result<T, String>;
 
+pub mod antigravity;
 pub mod pi;
 
 /// The client that runs a grader model.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
     Claude,
+    Antigravity,
     Codex,
     /// Pi, for a model named with its provider, as `openrouter/z-ai/glm-5.3-flash`.
     Pi,
@@ -62,7 +66,9 @@ pub enum Kind {
 
 impl Kind {
     pub fn of(model: &str) -> Kind {
-        if model.starts_with("gpt-") {
+        if model == NEON {
+            Kind::Antigravity
+        } else if model.starts_with("gpt-") {
             Kind::Codex
         } else if model.contains('/') {
             Kind::Pi
@@ -71,10 +77,20 @@ impl Kind {
         }
     }
 
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Kind::Claude => "Claude",
+            Kind::Antigravity => "Antigravity",
+            Kind::Codex => "Codex",
+            Kind::Pi => "Pi",
+        }
+    }
+
     /// The client's executable name.
     pub fn name(self) -> &'static str {
         match self {
             Kind::Claude => "claude",
+            Kind::Antigravity => "agy",
             Kind::Codex => "codex",
             Kind::Pi => pi::NAME,
         }
@@ -85,6 +101,7 @@ impl Kind {
     pub fn unbounded_policy(self) -> Option<&'static str> {
         match self {
             Kind::Claude => None,
+            Kind::Antigravity => Some("antigravity-unbounded"),
             Kind::Codex => Some("codex-unbounded"),
             Kind::Pi => Some("pi-unbounded"),
         }
@@ -508,7 +525,9 @@ pub fn probe_claude(bench_tools: &Path) -> S<Value> {
             )
             .args([
                 "--model",
-                "claude-opus-5-5",
+                OPUS_56,
+                "--effort",
+                PRODUCTION_EFFORT,
                 "--max-turns",
                 "9",
                 "--output-format",
@@ -651,7 +670,7 @@ fn claude_reply(exercise: Option<&(String, Value)>, stream: bool) -> (&'static s
             ("id", text("msg_probe")),
             ("type", text("message")),
             ("role", text("assistant")),
-            ("model", text("claude-opus-5-5")),
+            ("model", text(OPUS_56)),
             ("content", content),
             ("stop_reason", reason),
             ("stop_sequence", Value::Null),
@@ -1410,14 +1429,17 @@ pub fn claude_preflight(expected: &str, home: &Path) -> S<String> {
     pinned_version("claude", "Claude", expected)
 }
 
-/// The latest dated price entry for `model`: `rates.current.json` for a Codex model, `rates.json` otherwise.
-pub fn rate_for(checkout: &Path, model: &str) -> S<Option<Value>> {
-    let name = if Kind::of(model) == Kind::Codex {
+pub(super) fn rate_catalog(model: &str) -> &'static str {
+    if matches!(model, OPUS_56 | NEON) || Kind::of(model) == Kind::Codex {
         "rates.current.json"
     } else {
         "rates.json"
-    };
-    let path = checkout.join("bench").join(name);
+    }
+}
+
+/// The latest dated price entry for `model`.
+pub fn rate_for(checkout: &Path, model: &str) -> S<Option<Value>> {
+    let path = checkout.join("bench").join(rate_catalog(model));
     let catalog =
         parse(&read(&path)?).map_err(|error| format!("cannot read {}: {error}", path.display()))?;
     let mut latest: Option<&Value> = None;

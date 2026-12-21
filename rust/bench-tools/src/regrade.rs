@@ -638,12 +638,15 @@ pub struct Run {
     pub expected_cli_version: Option<String>,
 }
 
-fn authorized_cap(authorization: &Value) -> R<Option<Usd>> {
+pub(crate) fn authorized_cap(authorization: &Value) -> R<Option<Usd>> {
     let cap = field(authorization, "budgetCapUsd")?;
     let kind = Kind::of(text(field(authorization, "grader")?, "model")?);
     let named = optional(authorization, "budgetPolicy").and_then(Value::as_str);
     let unbounded = named.is_some() && named == kind.unbounded_policy();
     if matches!(cap, Value::Null) {
+        if !unbounded && kind == Kind::Antigravity {
+            return Err("Antigravity grading requires budgetPolicy antigravity-unbounded".into());
+        }
         if !unbounded {
             return Err(
                 "a null budget cap requires a Codex grader with budgetPolicy codex-unbounded or a Pi grader with \
@@ -659,7 +662,7 @@ fn authorized_cap(authorization: &Value) -> R<Option<Usd>> {
     if kind != Kind::Claude {
         return Err(format!(
             "bounded {} dispatch requires a verified dollar hard cap",
-            if kind == Kind::Codex { "Codex" } else { "Pi" }
+            kind.label()
         ));
     }
     Usd::of(cap).map(Some)
@@ -1037,6 +1040,14 @@ impl<'e> Controller<'e> {
         let cap = authorized_cap(value)?;
         let grader = Grader::of(value)?;
         let stop_percent = quota_stop_percent(value, QUOTA_STOP_PERCENT)?;
+        if grader.kind() == Kind::Antigravity
+            && (grader.effort != client::PRODUCTION_EFFORT
+                || optional(value, "quotaStopPercent").is_none())
+        {
+            return Err(
+                "Antigravity grading requires high effort and an explicit quotaStopPercent".into(),
+            );
+        }
         let expected = run.expected_cli_version.as_deref();
         let (retries_per_batch, max_retries) = if grader.model == client::ASTRA_63 {
             if grader.effort != "high"
@@ -1083,7 +1094,12 @@ impl<'e> Controller<'e> {
         let clients = match grader.kind() {
             Kind::Pi => Vec::new(),
             kind => vec![Pinned {
-                name: kind.name().to_string(),
+                name: if kind == Kind::Antigravity {
+                    "antigravity"
+                } else {
+                    kind.name()
+                }
+                .to_string(),
                 path: run.directory.join("client-bin").join(kind.name()),
                 version: cli_version.clone(),
             }],
@@ -1453,7 +1469,7 @@ impl<'e> Controller<'e> {
     }
 
     fn quota(&mut self) -> Option<String> {
-        if self.grader.model == client::ASTRA_63 {
+        if matches!(self.grader.model.as_str(), client::ASTRA_63 | client::NEON) {
             self.gate.reading = None;
         }
         let stop = self.gate.stop(self.effects, &self.client_path);
@@ -1994,7 +2010,7 @@ impl<'e> Controller<'e> {
         ];
         match budget {
             None if self.grader.kind().unbounded_policy().is_none() => {
-                return Err("unbounded dispatch requires a Codex or Pi grader".into());
+                return Err("unbounded dispatch requires a Codex, Antigravity or Pi grader".into());
             }
             None => args.push("--allow-unbounded".into()),
             Some(budget) => args.extend(["--max-budget-usd".into(), budget.cents().into()]),

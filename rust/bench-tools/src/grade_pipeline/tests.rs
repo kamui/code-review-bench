@@ -77,7 +77,7 @@ esac
 echo '{"spentUpperUsd":0.25,"complete":true,"result":'"$result"'}'"#,
     );
     let mut auth = json(
-        r#"{"approved":true,"round":"fixture","directory":".local/test","targets":["task"],"budgetCapUsd":10,"quotaStopPercent":90,"grader":{"model":"claude-opus-5-5","effort":"high"},"runtimes":{}}"#,
+        r#"{"approved":true,"round":"fixture","directory":".local/test","targets":["task"],"budgetCapUsd":10,"quotaStopPercent":90,"grader":{"model":"claude-opus-5-6","effort":"high"},"runtimes":{}}"#,
     );
     let mut parties = obj([]);
     for role in ["research", "recommender", "inspector", "assessor"] {
@@ -160,6 +160,55 @@ echo '{"spentUpperUsd":0.25,"complete":true,"result":'"$result"'}'"#,
 }
 
 #[test]
+fn neon_queue_preserves_quota_authorization_and_adjudication_budget() -> R<()> {
+    if !isolated("neon_queue_preserves_quota_authorization_and_adjudication_budget")? {
+        return Ok(());
+    }
+    let mut auth = fixture()?;
+    let dir = PathBuf::from(".local/test");
+    put(
+        &mut auth,
+        "grader",
+        obj([("model", s("gemini-4-neon")), ("effort", s("high"))]),
+    )?;
+    assert!(validate(&auth, &dir).is_err());
+    put(&mut auth, "budgetCapUsd", Value::Null)?;
+    put(&mut auth, "adjudicationBudgetCapUsd", int(1))?;
+    assert!(validate(&auth, &dir).is_err());
+    put(&mut auth, "budgetPolicy", s("antigravity-unbounded"))?;
+    validate(&auth, &dir)?;
+    let authorization = PathBuf::from("approved.json");
+    save(&authorization, &indented(&auth))?;
+    let tool = io(Path::new("tools").canonicalize())?;
+    let error = execute(
+        Command::Run {
+            dir: dir.clone(),
+            authorization,
+        },
+        tool.clone(),
+    )
+    .unwrap_err();
+    assert!(error.contains("exit status: 4"), "{error}");
+    let queue = read_json(&dir.join("initial/authorization.pipeline.json"))?;
+    assert_eq!(text(field(&queue, "grader")?, "model")?, "gemini-4-neon");
+    assert!(crate::regrade::authorized_cap(&queue)?.is_none());
+    let mut pipeline = Pipeline {
+        state: read_json(&dir.join("pipeline-state.json"))?,
+        dir,
+        auth,
+        executable: tool,
+    };
+    pipeline.queue("initial", false)?;
+    pipeline.queue("initial", false)?;
+    assert_eq!(
+        Usd::of(field(&pipeline.state, "gradingListPriceUsd")?)?,
+        Usd::ONE.times(2)
+    );
+    assert_eq!(pipeline.remaining()?, Usd::ONE);
+    Ok(())
+}
+
+#[test]
 fn unattended_pipeline() -> R<()> {
     if !isolated("unattended_pipeline")? {
         return Ok(());
@@ -173,6 +222,14 @@ fn unattended_pipeline() -> R<()> {
         ("budgetCapUsd", int(0)),
         ("quotaStopPercent", Value::Null),
         ("approved", Value::Bool(false)),
+        (
+            "grader",
+            obj([("model", s("claude-opus-5-5")), ("effort", s("high"))]),
+        ),
+        (
+            "grader",
+            obj([("model", s("claude-opus-5-6")), ("effort", s("medium"))]),
+        ),
     ] {
         let mut bad = auth.clone();
         put(&mut bad, name, value)?;

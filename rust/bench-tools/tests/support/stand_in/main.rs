@@ -29,6 +29,7 @@ fn main() {
     let argv: Vec<String> = env::args().skip(1).collect();
     let code = match executable.file_name().and_then(|name| name.to_str()) {
         Some("claude") => claude(&directory, &argv),
+        Some("agy") => antigravity(&argv),
         Some("codex") => codex(&directory, &argv),
         Some("cli.js") => pi(&directory, &argv),
         _ => match argv.first().map(String::as_str) {
@@ -860,4 +861,60 @@ impl Parser<'_> {
         self.at += 4;
         u32::from_str_radix(digits, 16).unwrap()
     }
+}
+
+fn antigravity(argv: &[String]) -> i32 {
+    match argv[0].as_str() {
+        "--version" => println!("9.9.9"),
+        "--help" => eprintln!(
+            "--effort (low|high) --agent --model --no-server --disable-slash-commands --input-format --output-format"
+        ),
+        "agent" => println!("grader"),
+        "mcp" => println!("NAME TYPE STATUS\ngrading stdio enabled"),
+        "--no-server" => {
+            assert_eq!(after(argv, "--agent"), "grader");
+            assert_eq!(after(argv, "--effort"), "high");
+            assert_eq!(after(argv, "--model"), "gemini-4-neon");
+            let home = PathBuf::from(variable("HOME"));
+            let cli = home.join(".gemini/antigravity-cli");
+            let token = cli.join("antigravity-oauth-token");
+            assert_eq!(read_text(&token), "test-token");
+            assert_eq!(mode(&token).render(), "384");
+            assert!(
+                !env::current_dir()
+                    .unwrap()
+                    .starts_with(home.parent().unwrap())
+            );
+            let config = home.join(".gemini/config");
+            let agent = read_text(&config.join("agents/grader.md"));
+            assert!(agent.contains("excludeDefaultComponents: true"));
+            let mcp = parse(&read_text(&config.join("mcp_config.json")));
+            let server = mcp.get("mcpServers").get("grading");
+            let args = server.get("args").strings();
+            let work = PathBuf::from(after(&args, "--work"));
+            let request = parse(&stdin());
+            let prompt = request.get("message").get("content").text();
+            assert_eq!(prompt, read_text(&work.join("prompt.md")));
+            let logs = cli.join("brain/session/.system_generated/logs");
+            fs::create_dir_all(&logs).unwrap();
+            write(
+                &logs.join("transcript_full.jsonl"),
+                &json_lines(&[
+                    object(vec![
+                        ("type", text("USER_INPUT")),
+                        ("content", text(prompt)),
+                    ]),
+                    parse(
+                        r#"{"type":"PLANNER_RESPONSE","step_index":1,"status":"DONE","model":"gemini-4-neon-high","input_tokens":100,"output_tokens":20,"cache_read_tokens":50,"tool_calls":[{"name":"mcp_grading_write_verdicts"}]}"#,
+                    ),
+                ]),
+            );
+            write(&work.join("verdicts.json"), "{}");
+            println!(
+                r#"{{"event":"result","result":{{"conversation_id":"session","status":"SUCCESS"}}}}"#
+            );
+        }
+        _ => return 1,
+    }
+    0
 }

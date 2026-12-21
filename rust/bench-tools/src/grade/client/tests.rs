@@ -212,6 +212,19 @@ fn invalid_credentials_are_refused_without_their_values() {
 }
 
 #[test]
+fn production_graders_have_current_prices() {
+    let checkout = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    for model in [OPUS_56, NEON] {
+        let rate = rate_for(&checkout, model)
+            .unwrap()
+            .expect("production grader price");
+        for field in ["input", "output", "cache_read"] {
+            assert!(price(&rate, field).unwrap() > 0.0);
+        }
+    }
+}
+
+#[test]
 fn the_latest_dated_rate_wins_and_codex_models_read_current_rates() {
     let scratch = Scratch::new("client-test-").expect("scratch");
     mkdir(&scratch.0.join("bench")).expect("bench");
@@ -319,7 +332,12 @@ fn a_help_without_an_effort_list_offers_nothing() {
 #[test]
 fn each_grader_model_maps_to_one_client() {
     for (model, kind, policy) in [
-        ("claude-opus-5-5", Kind::Claude, None),
+        ("claude-opus-5-6", Kind::Claude, None),
+        (
+            "gemini-4-neon",
+            Kind::Antigravity,
+            Some("antigravity-unbounded"),
+        ),
         ("gpt-6.1-sol", Kind::Codex, Some("codex-unbounded")),
         (
             "openrouter/z-ai/glm-5.3-flash",
@@ -578,4 +596,56 @@ fn pi_evidence_observes_the_model_openrouter_served() {
         json(get(&evidence, "models_observed").expect("models")),
         r#"["openrouter/z-ai/glm-5.3", "openrouter/z-ai/glm-5.3-flash"]"#
     );
+}
+
+#[test]
+fn neon_rejects_wrong_effort_model_tool_or_context_and_missing_usage() {
+    let scratch = Scratch::new("neon-grading-test-").unwrap();
+    let work = &scratch.0;
+    let logs = work.join("home/.gemini/antigravity-cli/brain/session/.system_generated/logs");
+    mkdir(&logs).unwrap();
+    write(
+        &work.join("stdout.jsonl"),
+        r#"{"event":"result","result":{"conversation_id":"session","status":"SUCCESS"}}"#,
+    )
+    .unwrap();
+    let rate = parse(br#"{"input":3,"output":15,"cache_read":0.15}"#).unwrap();
+    let transcript = r#"{"type":"USER_INPUT","content":"<USER_REQUEST>grade</USER_REQUEST>"}
+{"type":"PLANNER_RESPONSE","status":"DONE","step_index":1,"model":"gemini-4-neon-high","input_tokens":100,"output_tokens":20,"tool_calls":[{"name":"mcp_grading_write_verdicts"},{"name":"mcp_grading_validate"}]}"#;
+    let check = |session: &str| {
+        write(&logs.join("transcript_full.jsonl"), session).unwrap();
+        antigravity::evidence(work, &rate, "grade")
+    };
+    assert!(
+        !get(&check(transcript).unwrap(), "audit_violations")
+            .unwrap()
+            .truthy()
+    );
+    for (original, changed) in [
+        ("neon-high", "neon-medium"),
+        ("neon-high", "carbon-high"),
+        ("mcp_grading_validate", "run_command"),
+        ("mcp_grading_validate", "invoke_subagent"),
+        (
+            "<USER_REQUEST>",
+            "<user_rules>ambient</user_rules><USER_REQUEST>",
+        ),
+    ] {
+        let evidence = check(&transcript.replace(original, changed)).unwrap();
+        assert!(
+            get(&evidence, "audit_violations").unwrap().truthy(),
+            "{changed}"
+        );
+        let usage = get(&evidence, "usage").unwrap();
+        assert!(matches!(get(usage, "high"), Some(Value::Null)));
+        if changed == "carbon-high" {
+            assert!(matches!(get(usage, "priced_total_usd"), Some(Value::Null)));
+            assert!(matches!(
+                get(get(usage, "total").unwrap(), "cost"),
+                Some(Value::Null)
+            ));
+        }
+    }
+    assert!(check(&transcript.replace("input_tokens", "unknown")).is_err());
+    assert!(check(&transcript.replace(">grade<", ">other<")).is_err());
 }
