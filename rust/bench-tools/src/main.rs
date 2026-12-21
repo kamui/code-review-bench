@@ -1593,7 +1593,7 @@ struct GradeClient {
     model: String,
     #[arg(long, required = true, allow_negative_numbers = true)]
     expected_cli_version: String,
-    /// Explicitly authorize a Codex or Pi grader, which has no per-session dollar limit.
+    /// Explicitly authorize a Codex, Antigravity or Pi grader, which has no per-session dollar limit.
     #[arg(long)]
     allow_unbounded: bool,
 }
@@ -2237,6 +2237,8 @@ enum GradingCommand {
     },
     /// Run the installed Claude client against a local fake API that calls each grading tool, without a model call.
     ProbeClaude,
+    /// Check the isolated Antigravity agent, MCP registration and grading tools without a model call.
+    ProbeAntigravity,
     /// Run the installed Codex client against a local fake API that calls each grading tool, without a model call.
     #[command(infer_long_args = true)]
     ProbeCodex {
@@ -6432,6 +6434,11 @@ fn main() -> ExitCode {
         Cli::Grading(GradingCommand::CheckHost) => grading_probe(
             "grading host check failed",
             bench_tools::grading_tools::check_host(),
+        ),
+        Cli::Grading(GradingCommand::ProbeAntigravity) => grading_probe(
+            "Antigravity grading compatibility probe failed",
+            review_isolation::own_executable()
+                .and_then(|own| grade::client::antigravity::probe(&own)),
         ),
         Cli::Grading(GradingCommand::ProbeClaude) => grading_probe(
             "client enforcement probe failed",

@@ -583,6 +583,11 @@ fn attempt_files(attempt: &PyPath) -> Result<Vec<PyPath>> {
         }
     }
     rglob_suffix(&work.join(b"home/.codex/sessions"), b".jsonl", &mut files);
+    rglob_suffix(
+        &work.join(b"home/.gemini/antigravity-cli/brain"),
+        b"transcript_full.jsonl",
+        &mut files,
+    );
     let config = work.join(b"home/.codex/config.toml");
     if config.is_file() {
         files.push(config);

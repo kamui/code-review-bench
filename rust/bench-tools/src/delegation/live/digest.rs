@@ -57,8 +57,13 @@ pub fn render_digest(
             *vetoes.entry(text(row, "type")?).or_insert(0usize) += 1;
         }
     }
+    let quota = optional(activity, "gradingListPriceUsd")
+        .map(crate::regrade::Usd::of)
+        .transpose()?
+        .map(|price| format!(" Gemini subscription usage at list price ${price}."))
+        .unwrap_or_default();
     let mut report = format!(
-        "# Provisional grading digest for {}\n\n{} batches, upper spend ${}.\n\n## Circuit breaker\n",
+        "# Provisional grading digest for {}\n\n{} batches, upper spend ${}.{quota}\n\n## Circuit breaker\n",
         round,
         field(activity, "batches")?
             .py_str()

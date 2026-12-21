@@ -3273,14 +3273,14 @@ pub(crate) mod antigravity {
         Ok(records)
     }
 
-    pub(super) struct StreamSummary {
+    pub(crate) struct StreamSummary {
         pub root_id: Option<String>,
         pub init: Value,
         pub result: Value,
         pub subagent_ids: BTreeSet<String>,
     }
 
-    pub(super) fn parse_stdout(stdout: &Path) -> R<StreamSummary> {
+    pub(crate) fn parse_stdout(stdout: &Path) -> R<StreamSummary> {
         let mut root_id = None;
         let mut init = Value::Object(Object::default());
         let mut result = Value::Object(Object::default());
@@ -3352,7 +3352,7 @@ pub(crate) mod antigravity {
         })
     }
 
-    pub(super) struct Transcripts {
+    pub(crate) struct Transcripts {
         pub root_id: String,
         pub paths: Vec<PathBuf>,
         pub contexts: Vec<Value>,
@@ -3386,7 +3386,7 @@ pub(crate) mod antigravity {
     }
 
     /// Check the root and subagent `transcript_full.jsonl` lineage, prompt identity, models and efforts.
-    pub(super) fn load_transcripts(
+    pub(crate) fn load_transcripts(
         home: &Path,
         stream: &StreamSummary,
         prompt: &str,
@@ -3576,7 +3576,7 @@ pub(crate) mod antigravity {
         })
     }
 
-    pub(super) fn policy_violations(
+    pub(crate) fn policy_violations(
         observed: &Transcripts,
         stream: &StreamSummary,
         model: &str,

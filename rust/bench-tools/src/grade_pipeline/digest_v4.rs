@@ -242,7 +242,7 @@ impl Pipeline {
                 field(&self.state, "spentUpperUsd")?.clone(),
             ),
         ]);
-        for key in ["unregistered", "auditDeferred"] {
+        for key in ["unregistered", "auditDeferred", "gradingListPriceUsd"] {
             if let Some(value) = optional(&self.state, key) {
                 put(&mut activity, key, value.clone())?;
             }

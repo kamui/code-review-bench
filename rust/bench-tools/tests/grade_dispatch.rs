@@ -1704,3 +1704,45 @@ fn another_model_fails_the_pi_dispatch() {
             .contains("Pi grader did not run the pinned model alone")
     );
 }
+
+#[test]
+fn neon_requires_explicit_subscription_authorization() {
+    refused(
+        "neon-cap",
+        |_| {},
+        "gemini-4-neon",
+        Some("5"),
+        "Antigravity cannot enforce --max-budget-usd",
+    );
+    refused(
+        "neon-policy",
+        |_| {},
+        "gemini-4-neon",
+        None,
+        "Antigravity grading requires --allow-unbounded",
+    );
+}
+
+#[test]
+#[ignore = "needs bubblewrap, git and ripgrep"]
+fn neon_runs_isolated_and_prices_google_quota() {
+    let bench = bench("neon");
+    stand_in::install(&bench.bin, "agy");
+    let token = ".gemini/antigravity-cli/antigravity-oauth-token";
+    let source = bench.home.join(token);
+    fs::create_dir_all(source.parent().unwrap()).unwrap();
+    fs::write(&source, "test-token").unwrap();
+    let mut args = bench.dispatch_argv("gemini-4-neon", None);
+    args.push("--allow-unbounded");
+    let done = bench.command(&args, &[]);
+    assert_eq!(done.status.code(), Some(0), "{}", output_text(&done));
+    assert!(!bench.work.join("home").join(token).exists());
+    assert_eq!(fs::read_to_string(source).unwrap(), "test-token");
+    let record = bench.record();
+    assert_eq!(str_of(&record, "budget_policy"), "antigravity-unbounded");
+    assert_eq!(str_of(&record, "session_id"), "session");
+    assert_eq!(str_of(&record, "effort"), "high");
+    let usage = get(&record, "usage");
+    assert_eq!(str_of(usage, "billing"), "list-price-equivalent");
+    assert!((number(get(usage, "high")) - 0.0006075).abs() < 1e-12);
+}
