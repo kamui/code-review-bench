@@ -1113,3 +1113,72 @@ fn label_changes_refresh_the_decision_queue_before_the_next_publication() -> R<(
 }
 
 mod veto;
+
+#[test]
+fn resume_with_evidence_for_a_blind_duplicate() -> R<()> {
+    if !isolated("resume_with_evidence_for_a_blind_duplicate")? {
+        return Ok(());
+    }
+    let mut auth = fixture()?;
+    script(
+        "adapter",
+        r#"case "$1" in
+research) reply='{"case":"A retry drops an update.","decision_evidence":{"no_pair":"One lost update."},"summary":{"kind":"candidate","group":"N1","recommendation":"unproven"},"dossier":"Read the counter."}';;
+inspector) reply='{"outcome":"duplicate","same_fault_as":"GT-1"}';;
+*) reply='{"outcome":"unproven"}';;
+esac
+echo '{"complete":true,"spentUpperUsd":0.25,"result":'"$reply"'}'"#,
+    );
+    for role in ["research", "recommender", "inspector", "assessor"] {
+        let parties = members(&mut auth)?.get_mut("parties").unwrap();
+        put(
+            members(parties)?.get_mut(role).unwrap(),
+            "executor",
+            pin(Path::new("adapter"))?,
+        )?;
+    }
+    let mut pipeline = Pipeline {
+        dir: ".local/test".into(),
+        executable: io(Path::new("tools").canonicalize())?,
+        auth,
+        state: json(r#"{"spentUpperUsd":0,"batches":0}"#),
+    };
+    let run = |p: &mut Pipeline| {
+        p.prepare_case(
+            adjudicate::Case {
+                name: "retry".into(),
+                kind: "candidate",
+                target: "task",
+                filing: obj([("subject", s("retry"))]),
+                facts: s("Dropped update"),
+            },
+            &BTreeSet::new(),
+        )
+    };
+    assert!(
+        run(&mut pipeline)
+            .unwrap_err()
+            .contains("missing comparison with GT-1")
+    );
+    let folder = Path::new("docs/research/fixture/cases/retry");
+    let original = pin(&folder.join("case.md"))?;
+    let check = r#"{"answer":"yes","checked":"Read both branches","fact":"Same lost update","source":"counter:9"}"#;
+    let evidence = format!(
+        r#"{{"comparisons":[{{"finding":"Dropped retry","other_finding":"GT-1","causal_identity":{check},"invariant_identity":{check},"independent_fixability":{check}}}]}}"#
+    );
+    save(
+        &folder.join("supplement.json"),
+        &format!(
+            r#"{{"case":"The retry loses the update described by GT-1.","written_by":"preparer","decision_evidence":{evidence}}}"#
+        ),
+    )?;
+    let before = read_json(&run(&mut pipeline)?)?;
+    let owner_case = field(&before, "case")?;
+    assert!(field(owner_case, "first_answers_read")?.py_eq(&original));
+    assert!(
+        read(&checked(Path::new("."), owner_case)?)?.contains("Compare Dropped retry with GT-1")
+    );
+    assert_eq!(text(&list(&before, "answers")?[1], "outcome")?, "duplicate");
+    assert_eq!(Usd::of(field(&pipeline.state, "spentUpperUsd")?)?, Usd::ONE);
+    Ok(())
+}

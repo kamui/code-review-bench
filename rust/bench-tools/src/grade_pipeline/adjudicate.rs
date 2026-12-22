@@ -304,9 +304,33 @@ impl Pipeline {
             )?;
         }
         let repo = crate::ruling::Repo::new(b".");
-        let refuted = crate::ruling::evidence::recorded_refutation(&repo, &record)
-            .map_err(|err| format!("{err:?}"))??;
-        crate::ruling::evidence::requirements(&record, refuted)?;
+        if let Err(missing) = crate::ruling::evidence::check_requirements(&repo, &record) {
+            let supplement = folder.join("supplement.json");
+            if !supplement.exists() {
+                return Err(format!(
+                    "{name}: {missing}. Save the neutral case, written_by and complete decision_evidence in {}, then resume with the saved first answers.",
+                    shown(&supplement)
+                ));
+            }
+            let update = read_json(&supplement)?;
+            let updated = field(&update, "decision_evidence")?;
+            let block = crate::ruling::evidence::render(updated)?;
+            let content = format!("{}\n\n{block}", text(&update, "case")?);
+            exposed(&content, known)?;
+            put(&mut record, "decision_evidence", updated.clone())?;
+            crate::ruling::evidence::check_requirements(&repo, &record)?;
+            let owner_case = folder.join("supplemented-case.md");
+            let author = text(&update, "written_by")?;
+            if author.trim().is_empty() {
+                return Err("supplement needs written_by".into());
+            }
+            once(&owner_case, &content)?;
+            let mut case_pin = pin(&owner_case)?;
+            put(&mut case_pin, "first_answers_read", pin(&case_file)?)?;
+            put(&mut case_pin, "written_by", s(author))?;
+            put(&mut case_pin, "precedents", pin(&sheet)?)?;
+            put(&mut record, "case", case_pin)?;
+        }
         once(&path, &indented(&record))?;
         Ok(path)
     }

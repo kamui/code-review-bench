@@ -1429,7 +1429,10 @@ fn a_vetoed_v4_reconciliation_needs_the_exact_owner_review() {
 #[test]
 fn blind_audit_card_shows_the_disputed_claims_evidence() {
     let root = fixture("blind-evidence");
-    let n = calls()[0];
+    let n = calls()
+        .into_iter()
+        .find(|n| unit(*n).ends_with("#c2"))
+        .unwrap();
     let before = before_path(n);
     let evidence = json(
         r#"{"no_pair":"The question concerns one assertion about registration.","refutation":{"premise":"Nothing registered","checked":"Read the completion log","fact":"Registration started","source":"log:12","unknown":"Whether registration completed"}}"#,

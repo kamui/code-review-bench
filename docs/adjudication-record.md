@@ -55,7 +55,7 @@ When a saved before-record normalized declared confidence for eligibility, keep 
 | `group` | The one thing decided. For a new candidate it is one candidate of the dossier. |
 | `reconstructed` | `false` when the file was written before the question. `true` when it was built afterwards from saved files. |
 | `dossier` | The directory the facts come from, or null. A new candidate needs one that passes `bench-tools ruling dossier`. |
-| `case` | The neutral file every blind party read: `path`, `sha256`, `written_by` (the model that wrote it) and `precedents`. The user is shown at least what this file holds. `precedents` pins the sheet of the user's earlier rulings that was given with the case, or is null when none was given. |
+| `case` | The neutral file every blind party read: `path`, `sha256`, `written_by` (the model that wrote it) and `precedents`. If evidence is supplemented after the first answers, `case` pins the complete neutral case for the owner and `case.first_answers_read` pins the original file the parties saw. `precedents` pins the sheet of the user's earlier rulings that was given with the case, or is null when none was given. |
 | `rule` | The rule text the answers applied, by `path` and `sha256`. |
 | `clauses` | The table that says which rulings each rule was written from, or null for a decision type that has no such table. |
 | `rulings` | The ruling index, which gives each ruling one name. |
