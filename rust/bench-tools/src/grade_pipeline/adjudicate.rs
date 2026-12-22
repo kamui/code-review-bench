@@ -153,24 +153,45 @@ impl Pipeline {
             ("target", s(case.target)),
             ("decision_type", s(case.kind)),
             ("facts", case.facts),
+            (
+                "evidence_instructions",
+                s(read(Path::new("docs/decision-evidence.md"))?),
+            ),
         ]));
         exposed(&packet, known)?;
         let research = if case.kind == "band" {
-            obj([(
-                "case",
-                field(&case.filing, "card")
-                    .and_then(|p| checked(Path::new("."), p))
-                    .and_then(|path| read_json(&path))
-                    .and_then(|card| {
-                        crate::delegation::card_text(&card)
-                            .map(|lines| s(lines.join("\n\n")))
-                            .map_err(|_| "invalid impact card".to_owned())
-                    })?,
-            )])
+            obj([
+                (
+                    "decision_evidence",
+                    obj([(
+                        "no_pair",
+                        s(format!(
+                            "This impact decision rates the one accepted problem {}.",
+                            text(&case.filing, "subject")?
+                        )),
+                    )]),
+                ),
+                (
+                    "case",
+                    field(&case.filing, "card")
+                        .and_then(|p| checked(Path::new("."), p))
+                        .and_then(|path| read_json(&path))
+                        .and_then(|card| {
+                            crate::delegation::card_text(&card)
+                                .map(|lines| s(lines.join("\n\n")))
+                                .map_err(|_| "invalid impact card".to_owned())
+                        })?,
+                ),
+            ])
         } else {
             self.session(name, "research", &packet)?
         };
-        let neutral = text(&research, "case")?;
+        let evidence = field(&research, "decision_evidence")?;
+        let neutral = format!(
+            "{}\n\n{}",
+            text(&research, "case")?,
+            crate::ruling::evidence::render(evidence)?
+        );
         let case_file = folder.join("case.md");
         let prompt = format!(
             "{}\n\n{}\n\n{}\n\n{neutral}",
@@ -179,7 +200,7 @@ impl Pipeline {
             read(&sheet)?
         );
         exposed(&prompt, known)?;
-        once(&case_file, neutral)?;
+        once(&case_file, &neutral)?;
         let mut dossier = Value::Null;
         let mut group = field(
             &case.filing,
@@ -238,7 +259,7 @@ impl Pipeline {
             &mut case_pin,
             "written_by",
             if case.kind == "band" {
-                s("bench-tools, verbatim impact card")
+                s("bench-tools, impact card and decision evidence")
             } else {
                 s(text(
                     field(field(&self.auth, "parties")?, "research")?,
@@ -249,6 +270,7 @@ impl Pipeline {
         put(&mut case_pin, "precedents", pin(&sheet)?)?;
         let mut record = obj([
             ("contract", int(2)),
+            ("decision_evidence", evidence.clone()),
             ("ruling", s(name)),
             ("decision_type", s(case.kind)),
             ("target", s(case.target)),
@@ -281,6 +303,10 @@ impl Pipeline {
                 ]),
             )?;
         }
+        let repo = crate::ruling::Repo::new(b".");
+        let refuted = crate::ruling::evidence::recorded_refutation(&repo, &record)
+            .map_err(|err| format!("{err:?}"))??;
+        crate::ruling::evidence::requirements(&record, refuted)?;
         once(&path, &indented(&record))?;
         Ok(path)
     }

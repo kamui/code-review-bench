@@ -3,6 +3,7 @@
 //! writes only the new sheet its command names.
 
 pub mod dossier;
+pub mod evidence;
 pub mod record;
 pub mod replay;
 pub mod summary;

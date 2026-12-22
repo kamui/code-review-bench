@@ -9,6 +9,10 @@ fn json(raw: &str) -> Value {
     crate::pyjson::loads(raw, crate::pyjson::Duplicates::Refuse).unwrap()
 }
 fn fixture() -> R<Value> {
+    save(
+        Path::new("docs/decision-evidence.md"),
+        "evidence instructions",
+    )?;
     script(
         "bun",
         r#"echo "$*" >> calls
@@ -63,7 +67,7 @@ test -f clean-context.json
 test ! -e .git
 input=$(cat)
 case "$1" in
-research) result='{"case":"neutral text","dossier":"saved evidence","summary":{"kind":"candidate","group":"N1","recommendation":"refuted"}}';;
+research) result='{"case":"neutral text","decision_evidence":{"no_pair":"Only the reported exit status is at issue.","refutation":{"premise":"The process failed","checked":"Ran the given command","fact":"It exited zero","source":"run.log","contradiction":"the reported exit status differs"}},"dossier":"saved evidence","summary":{"kind":"candidate","group":"N1","recommendation":"refuted"}}';;
 *) test "$input" = "instructions
 
 instructions
@@ -71,7 +75,12 @@ instructions
 earlier rulings
 
 
-neutral text"
+neutral text
+
+No pair: Only the reported exit status is at issue.
+What checked fact rules out this exact claim in the situation the reviewer describes?
+Claim requires: The process failed. Checked: Ran the given command. Established: It exited zero. Source: run.log.
+These cannot both hold because the reported exit status differs"
 result='{"outcome":"refuted","reason":"the test contradicts the claim"}';;
 esac
 echo '{"spentUpperUsd":0.25,"complete":true,"result":'"$result"'}'"#,
@@ -155,7 +164,10 @@ echo '{"spentUpperUsd":0.25,"complete":true,"result":'"$result"'}'"#,
             ("policy", pin(Path::new(POLICY))?),
         ])),
     )?;
-    save(Path::new("docs/research/fixture/rulings/round.json"), "{}")?;
+    save(
+        Path::new("docs/research/fixture/rulings/round.json"),
+        r#"{"opened":"2026-12-12"}"#,
+    )?;
     Ok(auth)
 }
 

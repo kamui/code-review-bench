@@ -807,6 +807,8 @@ struct ImportBenchmarkArgs {
 
 #[derive(Subcommand)]
 enum RulingCommand {
+    /// Render decision_evidence JSON for inclusion in a neutral case.
+    Evidence { file: OsString },
     /// Check a before-record, and its after-record when given, and say why the ruling stays with the user.
     #[command(infer_long_args = true)]
     Check {
@@ -5585,6 +5587,22 @@ fn run_ruling_dossier(directory: &OsStr) -> Result<ExitCode, ExitCode> {
 
 fn run_ruling(command: RulingCommand, arguments: &[OsString]) -> Result<ExitCode, ExitCode> {
     match command {
+        RulingCommand::Evidence { file } => {
+            let repo = ruling::Repo::new(b".");
+            let evidence = repo
+                .load(&PyPath::new(pytext::os_bytes(&file)))
+                .map_err(|e| ruling_failed(&e))?;
+            match ruling::evidence::render(&evidence) {
+                Ok(block) => {
+                    write_stdout(format!("{block}\n").as_bytes())?;
+                    Ok(ExitCode::SUCCESS)
+                }
+                Err(error) => {
+                    eprintln!("{error}");
+                    Ok(ExitCode::FAILURE)
+                }
+            }
+        }
         RulingCommand::Check {
             before,
             after,
