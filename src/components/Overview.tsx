@@ -12,7 +12,7 @@ import type { Configuration } from '../lib/data'
 import { labelSegments, overviewFirstDirection, overviewOrder } from '../lib/scoring'
 import type { LabelSegment, Measure, OverviewColumn, Scorecard } from '../lib/scoring'
 import type { PublishedGroups } from './Chart'
-import { axisLabels, Chart, EmptySelection, Mark, seriesColor, SetupName, setupParts } from './Chart'
+import { Chart, EmptySelection, Mark, seriesColor, SetupName, setupParts } from './Chart'
 import { segmentLabels, trueSegments } from './ClaimLabels'
 import { VendorMark } from './VendorMark'
 import { costScaleNote, costText, Glossed, GuideItem, KeyTerms, Notes, notesFor, PeerBadge, Value } from './Reading'
@@ -67,6 +67,7 @@ export function Overview({ published, onRestore, summaries, detection, axis, mat
   summaries: Summary[]; detection: DetectionView; axis: ChartAxis; matching: { included: number; excluded: number }; basis: Basis; onSelect: (id: string) => void; onTable?: (tab: ScorecardTab) => void
 }) {
   const [tipState, setTip] = useState<Tip | null>(null)
+  const [showMinimums, setShowMinimums] = useState(false)
   const [focus, setFocus] = useState<string | null>(null)
   const [pinned, setPinned] = useState<string | null>(null)
   const [opened, setOpened] = useState<Column[]>([])
@@ -90,7 +91,12 @@ export function Overview({ published, onRestore, summaries, detection, axis, mat
   const costs = summaries.flatMap(summary => summary.card.cost.perTrial.kind === 'unavailable' ? [] : [summary.card.cost.perTrial.value])
   const plottedCosts = summaries.filter(summary => summary.detection !== null && summary.cost !== null)
   const minimums = plottedCosts.filter(summary => summary.card.cost.perTrial.kind === 'atLeast').length
-  const costNote = minimums > 0 && <span className="cost-caveat">{plottedCosts.length === 1 ? 'Actual cost' : `${minimums} of ${plottedCosts.length} costs`} may be higher than shown.</span>
+  const canHighlight = minimums > 0 && minimums < plottedCosts.length
+  const costNote = minimums > 0 && <span className="cost-caveat">
+    {plottedCosts.length === 1 ? 'Actual cost' : `${minimums} of ${plottedCosts.length} costs`} may be higher.{' '}
+    {canHighlight && <button type="button" className="text-button" aria-pressed={showMinimums}
+      aria-label={showMinimums ? 'Clear highlight of minimum costs' : 'Show which costs are minimums'} onClick={() => setShowMinimums(!showMinimums)}>{showMinimums ? 'Clear highlight' : 'Show which'}</button>}
+  </span>
   const costScale = logScale(costs.length ? costs : [0.1, 1])
   const times = summaries.flatMap(summary => { const time = measured(summary.card.time.summary); return time ? [time.q1, time.q3] : [] })
   const time = timeScale(times)
@@ -161,17 +167,16 @@ export function Overview({ published, onRestore, summaries, detection, axis, mat
     <div className="measure-grid">
       <section className="measure-card lead-card" data-paired={sideBySide || undefined} data-lead aria-labelledby="measure-lead">
         <header className="measure-head">
-          <h3 id="measure-lead" tabIndex={-1}>{!sideBySide && 'Cost vs '}{foundLabels[detection.band]}</h3>
-          {sideBySide && comparison}
-          <p className="lead-about">{scope}
-            {!sideBySide && costNote && <span className="lead-note">{costNote}</span>}
-          </p>
-          {sideBySide && <>
-            <div className="panel-title"><h4>Cost per trial</h4>{costNote && <p>{costNote}</p>}</div>
-            <div className="panel-title"><h4>{second === 'doubt' ? 'Reviews affected' : axisLabels[second]}</h4>{reviewShare}</div>
-          </>}
+          <div>
+            <h3 id="measure-lead" tabIndex={-1}>Cost vs {foundLabels[detection.band]}</h3>
+            <p className="lead-about">{scope}{costNote && <span className="lead-note">{costNote}</span>}</p>
+          </div>
+          {sideBySide && <div className="panel-title">
+            <div className="panel-measure"><h3>{second === 'doubt' ? 'Reviews affected' : secondLabel} vs {foundLabels[detection.band]}</h3>{comparison}</div>
+            {reviewShare}
+          </div>}
         </header>
-        <Chart key={grouping} published={published} grouping={grouping} sharedKey={wide === false || sideBySide} summaries={summaries} detection={detection} matching={matching} axis="cost" beside={second} paired={sideBySide} view="tradeoff"
+        <Chart key={grouping} highlightMinimums={canHighlight && showMinimums} published={published} grouping={grouping} sharedKey={wide === false || sideBySide} summaries={summaries} detection={detection} matching={matching} axis="cost" beside={second} paired={sideBySide} view="tradeoff"
           comparison={!sideBySide && <header className="comparison-head"><div><h3>{secondLabel} vs {foundLabels[detection.band]}</h3>{reviewShare}</div>{comparison}</header>} height={chartHeight} onSelect={onSelect} linked={{ id: active, point: setFocus, pin }}
           guide={<><GuideItem label="Terms"><KeyTerms terms={['Review setup', 'Known problem', 'Impact band', 'Problems or PRs weighted equally', 'Refuted or unproven', 'Admitted review']} /></GuideItem>
             <GuideItem label="Comparison">{basis.known} known problems across the shared PRs.{basis.awaiting > 0 && ` ${basis.awaiting} pending candidate${basis.awaiting === 1 ? '' : 's'}.`}</GuideItem>
