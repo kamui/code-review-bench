@@ -295,7 +295,7 @@ export function Dashboard({ dataset: recorded, page, search, onSearch, now = new
           </div>
           <div className="chart-main">
             {(view !== 'overview' || activeFilters.length > 0) && <div className="chart-context">
-              {view !== 'overview' && <span className="basis-chip"><Glossed text={`${detectionLabel(detection)} · ${plural(shared.length, 'PR')} · ${coverage.bands[band]} of ${coverage.bands.all} known problems in this band${candidateCount > 0 ? ` · ${candidateCount} awaiting a ruling` : ''}`} /></span>}
+              {view !== 'overview' && <span className="basis-chip"><Glossed text={`${detectionLabel(detection)} · ${plural(shared.length, 'PR')} · ${coverage.bands[band]} of ${coverage.bands.all} known problems in this band${candidateCount > 0 ? ` · ${plural(candidateCount, 'pending candidate')}` : ''}`} /></span>}
               {activeFilters.map(item => <button type="button" key={item.label} className="filter-chip" onClick={item.clear} aria-label={`Remove filter ${item.label}`}>{item.label}<X size={12} aria-hidden="true" /></button>)}
               {activeFilters.length > 0 && <Link className="filter-link" to="/tasks">Edit filters</Link>}
             </div>}

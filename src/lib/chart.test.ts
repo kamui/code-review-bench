@@ -34,6 +34,13 @@ describe('pareto frontier', () => {
 })
 
 describe('label placement', () => {
+  test('keeps leader lines clear of labels placed in a previous pass', () => {
+    const bounds = { left: 0, top: 0, right: 200, bottom: 100 }
+    const previous = placeLabels([{ id: 'a', x: 45, y: 40, width: 80, height: 12 }], [], bounds)
+    const [label] = placeLabels([{ id: 'b', x: 100, y: 80, width: 160, height: 12 }], [], bounds, [60, 20], previous)
+    expect(label?.y).toBe(58)
+  })
+
   test('never overlaps marks or other labels and drops labels with no free position', () => {
     const bounds = { left: 0, top: 0, right: 200, bottom: 100 }
     const marks = [{ left: 44, top: 44, right: 56, bottom: 56 }, { left: 52, top: 44, right: 64, bottom: 56 }]

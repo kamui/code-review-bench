@@ -83,8 +83,8 @@ export type LabelPlacement = { id: string; x: number; y: number; anchor: 'start'
 export const overlaps = (a: Box, b: Box) => a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom
 
 /** Greedy placement in request order; a label that fits nowhere is left to the tooltip rather than drawn over data. */
-export function placeLabels(requests: LabelRequest[], obstacles: Box[], bounds: Box, distances = [12, 24, 40, 58, 76]): LabelPlacement[] {
-  const taken = [...obstacles]
+export function placeLabels(requests: LabelRequest[], obstacles: Box[], bounds: Box, distances = [12, 24, 40, 58, 76], previous: LabelPlacement[] = []): LabelPlacement[] {
+  const labels = previous.map(label => label.box)
   const placed: LabelPlacement[] = []
   for (const request of requests) {
     const found = distances.flatMap(distance => {
@@ -99,9 +99,13 @@ export function placeLabels(requests: LabelRequest[], obstacles: Box[], bounds: 
         const box = { left: left - 2, top: y - request.height / 2 - 1, right: left + request.width + 2, bottom: y + request.height / 2 + 1 }
         return { id: request.id, x, y, anchor, box, leader: distance > 12 }
       })
-    }).find(candidate => candidate.box.left >= bounds.left && candidate.box.right <= bounds.right &&
-      candidate.box.top >= bounds.top && candidate.box.bottom <= bounds.bottom && !taken.some(box => overlaps(box, candidate.box)))
-    if (found) { placed.push(found); taken.push(found.box) }
+    }).find(({ box, leader, x, y }) => {
+      if (box.left < bounds.left || box.right > bounds.right || box.top < bounds.top || box.bottom > bounds.bottom) return false
+      if (obstacles.some(other => overlaps(other, box))) return false
+      const route = { left: Math.min(request.x, x), right: Math.max(request.x, x), top: Math.min(request.y, y), bottom: Math.max(request.y, y) }
+      return !labels.some(other => overlaps(other, box) || (leader && overlaps(other, route)))
+    })
+    if (found) { placed.push(found); labels.push(found.box) }
   }
   return placed
 }
