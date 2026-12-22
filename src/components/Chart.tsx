@@ -3,7 +3,7 @@ import type { CSSProperties, DOMAttributes, FocusEvent, MouseEvent, ReactNode } 
 import { Modal } from '@mantine/core'
 import { useElementSize } from '@mantine/hooks'
 import { ArrowDown, ArrowUp, ArrowUpLeft, ChevronDown, ChevronRight, X } from 'lucide-react'
-import { groupPaths, logScale, overlaps, paretoFrontier, placeLabels, position, sideTip, sqrtScale, ticks, tipPlace } from '../lib/chart'
+import { groupPaths, spacedTicks, logScale, overlaps, paretoFrontier, placeLabels, position, sideTip, sqrtScale, ticks, tipPlace } from '../lib/chart'
 import type { Scale, TipPlace } from '../lib/chart'
 import { compact, detectionLabel, duration, lowerFirst, money, percent, reasonCounts, share } from '../lib/metrics'
 import type { Axis, DetectionView, Summary } from '../lib/metrics'
@@ -174,6 +174,7 @@ export function Chart({ summaries, detection, matching, axis, beside, view, onSe
   const keyFor = (axes: Axis[]) => {
     if (!tops.size) return null
     const bounds = panels.filter(panel => axes.includes(panel.on) && panel.points.some(point => point.bounded))
+    const boundNote = bounds.length > 0 && <p className="bound-note">≥ means actual {bounds.map(({ on }) => on === 'cost' ? 'cost' : 'token use').join(' or ')} may be higher.</p>
     const valuesFor = (point: Point) => axes.map(on => {
       const metric = metricOf(point.summary, on)
       const reason = metric === null ? point.summary.reasons[on] ?? undefined : undefined
@@ -189,7 +190,8 @@ export function Chart({ summaries, detection, matching, axis, beside, view, onSe
         <span>Each dot is a setup. Each {grouping} lists its highest detection first.</span>
         {sharedKey && !paired && <a href="#measure-lead" aria-label="Back to cost chart">Cost chart<ArrowUp size={14} aria-hidden="true" /></a>}
       </div>
-      <div className="key-heading"><span>{byModel ? 'Model' : 'Method'}</span>{sharedKey && <span className="key-secondary">{byModel ? 'Method' : 'Model'}</span>}<span>Found</span>
+      {sharedKey && boundNote}
+      <div className="key-heading"><span>{tops.size} {grouping}{tops.size !== 1 && 's'}</span>{sharedKey && <span className="key-secondary">{byModel ? 'Method' : 'Model'}</span>}<span>Found</span>
         {axes.map(on => <span key={on} title={axisLabels[on]}>{on === 'doubt' ? 'Reviews affected' : paired ? shortAxis[on] : lowValueHeads[on]}</span>)}</div>
       {[...tops].map(([group, top]) => {
         const { configuration } = top.summary
@@ -221,7 +223,7 @@ export function Chart({ summaries, detection, matching, axis, beside, view, onSe
           })}
         </Fragment>
       })}
-      {bounds.length > 0 && <p className="bound-note">≥ means actual {bounds.map(({ on }) => on === 'cost' ? 'cost' : 'token use').join(' or ')} may be higher.</p>}
+      {!sharedKey && boundNote}
     </aside>
   }
   return <div className="plot-shell" onMouseLeave={() => setHovered(null)}>
@@ -428,7 +430,7 @@ function Scatter({ grouping, points, found, dimensions, axis, scale, spotlight, 
   const lifted = markedPoint && markedRequest && width && !spotlight && !placed.some(label => label.id === marked)
     ? placeLabels([markedRequest], marks, bounds, [12, 24])[0] ?? placeLabels([markedRequest], [], bounds, [12])[0] : undefined
   const labels = lifted ? [lifted, ...placed.filter(label => label.id !== marked && !overlaps(label.box, lifted.box))] : placed
-  const xTicks = ticks(scale)
+  const xTicks = width ? spacedTicks(ticks(scale), px, tick => textWidth(tickLabel(axis, tick))) : []
   return <div ref={ref} className="tradeoff">
     {width > 0 && <svg width={width} height={height} role="group" aria-label={`Plot of ${dimensions}. Lines connect tested setups for each ${grouping}${scale.kind === 'sqrt' ? ' on highlight' : ''}.`}>
       <defs><linearGradient id={corner} x1="0" y1="0" x2="1" y2="1">

@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test'
-import { groupPaths, linearScale, logScale, paretoFrontier, placeLabels, position, sideTip, ticks, tipPlace } from './chart'
+import { groupPaths, linearScale, logScale, paretoFrontier, placeLabels, position, sideTip, spacedTicks, ticks, tipPlace } from './chart'
 
 describe('scales', () => {
   test('spans wide ranges in whole decades and narrow ranges on a 1-2-5 grid', () => {
@@ -13,6 +13,13 @@ describe('scales', () => {
   test('starts linear scales at zero with round ticks', () => {
     expect(ticks(linearScale([0, 0.07, 0.6]))).toEqual([0, 0.2, 0.4, 0.6])
     expect(linearScale([0, 0])).toEqual({ kind: 'linear', min: 0, max: 1 })
+  })
+  test('keeps the outer ticks and drops crowded labels without moving them', () => {
+    const values = [0, 2, 10, 20, 50]
+    const width = (tick: number) => tick < 10 ? 19 : 28
+    expect(spacedTicks(values, tick => Math.sqrt(tick) * 24, width)).toEqual([0, 2, 10, 50])
+    expect(spacedTicks(values, tick => Math.sqrt(tick) * 36, width)).toEqual(values)
+    expect(spacedTicks([0, 1, 2], tick => tick * 25, width)).toEqual([0, 2])
   })
   test('places log values proportionally and clamps outside the domain', () => {
     const scale = logScale([0.01, 1])

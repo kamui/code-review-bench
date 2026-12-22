@@ -58,6 +58,21 @@ export function ticks(scale: Scale, dense = false): number[] {
   return values
 }
 
+export function spacedTicks(values: number[], x: (tick: number) => number, width: (tick: number) => number) {
+  const last = values.at(-1)
+  if (last === undefined || values.length < 3) return values
+  const gap = 8
+  const end = x(last) - width(last) / 2 - gap
+  let start = -Infinity
+  return values.filter((tick, index) => {
+    if (tick === last) return true
+    const center = x(tick), half = width(tick) / 2
+    if (index > 0 && (center - half < start || center + half > end)) return false
+    start = center + half + gap
+    return true
+  })
+}
+
 export function position(scale: Scale, value: number, from: number, to: number) {
   const clamped = Math.min(scale.max, Math.max(scale.min, value))
   const fraction = scale.kind === 'log' ? Math.log(clamped / scale.min) / Math.log(scale.max / scale.min)

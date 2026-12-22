@@ -74,6 +74,7 @@ export function Overview({ summaries, detection, axis, matching, basis, onSelect
   const sideBySide = paired && wide
   const second = axis === 'cost' ? 'doubt' : axis
   const secondLabel = { doubt: 'Refuted or unproven claims', refuted: 'Refuted claims', time: 'Time', tokens: 'Output tokens' }[second]
+  const reviewShare = second === 'doubt' && <p>Share of admitted reviews with at least one refuted or unproven claim.</p>
   const limit = phone ? firstRows.phone : firstRows.wide
   const active = focus ?? pinned
   const pin = (id: string) => setPinned(current => current === id ? null : id)
@@ -153,12 +154,13 @@ export function Overview({ summaries, detection, axis, matching, basis, onSelect
   return <div className="overview" data-focusing={active ? '' : undefined} onMouseLeave={() => { setTip(null); setFocus(null) }}>
     <div className="measure-grid">
       <section className="measure-card lead-card" data-paired={sideBySide || undefined} data-lead aria-labelledby="measure-lead">
-        <header className="measure-head"><div><h3 id="measure-lead" tabIndex={-1}>Cost{sideBySide && ` and ${lowerFirst(secondLabel)}`} vs {foundLabels[detection.band]}</h3>
+        <header className="measure-head"><h3 id="measure-lead" tabIndex={-1}>Cost{sideBySide && ` and ${lowerFirst(secondLabel)}`} vs {foundLabels[detection.band]}</h3>
+          {sideBySide && comparison}
           <p className="lead-about"><span className="lead-scope">{basis.prs} shared PR{basis.prs !== 1 && 's'} · {basis.problems} {detection.band === 'all' ? 'known' : lowerFirst(bandLabels[detection.band])} problem{basis.problems !== 1 && 's'}{detection.estimator === 'equalProblem' ? ' weighted equally' : ' · PRs weighted equally'}</span>
-            {hasMinimumCost && <span className="cost-caveat">Some costs are minimums.</span>}</p></div>{sideBySide && comparison}</header>
+            {hasMinimumCost && <span className="cost-caveat">Some costs are minimums.</span>}</p>
+          {sideBySide && reviewShare}</header>
         <Chart key={grouping} grouping={grouping} sharedKey={wide === false || sideBySide} summaries={summaries} detection={detection} matching={matching} axis="cost" beside={second} paired={sideBySide} view="tradeoff"
-          comparison={!sideBySide && <header className="comparison-head"><div><h3>{secondLabel} vs {foundLabels[detection.band]}</h3>
-            {second === 'doubt' && <p>Share of admitted reviews with at least one refuted or unproven claim.</p>}</div>{comparison}</header>} height={phone ? 374 : sideBySide ? 380 : 480} onSelect={onSelect} linked={{ id: active, point: setFocus, pin }}
+          comparison={!sideBySide && <header className="comparison-head"><div><h3>{secondLabel} vs {foundLabels[detection.band]}</h3>{reviewShare}</div>{comparison}</header>} height={phone ? 374 : sideBySide ? 380 : 480} onSelect={onSelect} linked={{ id: active, point: setFocus, pin }}
           guide={<><GuideItem label="Terms"><KeyTerms terms={['Review setup', 'Known problem', 'Impact band', 'Problems or PRs weighted equally', 'Refuted or unproven', 'Admitted review']} /></GuideItem>
             <GuideItem label="Comparison">{basis.known} known problems across the shared PRs.{basis.awaiting > 0 && ` ${basis.awaiting} pending candidate${basis.awaiting === 1 ? '' : 's'}.`}</GuideItem>
             {weight(detection, basis) && <GuideItem label="Weight">{weight(detection, basis)}</GuideItem>}

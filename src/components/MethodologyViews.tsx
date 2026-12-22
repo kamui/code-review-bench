@@ -102,7 +102,7 @@ export function MethodologyViews({ fullTable, dataset, configurations, cards, se
     <div className="dimension-head"><Title order={3}>Full numbers</Title>
       <Text className="subsection-lede">Rows start with the setup that found the most known problems. Numbered notes appear below each table.</Text></div>
     <Tabs value={tab} onChange={changeTab} className="dimension-tabs">
-      <Select className="dimension-select" aria-label="Measure" size="sm" allowDeselect={false} value={tab} onChange={changeTab}
+      <Select className="dimension-select" aria-label="Measure" size="sm" maxDropdownHeight={316} allowDeselect={false} value={tab} onChange={changeTab}
         data={[{ group: 'Overview', items: primary.map(({ value, label }) => ({ value, label })) }, { group: 'More measures', items: more }]} />
       <div className="dimension-nav">
         <Tabs.List aria-label="Full numbers">

@@ -191,7 +191,7 @@ describe('scorecard page on the fixture', () => {
   })
 
   test('derives the hero counts from the whole export, experiments included', () => {
-    expect(rendered).toContain('PR tasks 6 provisional problems 10 review methods 2 models tested 4')
+    expect(rendered).toContain('Benchmark totals PR tasks 6 provisional problems 10 review methods 2 models tested 4')
   })
 
   test('opens the last-push edition separately with experiments included unless explicitly hidden', () => {
@@ -305,7 +305,7 @@ describe('overview', () => {
     const paired = renderToStaticMarkup(<MantineProvider><Chart summaries={summaries} detection={{ band: 'all', estimator: 'equalProblem' }}
       axis="cost" view="tradeoff" paired matching={{ included: 0, excluded: 0 }} onSelect={() => {}} /></MantineProvider>)
     expect(paired.match(/class="method-key"/g)).toHaveLength(1)
-    expect(text(paired)).toContain('Model Method Found Cost per trial Reviews affected')
+    expect(text(paired)).toMatch(/\d+ models Method Found Cost per trial Reviews affected/)
     expect(paired).not.toContain('href="#measure-lead"')
     expect(overview.match(/class="method-key"/g)).toHaveLength(1)
   })
@@ -318,6 +318,7 @@ describe('overview', () => {
     expect(text(overview)).toContain('Lines connect tested methods for the same model')
     expect(text(overview)).toContain('9 known problems weighted equally')
     expect(text(overview)).toContain('Compare costs')
+    expect(overview.indexOf('≥ means actual cost may be higher.')).toBeLessThan(overview.indexOf('class="key-heading"'))
     expect(overview).toContain('href="#measure-lead" aria-label="Back to cost chart"')
     expect(overview).toContain('id="measure-lead" tabindex="-1"')
     expect(overview).toMatch(/aria-expanded="false" aria-label="[^"]+Compare \d+ setups"/)
