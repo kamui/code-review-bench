@@ -307,6 +307,8 @@ describe('overview', () => {
     expect(text(main)).not.toContain('By setup')
     expect(text(overview)).toContain('Lines connect tested methods for the same model')
     expect(text(overview)).toContain('9 known problems weighted equally')
+    expect(text(overview)).toContain('Compare costs')
+    expect(text(overview)).toContain('Select a model to compare its setups in the key and on the plot.')
     expect(text(overview)).toContain('Some costs are minimums.')
     expect(text(overview)).toContain('Compare detection and recorded costs')
     const methods = markup(fixture, 'scorecard', { chart: 'skills' })
@@ -432,7 +434,7 @@ describe('chart', () => {
   test('the refuted-claims axis plots the matched rate and states its PR coverage', () => {
     const everyone = chart(fixture, { band: 'serious', estimator: 'equalProblem' }, 'setups', 'refuted')
     expect(everyone).toContain('Refuted claims are compared on the 0 of 6 selected PRs')
-    expect(everyone).toContain('Unavailable')
+    expect(everyone).toContain('Unavailable No PR is commonly admitted and sufficiently assessed.')
     expect(everyone).not.toMatch(/unavailable\s*unavailable/i)
     expect(everyone).toContain('(No PR is commonly admitted and sufficiently assessed.)')
     const delivered = chart(fixture, { band: 'serious', estimator: 'equalProblem' }, 'setups', 'refuted', ['silent', 'waiting', 'ungraded'])

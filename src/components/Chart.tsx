@@ -1,8 +1,8 @@
-import { useId, useRef, useState } from 'react'
+import { Fragment, useId, useRef, useState } from 'react'
 import type { CSSProperties, DOMAttributes, FocusEvent, MouseEvent, ReactNode } from 'react'
 import { Modal } from '@mantine/core'
 import { useElementSize } from '@mantine/hooks'
-import { ArrowDown, ArrowUpLeft, ChevronRight } from 'lucide-react'
+import { ArrowDown, ArrowUpLeft, ChevronRight, ChevronUp } from 'lucide-react'
 import { groupPaths, logScale, overlaps, paretoFrontier, placeLabels, position, sideTip, sqrtScale, ticks, tipPlace } from '../lib/chart'
 import type { Scale, TipPlace } from '../lib/chart'
 import { compact, detectionLabel, duration, lowerFirst, money, percent, reasonCounts, share } from '../lib/metrics'
@@ -163,9 +163,20 @@ export function Chart({ summaries, detection, matching, axis, beside, view, onSe
       onClick: () => { leave(); setPinnedGroup(pinned === group ? null : group) },
     }
   }
+  const pinAndSelect = (id: string) => { linked?.pin(id); onSelect(id) }
   const keyFor = (axes: Axis[]) => {
     if (!tops.size) return null
     const bounds = panels.filter(panel => axes.includes(panel.on) && panel.points.some(point => point.bounded))
+    const valuesFor = (point: Point) => axes.map(on => {
+      const metric = metricOf(point.summary, on)
+      const reason = metric === null ? point.summary.reasons[on] ?? undefined : undefined
+      return { on, reason, text: formatMetric(on, metric, point.starred, boundedOn(point.summary, on), 0) }
+    })
+    const valuesLabel = (point: Point) => valuesFor(point).map(({ on, text, reason }) => `${axisLabels[on]} ${text}${reason ? ' ' + reason : ''}`).join(', ')
+    const cells = (point: Point) => <>
+      <b><Score summary={point.summary} /></b>
+      {valuesFor(point).map(({ on, text, reason }) => <span key={on} className="key-value" title={reason}>{text}</span>)}
+    </>
     return <aside ref={sharedKey ? keyRef : undefined} tabIndex={sharedKey ? -1 : undefined} className="method-key" data-group={grouping} data-shared={sharedKey || undefined} aria-label={`Most problems found by ${grouping}`}>
       <div className="key-heading"><span>Most found by {grouping}</span>{sharedKey && <span className="key-secondary">{byModel ? 'Method' : 'Model'}</span>}<span>Found</span>
         {axes.map(on => <span key={on} title={axisLabels[on]}>{on === 'doubt' ? 'Reviews affected' : paired ? shortAxis[on] : lowValueHeads[on]}</span>)}</div>
@@ -173,23 +184,34 @@ export function Chart({ summaries, detection, matching, axis, beside, view, onSe
         const { configuration } = top.summary
         const { method, model, effort } = setupParts(configuration)
         const methodName = <>{method}{configuration.experimental && <span className="row-tag">Experiment</span>}</>
-        const values = axes.map(on => {
-          const metric = metricOf(top.summary, on)
-          return { on, text: formatMetric(on, metric, top.starred, boundedOn(top.summary, on), 0),
-            reason: metric === null ? top.summary.reasons[on] ?? undefined : undefined }
-        })
-        return <button type="button" key={group} {...groupEvents(group, configuration.id)}
-          aria-label={`${setupLabel(configuration)}, ${percent(top.y, 0)} found, ${values.map(({ on, text }) => axisLabels[on] + ' ' + text).join(', ')}. Highlight ${grouping}`}>
-          <span className="key-method"><Mark configuration={configuration} color={seriesColor(configuration, grouping)} />{byModel ? model || configuration.short : methodName}</span>
-          <span className="key-model">{byModel ? methodName : <><VendorMark configuration={configuration} />{model}</>}{effort && ` · ${effort}`}</span>
-          <b><Score summary={top.summary} /></b>
-          {values.map(({ on, text, reason }) => <span key={on} className="key-value" title={reason}>{text}</span>)}
-        </button>
+        const expanded = pinned === group
+        const alternatives = expanded ? points.filter(point => groupOf(point) === group && point.summary !== top.summary) : []
+        return <Fragment key={group}>
+          <button type="button" {...groupEvents(group, configuration.id)} aria-expanded={expanded}
+            aria-label={`${setupLabel(configuration)}, ${percent(top.y, 0)} found, ${valuesLabel(top)}. ${expanded ? 'Clear highlight' : `Highlight ${grouping} and compare setups`}`}>
+            <span className="key-method"><Mark configuration={configuration} color={seriesColor(configuration, grouping)} />{byModel ? model || configuration.short : methodName}
+              {expanded && <ChevronUp size={14} aria-hidden="true" />}</span>
+            <span className="key-model">{byModel ? methodName : <><VendorMark configuration={configuration} />{model}</>}{effort && ` · ${effort}`}</span>
+            {cells(top)}
+          </button>
+          {alternatives.map(point => {
+            const setup = point.summary.configuration
+            const parts = setupParts(setup)
+            const highlight = () => linked?.point(setup.id)
+            const clear = () => linked?.point(null)
+            return <button key={setup.id} type="button" className="key-alternative"
+              onMouseEnter={highlight} onMouseLeave={clear} onFocus={highlight} onBlur={clear}
+              onClick={() => pinAndSelect(setup.id)}
+              aria-label={`${setupLabel(setup)}, ${percent(point.summary.detection, 0)} found, ${valuesLabel(point)}. Inspect evidence`}>
+              <span className="key-alternative-name">{parts[other]}{parts.effort && ` · ${parts.effort}`}</span>
+              {cells(point)}
+            </button>
+          })}
+        </Fragment>
       })}
       {bounds.length > 0 && <p className="bound-note">≥ means actual {bounds.map(({ on }) => on === 'cost' ? 'cost' : 'token use').join(' or ')} may be higher.</p>}
     </aside>
   }
-  const pinAndSelect = (id: string) => { linked?.pin(id); onSelect(id) }
   return <div className="plot-shell" onMouseLeave={() => setHovered(null)}>
     {!points.length ? <div className="plot-empty" role="status"><strong>{measure} is unavailable</strong>
       {summaries.length ? <ul className="reason-list">{withheld.map(row => <li key={row.reason}>{row.reason} ({setups(row.count)})</li>)}</ul>
@@ -207,7 +229,7 @@ export function Chart({ summaries, detection, matching, axis, beside, view, onSe
               <button className="text-button" type="button" onClick={() => {
                 keyRef.current?.focus({ preventScroll: true })
                 keyRef.current?.scrollIntoView({ block: 'start' })
-              }}>View {tops.size} {grouping}{tops.size !== 1 && 's'}<ArrowDown size={14} aria-hidden="true" /></button>
+              }}>Compare costs<ArrowDown size={14} aria-hidden="true" /></button>
             </div>}
           </div>
         </div>)}{sharedKey && keyFor(shownAxes)}</div>}
@@ -242,7 +264,7 @@ export function Chart({ summaries, detection, matching, axis, beside, view, onSe
     </ul>}
     {points.length > 0 && <ChartGuide title={guide ? 'How to read these charts' : undefined}><div className="plot-caption">
       {view === 'setups' && <span><span className="whisker-key" aria-hidden="true" />Rows are ordered by {lowerFirst(measure)}. The whisker spans this average with any one whole PR left out: sensitivity to these PRs, not a confidence interval.</span>}
-      {view === 'tradeoff' && <GuideItem label="Table">Each {grouping} shows its setup with the highest detection among those with cost data. Select a {grouping} to isolate its {other}s, then select it again to clear.</GuideItem>}
+      {view === 'tradeoff' && <GuideItem label="Table">Each {grouping} shows its setup with the highest detection among those with cost data. Select a {grouping} to compare its setups in the key and on the plot. Select it again to clear.</GuideItem>}
       {view === 'tradeoff' && <GuideItem label="Panels">Both charts use the same detection scale. Point at a setup to highlight the same {grouping}. Use the arrow keys to move between setups. Select a point or press Enter to inspect its evidence. If dots overlap, choose a setup from the list.</GuideItem>}
       {view === 'tradeoff' && <GuideItem label="Lines">Lines connect tested {other}s for the same {grouping}. Values between dots were not tested.{(pair === 'refuted' || pair === 'doubt') && ' The claims chart draws lines only on highlight. The shaded band spreads out setups with a value of zero.'}{!byModel && summaries.some(summary => summary.configuration.experimental) && ' A dashed line joins a skill experiment.'}</GuideItem>}
       {(view === 'tradeoff' || axis === 'doubt') && <GuideItem label="Unproven">An unproven claim is not shown to be false.</GuideItem>}
@@ -282,9 +304,10 @@ function SetupRows({ grouping, points, measure, axis, scale, frontier, undecided
       const { configuration } = summary
       const { method, model, effort } = setupParts(configuration)
       const score = summary.detection ?? 0, color = seriesColor(configuration, grouping)
+      const missing = metric === null ? summary.reasons[axis] : null
       return <div role="listitem" key={configuration.id}>
         <button type="button" className="rank-row" onClick={() => onSelect(configuration.id)} {...interactions(configuration.id)}
-          aria-label={`${configuration.short}: ${measure} ${percent(score)}${noted(summary)}${range ? `, ${percent(range.low)} to ${percent(range.high)} leaving one PR out` : ''}; ${axisLabels[axis]} ${formatMetric(axis, metric, starred, bounded)}${frontier.has(configuration.id) ? '; on the frontier of these two measures' : ''}. Inspect evidence`}>
+          aria-label={`${configuration.short}: ${measure} ${percent(score)}${noted(summary)}${range ? `, ${percent(range.low)} to ${percent(range.high)} leaving one PR out` : ''}; ${axisLabels[axis]} ${formatMetric(axis, metric, starred, bounded)}${missing ? '. ' + missing : ''}${frontier.has(configuration.id) ? '; on the frontier of these two measures' : ''}. Inspect evidence`}>
           <span className="rank-name"><Mark configuration={configuration} color={color} />
             <span><strong>{method}</strong><span className="rank-model"><VendorMark configuration={configuration} />{model}{effort && ` · ${effort}`}
               {frontier.has(configuration.id) ? <span className="frontier-tag" title={`No other setup finds more at a lower ${lowerFirst(axisLabels[axis])}`}>{frontierWords[axis]}</span>
@@ -293,7 +316,7 @@ function SetupRows({ grouping, points, measure, axis, scale, frontier, undecided
             <span className="rank-track">{scoreTicks.map(tick => <span key={tick} className="rank-grid" style={{ left: `${tick}%` }} />)}
               {range && <span className="rank-whisker" style={{ left: `${range.low}%`, width: `${range.high - range.low}%` }} />}
               <span className="rank-dot" style={{ left: `${score}%` }}><Mark configuration={configuration} color={color} size={9} /></span></span></span>
-          {metric === null ? <span className="rank-missing" title={summary.reasons[axis] ?? undefined}>Unavailable</span>
+          {metric === null ? <span className="rank-missing">Unavailable{missing && <span>{missing}</span>}</span>
             : <span className="rank-cell"><span className="rank-value">{formatMetric(axis, metric, starred, bounded)}</span>
               <span className="rank-track">{metricTicks.map(tick => <span key={tick} className="rank-grid" style={{ left: `${fraction(scale, tick)}%` }} />)}
                 <span className="rank-dot" style={{ left: `${fraction(scale, metric)}%` }}><Mark configuration={configuration} color={color} size={9} /></span></span></span>}
@@ -379,9 +402,11 @@ function Scatter({ grouping, points, found, dimensions, axis, scale, spotlight, 
   ]
   const obstacles = [...marks, ...lines.filter(group => !outside(group.points[0]!)).flatMap(group => group.points.slice(1).flatMap((point, index) => along(group.points[index]!, point)))]
   const request = (point: Plotted) => ({ id: point.summary.configuration.id, x: sx(point), y: py(point.y), width: textWidth(restingText(point.summary.configuration)), height: 16 })
-  const bounds = { left: plot.left + 2, right: plot.right, top: zeroBand ? plot.top : 2, bottom: plot.bottom - 2 }
+  const bounds = { left: plot.left + 2, right: width - 3, top: zeroBand ? plot.top : 2, bottom: plot.bottom - 2 }
   const shown = ordered.filter(point => spotlight ? !outside(point) : tops.has(point.summary.configuration.id))
-  const clear = width ? placeLabels(shown.map(request), obstacles, bounds, width < 600 ? [12, 22, 32, 42] : [12, 24, 36, 48, 60]) : []
+  const distances = width < 600 ? [12, 22, 32, 42, 52, 62] : [12, 24, 36, 48, 60]
+  const first = width && shown[0] ? placeLabels([request(shown[0])], marks, bounds, distances) : []
+  const clear = width ? [...first, ...placeLabels(shown.slice(first.length).map(request), obstacles, bounds, distances, first)] : []
   const remaining = shown.filter(point => !clear.some(label => label.id === point.summary.configuration.id))
   const forced = width ? placeLabels(remaining.map(request), marks, bounds, [12, 24, 36, 48, 60], clear) : []
   const placed = [...clear, ...forced]
@@ -514,7 +539,9 @@ function Tooltip({ point, measure, axes, place }: { point: Point; measure: strin
     summary.detectionNote && <span key="zero-credit" className="tip-note">{summary.detectionNote}</span>,
     ...axes.map(axis => {
       const metric = metricOf(summary, axis), bounded = boundedOn(summary, axis)
-      return row(axis, shortAxis[axis], formatMetric(axis, metric, point.starred, bounded), (metric === null || bounded) && summary.reasons[axis])
+      const note = metric === null || bounded ? summary.reasons[axis]
+        : axis === 'doubt' ? `Refuted or unproven claims across ${summary.card.reliability.admitted} admitted reviews` : undefined
+      return row(axis, axis === 'doubt' ? 'Reviews affected' : shortAxis[axis], formatMetric(axis, metric, point.starred, bounded), note)
     }),
     axes.includes('time') && summary.time && <span key="time" className="tip-note">Mean {duration(summary.time.mean)} · middle 50% {duration(summary.time.q1)} to {duration(summary.time.q3)} · {summary.time.reviews} timed trials</span>,
     row('count', `Trials admitted, ${summary.tasks} PRs`, `${summary.admitted} of ${summary.trials}`, summary.completed < summary.trials && `${summary.completed} complete`),
