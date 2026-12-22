@@ -94,7 +94,7 @@ export function Overview({ summaries, detection, axis, matching, basis, onSelect
       keys: [{ label: 'Problem', className: 'key-solid' }, { label: 'Other true', className: 'key-rest' }], axis: ticks(claimScale).map(value => ({ at: at(claimScale, value), label: String(value) })) },
     doubt: { title: 'Refuted or unproven', about: 'Share of admitted reviews with at least one refuted or unproven claim. An unproven claim is not shown to be false.', order: orderText.doubt,
       keys: [{ label: 'Refuted or unproven', className: 'key-solid' }, { label: 'Only doubt unresolved', className: 'key-hatched' }], axis: halfAxis },
-    cost: { title: 'Cost per trial', about: `Every attempt, retries included, per scheduled trial; ${costScaleNote(shown)}. A dashed dot is a lower bound.`, order: orderText.cost,
+    cost: { title: 'Cost per trial', about: `Every attempt, retries included, per scheduled trial; ${costScaleNote(shown)}. ≥ marks a lower bound.`, order: orderText.cost,
       axis: spaced(ticks(costScale).map(value => ({ at: at(costScale, value), ...Number.isInteger(Math.log10(value)) ? { label: money(value) } : {} })), 26) },
     time: { title: 'Median time', about: 'Completed trials only; the band spans the middle half of trials. Log scale.', order: orderText.time,
       axis: spaced(time.marks.map(([seconds, label]) => ({ at: at(time.scale, seconds), label })), 22) },
@@ -138,7 +138,7 @@ export function Overview({ summaries, detection, axis, matching, basis, onSelect
       }
       case 'cost': {
         const cost = card.cost.perTrial
-        return { more: [], draw: cost.kind !== 'unavailable' && <Stem left={at(costScale, cost.value)} hollow={cost.kind === 'atLeast'} /> }
+        return { more: [], draw: cost.kind !== 'unavailable' && <Stem left={at(costScale, cost.value)} /> }
       }
       case 'time': {
         const spread = measured(card.time.summary)
@@ -155,7 +155,7 @@ export function Overview({ summaries, detection, axis, matching, basis, onSelect
         <header className="measure-head"><div><h3 id="measure-lead">{foundLabels[detection.band]} vs. cost{sideBySide && ` and ${secondLabel}`}</h3>
           <p className="lead-about"><span className="lead-scope">{[`${basis.prs} shared PRs`,
             detection.band === 'all' ? `${basis.known} known problems` : `${basis.problems} of ${basis.known} problems are ${lowerFirst(bandLabels[detection.band])}`,
-            basis.awaiting > 0 && `${basis.awaiting} awaiting a ruling`].filter(Boolean).join(' · ')}</span></p></div>{sideBySide && comparison}</header>
+            basis.awaiting > 0 && `${basis.awaiting} awaiting a ruling`, estimatorLabels[detection.estimator]].filter(Boolean).join(' · ')}</span></p></div>{sideBySide && comparison}</header>
         <Chart summaries={summaries} detection={detection} matching={matching} axis="cost" beside={second} view="tradeoff"
           comparison={!sideBySide && <header className="comparison-head"><h3>{foundLabels[detection.band]} vs. {secondLabel}</h3>{comparison}</header>} height={phone ? 340 : sideBySide ? 380 : 480} onSelect={onSelect} linked={{ id: active, point: setFocus, pin }}
           guide={<><GuideItem label="Terms"><KeyTerms terms={['Review setup', 'Known problem', 'Impact band', 'Problems or PRs weighted equally', 'Refuted or unproven', 'Admitted review']} /></GuideItem>
@@ -214,6 +214,6 @@ function SetupButton({ configuration, badges, onSelect, onFocus }: { configurati
   </button>
 }
 
-function Stem({ left, hollow = false }: { left: number; hollow?: boolean }) {
-  return <><span className="measure-stem" style={{ width: `${left}%` }} /><span className={hollow ? 'measure-dot hollow' : 'measure-dot'} style={{ left: `${left}%` }} /></>
+function Stem({ left }: { left: number }) {
+  return <><span className="measure-stem" style={{ width: `${left}%` }} /><span className="measure-dot" style={{ left: `${left}%` }} /></>
 }

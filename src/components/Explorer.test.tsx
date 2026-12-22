@@ -189,7 +189,8 @@ describe('scorecard page on the fixture', () => {
 
   test('opens the last-push edition separately with experiments included unless explicitly hidden', () => {
     const main = markup(fixture, 'scorecard', { setups: 'steady', models: 'fixture-a' })
-    expect(main).toContain('href="/?edition=last-push"')
+    expect(main).not.toContain('edition=last-push')
+    expect(markup(fixture, 'methodology')).toContain('href="/?edition=last-push"')
     expect(text(main)).toContain('Review setups (1/6)')
     const lastPush = markup(fixture, 'scorecard', { edition: 'last-push' })
     expect(text(lastPush)).toContain('Review setups (7/7)')
@@ -198,8 +199,8 @@ describe('scorecard page on the fixture', () => {
     expect(text(hidden)).toContain('Review setups (6/6)')
     expect(hidden).toMatch(/data-checked="false"[^>]*role="switch"/)
     expect(text(hidden)).toContain('Include skill experiments /ce-code-review · 1 setup · 6 graded reviews')
-    expect(lastPush).toContain('aria-current="true">Last push')
-    expect(lastPush).toMatch(/href="\/"[^>]*>Main<\/a>/)
+    expect(text(lastPush)).toContain('information available at the last push')
+    expect(lastPush).toMatch(/href="\/"[^>]*>Back to the main scorecard<\/a>/)
   })
 
   test('keeps methodology, audit and data download specific to the selected edition', () => {
@@ -377,7 +378,10 @@ describe('chart', () => {
     expect(whole).toContain('≥ marks a lower bound where usage was only partly recorded')
     const setups = chart(dataset, { band: 'all', estimator: 'equalProblem' })
     expect(setups).toContain('a Nothing cheaper finds more 100% ≥ $0.75 b Nothing cheaper finds more 50% $1.00')
-    expect(setups).toContain('Dashed marks A lower bound of cost per trial')
+    expect(setups).toContain('≥ means actual cost may be higher.')
+    const overview = chart(dataset, { band: 'all', estimator: 'equalProblem' }, 'tradeoff')
+    expect(overview).toContain('≥ $0.75')
+    expect(overview.match(/≥ means actual cost may be higher/g)).toHaveLength(1)
     expect(setups).not.toContain('No cost per trial for a')
   })
 
