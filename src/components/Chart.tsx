@@ -1,7 +1,8 @@
 import { useId, useRef, useState } from 'react'
 import type { CSSProperties, DOMAttributes, FocusEvent, MouseEvent, ReactNode } from 'react'
+import { Modal } from '@mantine/core'
 import { useElementSize } from '@mantine/hooks'
-import { ArrowUpLeft } from 'lucide-react'
+import { ArrowUpLeft, ChevronRight } from 'lucide-react'
 import { groupPaths, logScale, overlaps, paretoFrontier, placeLabels, position, sideTip, sqrtScale, ticks, tipPlace } from '../lib/chart'
 import type { Scale, TipPlace } from '../lib/chart'
 import { compact, detectionLabel, duration, lowerFirst, money, percent, reasonCounts, share } from '../lib/metrics'
@@ -231,8 +232,8 @@ export function Chart({ summaries, detection, matching, axis, beside, view, onSe
     {points.length > 0 && <ChartGuide title={guide ? 'How to read these charts' : undefined}><div className="plot-caption">
       {view === 'setups' && <span><span className="whisker-key" aria-hidden="true" />Rows are ordered by {lowerFirst(measure)}. The whisker spans this average with any one whole PR left out: sensitivity to these PRs, not a confidence interval.</span>}
       {view === 'tradeoff' && <GuideItem label="Table">Each {grouping} shows its setup with the highest detection among those with cost data. Select a {grouping} to isolate its {other}s, then select it again to clear.</GuideItem>}
-      {view === 'tradeoff' && <GuideItem label="Panels">Both charts use the same detection scale. Point at a setup to highlight the same {grouping}. Use the arrow keys to move between setups. Select a point or press Enter to inspect its evidence.</GuideItem>}
-      {view === 'tradeoff' && <GuideItem label="Lines">Lines connect tested {other}s for the same {grouping}. Values between dots were not tested. The claims chart draws lines only on highlight.{!byModel && summaries.some(summary => summary.configuration.experimental) && ' A dashed line joins a skill experiment.'}</GuideItem>}
+      {view === 'tradeoff' && <GuideItem label="Panels">Both charts use the same detection scale. Point at a setup to highlight the same {grouping}. Use the arrow keys to move between setups. Select a point or press Enter to inspect its evidence. If dots overlap, choose a setup from the list.</GuideItem>}
+      {view === 'tradeoff' && <GuideItem label="Lines">Lines connect tested {other}s for the same {grouping}. Values between dots were not tested. The claims chart draws lines only on highlight. All dots in the shaded band are zero. They are spread out so each one can be selected.{!byModel && summaries.some(summary => summary.configuration.experimental) && ' A dashed line joins a skill experiment.'}</GuideItem>}
       {(view === 'tradeoff' || axis === 'doubt') && <GuideItem label="Unproven">An unproven claim is not shown to be false.</GuideItem>}
       {withheld.length > 0 && <span>Not plotted, {lowerFirst(measure)} unavailable: {withheld.map(row => `${row.reason} (${setups(row.count)})`).join(' ')}</span>}
       {bounded && <GuideItem label="Lower bounds">Where only part of the usage was recorded, the chart plots the minimum known value. The numbers show ≥.{view === 'setups' && ' These setups are left out of the frontier.'}</GuideItem>}
@@ -281,10 +282,10 @@ function SetupRows({ grouping, points, measure, axis, scale, frontier, undecided
             <span className="rank-track">{scoreTicks.map(tick => <span key={tick} className="rank-grid" style={{ left: `${tick}%` }} />)}
               {range && <span className="rank-whisker" style={{ left: `${range.low}%`, width: `${range.high - range.low}%` }} />}
               <span className="rank-dot" style={{ left: `${score}%` }}><Mark configuration={configuration} color={color} size={9} /></span></span></span>
-          <span className="rank-cell"><span className="rank-value">{formatMetric(axis, metric, starred, bounded)}</span>
-            <span className="rank-track">{metricTicks.map(tick => <span key={tick} className="rank-grid" style={{ left: `${fraction(scale, tick)}%` }} />)}
-              {metric === null ? <span className="rank-missing">unavailable</span>
-                : <span className="rank-dot" style={{ left: `${fraction(scale, metric)}%` }}><Mark configuration={configuration} color={color} size={9} /></span>}</span></span>
+          {metric === null ? <span className="rank-missing" title={summary.reasons[axis] ?? undefined}>Unavailable</span>
+            : <span className="rank-cell"><span className="rank-value">{formatMetric(axis, metric, starred, bounded)}</span>
+              <span className="rank-track">{metricTicks.map(tick => <span key={tick} className="rank-grid" style={{ left: `${fraction(scale, tick)}%` }} />)}
+                <span className="rank-dot" style={{ left: `${fraction(scale, metric)}%` }}><Mark configuration={configuration} color={color} size={9} /></span></span></span>}
         </button>
       </div>
     })}
@@ -326,6 +327,7 @@ function Scatter({ grouping, points, dimensions, axis, scale, spotlight, marked,
 }) {
   const { ref, width } = useElementSize()
   const corner = useId()
+  const [choices, setChoices] = useState<Plotted[]>([])
   const zeros = points.filter(point => point.x === 0).length
   const zeroBand = scale.kind === 'sqrt' && zeros > 2 ? Math.min(80, Math.max(60, width * .16)) : 0
   const margin = { top: zeroBand ? 26 : 18, right: 22, bottom: 50, left: 40 }
@@ -385,7 +387,7 @@ function Scatter({ grouping, points, dimensions, axis, scale, spotlight, marked,
       <rect className="plot-corner" x={plot.left} y={plot.top} width={plot.right - plot.left} height={plot.bottom - plot.top} fill={`url(#${corner})`} />
       {zeroBand > 0 && <rect className="zero-band" x={plot.left} y={plot.top} width={zeroBand} height={plot.bottom - plot.top} rx={6} />}
       <Axes plot={plot} axis={axis} scale={scale} xTicks={xTicks} px={px} py={py} height={height} fullTitle={width > 480} />
-      {zeroBand > 0 && <text x={plot.left} y={plot.top - 10} className="zero-count">{setups(zeros)} at {tickLabel(axis, 0)}</text>}
+      {zeroBand > 0 && <text x={plot.left} y={plot.top - 10} className="zero-count">{setups(zeros)} at exactly {tickLabel(axis, 0)}</text>}
       {lines.map(group => <polyline key={group.key} points={group.points.map(point => `${sx(point)},${py(point.y)}`).join(' ')}
         className={[outside(group.points[0]!) ? 'method-line muted' : group.key === active ? 'method-line active' : 'method-line', grouping === 'method' && group.points[0]!.summary.configuration.experimental ? 'experiment' : ''].join(' ').trim()} style={{ stroke: color(group.points[0]!) }} />)}
       {labels.filter(label => label.leader).map(label => {
@@ -394,13 +396,28 @@ function Scatter({ grouping, points, dimensions, axis, scale, spotlight, marked,
       })}
       {ordered.filter(point => point !== markedPoint && !spotlight && groupOf(point) === active).map(point => <circle key={point.summary.configuration.id} cx={sx(point)} cy={py(point.y)} r={8} className="mark-ring peer-ring" />)}
       {markedPoint && <circle cx={sx(markedPoint)} cy={py(markedPoint.y)} r={9} className="mark-ring" style={{ stroke: color(markedPoint) }} />}
-      <ChartPoints color={color} points={ordered} axis={axis} x={sx} y={py} muted={outside} onSelect={onSelect} interactions={interactions} />
+      <ChartPoints onOverlap={setChoices} color={color} points={ordered} axis={axis} x={sx} y={py} muted={outside} onSelect={onSelect} interactions={interactions} />
       {labels.map(label => {
         const point = points.find(item => item.summary.configuration.id === label.id)
         return point && <text key={`label-${label.id}`} x={label.x} y={label.y} textAnchor={label.anchor} dominantBaseline="middle"
           className={label.id === marked ? 'point-label marked' : marked && !spotlight ? 'point-label dimmed' : 'point-label'} style={{ fill: `color-mix(in srgb, ${color(point)} 45%, var(--ink))` }}>{restingText(point.summary.configuration)}</text>
       })}
     </svg>}
+    {choices.length > 0 && <Modal opened onClose={() => setChoices([])} centered size="sm" title="Choose a setup"
+      classNames={{ title: 'nearby-title', content: 'nearby-setups' }} closeButtonProps={{ 'aria-label': 'Close setup choices' }}>
+      {choices.map(point => {
+        const { configuration } = point.summary
+        return <button key={configuration.id} type="button" className="nearby-setup" onClick={() => {
+          setChoices([])
+          onSelect(configuration.id)
+        }}>
+          <Mark configuration={configuration} color={color(point)} />
+          <span><strong>{setupLabel(configuration)}</strong>
+            <span>{percent(point.y)} found · {shortAxis[axis]} {formatMetric(axis, point.x, point.starred, point.bounded)}</span></span>
+          <ChevronRight size={16} aria-hidden="true" />
+        </button>
+      })}
+    </Modal>}
     <span className="better-hint" style={{ left: plot.left + zeroBand + 10, top: plot.top + 8 }}><ArrowUpLeft size={13} aria-hidden="true" />{hint}</span>
   </div>
 }
@@ -418,7 +435,8 @@ function Axes({ plot, axis, scale, xTicks, px, py, height, fullTitle = true }: {
   </>
 }
 
-function ChartPoints({ color, points, axis, x, y, muted, onSelect, interactions }: {
+function ChartPoints({ color, points, axis, x, y, muted, onSelect, onOverlap, interactions }: {
+  onOverlap: (points: Plotted[]) => void
   color: (point: Point) => string; points: Plotted[]; axis: Axis; x: (point: Plotted) => number; y: (value: number) => number; muted?: (point: Plotted) => boolean
   onSelect: (id: string) => void; interactions: Interactions
 }) {
@@ -427,6 +445,7 @@ function ChartPoints({ color, points, axis, x, y, muted, onSelect, interactions 
     const { id, short } = point.summary.configuration
     return { point, index, id, short, cx: x(point), cy: y(point.y) }
   })
+  const radius = 4.5
   const tabStop = marks.find(mark => mark.id === focused) ?? marks[0]
   const hovered = useRef<string | null>(null)
   const nearest = (event: MouseEvent<SVGGElement>) => {
@@ -442,7 +461,15 @@ function ChartPoints({ color, points, axis, x, y, muted, onSelect, interactions 
       interactions.hover(mark.id, event.currentTarget.querySelectorAll('.chart-point')[mark.index]!)
     }}
     onMouseLeave={() => { hovered.current = null; interactions.unhover() }}
-    onClick={event => { if (event.detail) onSelect(nearest(event).id) }}>
+    onClick={event => {
+      if (!event.detail) return
+      const selected = nearest(event)
+      const nearby = marks.filter(mark => mark !== selected && Math.hypot(mark.cx - selected.cx, mark.cy - selected.cy) < 2 * radius)
+      if (!nearby.length) { onSelect(selected.id); return }
+      hovered.current = null
+      interactions.unhover()
+      onOverlap([selected.point, ...nearby.map(mark => mark.point)])
+    }}>
     {marks.map(({ id, cx, cy }) => <circle key={id} aria-hidden="true" className="point-target" cx={cx} cy={cy} r={14} fill="transparent" />)}
     {marks.map(mark => {
       const { point, id, short, cx, cy } = mark
@@ -461,7 +488,7 @@ function ChartPoints({ color, points, axis, x, y, muted, onSelect, interactions 
           const next = sorted[(sorted.indexOf(mark) + step + marks.length) % marks.length]!
           currentTarget.parentElement?.querySelectorAll<SVGGElement>('.chart-point')[next.index]?.focus()
         }}>
-        <circle cx={cx} cy={cy} r={4.5} className="point-mark" fill={color(point)} />
+        <circle cx={cx} cy={cy} r={radius} className="point-mark" fill={color(point)} />
       </g>
     })}
   </g>

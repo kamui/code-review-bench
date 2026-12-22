@@ -429,7 +429,8 @@ describe('chart', () => {
   test('the refuted-claims axis plots the matched rate and states its PR coverage', () => {
     const everyone = chart(fixture, { band: 'serious', estimator: 'equalProblem' }, 'setups', 'refuted')
     expect(everyone).toContain('Refuted claims are compared on the 0 of 6 selected PRs')
-    expect(everyone).toContain('unavailable')
+    expect(everyone).toContain('Unavailable')
+    expect(everyone).not.toMatch(/unavailable\s*unavailable/i)
     expect(everyone).toContain('(No PR is commonly admitted and sufficiently assessed.)')
     const delivered = chart(fixture, { band: 'serious', estimator: 'equalProblem' }, 'setups', 'refuted', ['silent', 'waiting', 'ungraded'])
     expect(delivered).toContain('Refuted claims per review on matched PRs')
