@@ -71,7 +71,9 @@ export function Overview({ summaries, detection, axis, matching, basis, onSelect
   const [opened, setOpened] = useState<Column[]>([])
   const phone = useMediaQuery('(max-width: 700px)')
   const wide = useMediaQuery('(min-width: 1001px)')
+  const tall = useMediaQuery('(min-height: 840px)')
   const sideBySide = paired && wide
+  const chartHeight = phone ? 374 : sideBySide ? 380 : wide && tall ? 552 : 480
   const second = axis === 'cost' ? 'doubt' : axis
   const secondLabel = { doubt: 'Refuted or unproven claims', refuted: 'Refuted claims', time: 'Time', tokens: 'Output tokens' }[second]
   const reviewShare = second === 'doubt' && <p>Share of admitted reviews with at least one refuted or unproven claim.</p>
@@ -160,7 +162,7 @@ export function Overview({ summaries, detection, axis, matching, basis, onSelect
             {hasMinimumCost && <span className="cost-caveat">Some costs are minimums.</span>}</p>
           {sideBySide && reviewShare}</header>
         <Chart key={grouping} grouping={grouping} sharedKey={wide === false || sideBySide} summaries={summaries} detection={detection} matching={matching} axis="cost" beside={second} paired={sideBySide} view="tradeoff"
-          comparison={!sideBySide && <header className="comparison-head"><div><h3>{secondLabel} vs {foundLabels[detection.band]}</h3>{reviewShare}</div>{comparison}</header>} height={phone ? 374 : sideBySide ? 380 : 480} onSelect={onSelect} linked={{ id: active, point: setFocus, pin }}
+          comparison={!sideBySide && <header className="comparison-head"><div><h3>{secondLabel} vs {foundLabels[detection.band]}</h3>{reviewShare}</div>{comparison}</header>} height={chartHeight} onSelect={onSelect} linked={{ id: active, point: setFocus, pin }}
           guide={<><GuideItem label="Terms"><KeyTerms terms={['Review setup', 'Known problem', 'Impact band', 'Problems or PRs weighted equally', 'Refuted or unproven', 'Admitted review']} /></GuideItem>
             <GuideItem label="Comparison">{basis.known} known problems across the shared PRs.{basis.awaiting > 0 && ` ${basis.awaiting} pending candidate${basis.awaiting === 1 ? '' : 's'}.`}</GuideItem>
             {weight(detection, basis) && <GuideItem label="Weight">{weight(detection, basis)}</GuideItem>}

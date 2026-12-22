@@ -1,5 +1,16 @@
 import { describe, expect, test } from 'bun:test'
-import { groupPaths, linearScale, logScale, paretoFrontier, placeLabels, position, sideTip, spacedTicks, ticks, tipPlace } from './chart'
+import { groupPaths, linearScale, logScale, nearbyMarks, paretoFrontier, placeLabels, position, sideTip, spacedTicks, ticks, tipPlace } from './chart'
+
+test('offers choices for overlapping dots and taps between nearby targets, keeping direct hits precise', () => {
+  const first = { cx: 0, cy: 0 }, second = { cx: 18, cy: 0 }, third = { cx: 0, cy: 12 }
+  const choices = (x: number) => nearbyMarks([first, second, third], first, mark => Math.hypot(mark.cx - x, mark.cy), 4.5, 14)
+  expect(choices(0)).toEqual([])
+  expect(choices(4)).toEqual([])
+  expect(choices(9)).toEqual([second])
+  expect(choices(-10)).toEqual([])
+  third.cy = 8
+  expect(choices(0)).toEqual([third])
+})
 
 describe('scales', () => {
   test('spans wide ranges in whole decades and narrow ranges on a 1-2-5 grid', () => {

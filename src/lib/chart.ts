@@ -125,6 +125,14 @@ export function placeLabels(requests: LabelRequest[], obstacles: Box[], bounds: 
   return placed
 }
 
+export function nearbyMarks<T extends { cx: number; cy: number }>(marks: T[], selected: T, distance: (mark: T) => number, radius: number, targetRadius: number) {
+  const betweenDots = distance(selected) > radius
+  return marks.filter(mark => mark !== selected && (
+    Math.hypot(mark.cx - selected.cx, mark.cy - selected.cy) < 2 * radius ||
+    (betweenDots && distance(mark) <= targetRadius)
+  ))
+}
+
 export function groupPaths<T extends { x: number; y: number }>(points: T[], key: (point: T) => string): { key: string; points: T[] }[] {
   const groups = new Map<string, T[]>()
   for (const point of points) groups.set(key(point), [...groups.get(key(point)) ?? [], point])

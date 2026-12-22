@@ -134,6 +134,7 @@ export function Dashboard({ dataset: recorded, page, search, onSearch, now = new
   const { toggleColorScheme } = useMantineColorScheme()
   const colorScheme = useComputedColorScheme('light')
   const configurations = dataset.configurations.filter(item => includeExperiments || !item.experimental)
+  const experimentOnly = modelChoices.filter(model => !configurations.some(item => item.models.includes(model.value)))
   const editions = configurations.filter((item, index) => configurations.findIndex(other => other.method === item.method && other.reviewEdition === item.reviewEdition) === index)
   const activeIds = selected.filter(id => configurations.some(item => item.id === id && item.models.some(model => selectedModels.includes(model))))
   const setupCount = activeIds.length === configurations.length || narrow
@@ -294,6 +295,7 @@ export function Dashboard({ dataset: recorded, page, search, onSearch, now = new
                 </Stack></Popover.Dropdown>
               </Popover>
             </div>
+            {experimentOnly.length > 0 && <Text size="xs" c="dimmed" className="experiment-only">Only skill experiments include {experimentOnly.map(model => model.label).join(', ')}.</Text>}
           </div>
           <div className="chart-main">
             {activeFilters.length > 0 && <div className="chart-context">

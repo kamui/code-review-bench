@@ -3,7 +3,7 @@ import type { CSSProperties, DOMAttributes, FocusEvent, MouseEvent, ReactNode } 
 import { Modal } from '@mantine/core'
 import { useElementSize } from '@mantine/hooks'
 import { ArrowDown, ArrowUp, ArrowUpLeft, ChevronDown, ChevronRight, X } from 'lucide-react'
-import { groupPaths, spacedTicks, logScale, overlaps, paretoFrontier, placeLabels, position, sideTip, sqrtScale, ticks, tipPlace } from '../lib/chart'
+import { groupPaths, nearbyMarks, spacedTicks, logScale, overlaps, paretoFrontier, placeLabels, position, sideTip, sqrtScale, ticks, tipPlace } from '../lib/chart'
 import type { Scale, TipPlace } from '../lib/chart'
 import { compact, detectionLabel, duration, lowerFirst, money, percent, reasonCounts, share } from '../lib/metrics'
 import type { Axis, DetectionView, Summary } from '../lib/metrics'
@@ -204,7 +204,7 @@ export function Chart({ summaries, detection, matching, axis, beside, view, onSe
         {phoneKey && <a href="#measure-lead" aria-label="Back to cost chart">Cost chart<ArrowUp size={14} aria-hidden="true" /></a>}
       </div>
       {sharedKey && boundNote}
-      <div className="key-heading"><span>{tops.size} {grouping}{tops.size !== 1 && 's'}</span>{sharedKey && <span className="key-secondary">{byModel ? 'Method' : 'Model'}</span>}<span>Found</span>
+      <div className="key-heading"><span>{tops.size} {grouping}{tops.size !== 1 && 's'} plotted</span>{sharedKey && <span className="key-secondary">{byModel ? 'Method' : 'Model'}</span>}<span>Found</span>
         {axes.map(on => <span key={on} title={axisLabels[on]}>{on === 'doubt' ? 'Reviews affected' : paired ? shortAxis[on] : lowValueHeads[on]}</span>)}</div>
       {[...tops].map(([group, top]) => {
         const { configuration } = top.summary
@@ -294,7 +294,7 @@ export function Chart({ summaries, detection, matching, axis, beside, view, onSe
     {points.length > 0 && <ChartGuide title={guide ? 'How to read these charts' : undefined}><div className="plot-caption">
       {view === 'setups' && <span><span className="whisker-key" aria-hidden="true" />Rows are ordered by {lowerFirst(measure)}. The whisker spans this average with any one whole PR left out: sensitivity to these PRs, not a confidence interval.</span>}
       {view === 'tradeoff' && <GuideItem label="Table">Each {grouping} shows its setup with the highest detection among those with cost data. Select a {grouping} to compare its setups in the key and on the plot. Select it again to clear.</GuideItem>}
-      {view === 'tradeoff' && <GuideItem label="Panels">Both charts use the same detection scale. Point at a setup to highlight the same {grouping}. Use the arrow keys to move between setups. Select a point or press Enter to inspect its evidence. If dots overlap, choose a setup from the list.</GuideItem>}
+      {view === 'tradeoff' && <GuideItem label="Panels">Both charts use the same detection scale. Point at a setup to highlight the same {grouping}. Use the arrow keys to move between setups. Select a dot or its label, or press Enter to inspect evidence. If a tap could mean two setups, choose one from the list.</GuideItem>}
       {view === 'tradeoff' && <GuideItem label="Lines">Lines connect tested {other}s for the same {grouping}. Values between dots were not tested.{(pair === 'refuted' || pair === 'doubt') && ' The claims chart draws lines only on highlight. The shaded band spreads out setups with a value of zero.'}{!byModel && summaries.some(summary => summary.configuration.experimental) && ' A dashed line joins a skill experiment.'}</GuideItem>}
       {(view === 'tradeoff' || axis === 'doubt') && <GuideItem label="Unproven">An unproven claim is not shown to be false.</GuideItem>}
       {withheld.length > 0 && <span>Not plotted, {lowerFirst(measure)} unavailable: {withheld.map(row => `${row.reason} (${setups(row.count)})`).join(' ')}</span>}
@@ -356,10 +356,10 @@ function SetupRows({ grouping, points, measure, axis, scale, frontier, undecided
 }
 
 let measureContext: CanvasRenderingContext2D | null = null
-function textWidth(text: string) {
+function textWidth(text: string, size = 13) {
   measureContext ??= document.createElement('canvas').getContext('2d')
-  if (!measureContext) return text.length * 6.5
-  measureContext.font = `560 13px 'Geist Variable', system-ui, sans-serif`
+  if (!measureContext) return text.length * size / 2
+  measureContext.font = `560 ${size}px 'Geist Variable', system-ui, sans-serif`
   return measureContext.measureText(text).width
 }
 
@@ -430,7 +430,8 @@ function Scatter({ paired, grouping, points, found, dimensions, axis, scale, spo
     ...(width ? [{ left: plot.left, top: plot.top, right: plot.left + zeroBand + 30 + textWidth(hint), bottom: plot.top + 30 }] : []),
   ]
   const obstacles = [...marks, ...lines.filter(group => !outside(group.points[0]!)).flatMap(group => group.points.slice(1).flatMap((point, index) => along(group.points[index]!, point)))]
-  const request = (point: Plotted) => ({ id: point.summary.configuration.id, x: sx(point), y: py(point.y), width: textWidth(restingText(point.summary.configuration)), height: 16 })
+  const labelSize = width >= 760 ? 14 : 13
+  const request = (point: Plotted) => ({ id: point.summary.configuration.id, x: sx(point), y: py(point.y), width: textWidth(restingText(point.summary.configuration), labelSize), height: labelSize + 3 })
   const bounds = { left: plot.left + 2, right: width - 3, top: zeroBand ? plot.top : 2, bottom: plot.bottom - 2 }
   const shown = ordered.filter(point => spotlight ? !outside(point) : tops.has(point.summary.configuration.id))
   const distances = width < 600 ? [12, 22, 32, 42, 52, 62] : [12, 24, 36, 48, 60]
@@ -441,7 +442,7 @@ function Scatter({ paired, grouping, points, found, dimensions, axis, scale, spo
   const placed = [...clear, ...forced]
   const markedRequest = markedPoint && request(markedPoint)
   const lifted = markedPoint && markedRequest && width && !spotlight && !placed.some(label => label.id === marked)
-    ? placeLabels([markedRequest], marks, bounds, [12, 24])[0] ?? placeLabels([markedRequest], [], bounds, [12])[0] : undefined
+    ? placeLabels([markedRequest], marks, bounds, distances)[0] : undefined
   const labels = lifted ? [lifted, ...placed.filter(label => label.id !== marked && !overlaps(label.box, lifted.box))] : placed
   const xTicks = width ? spacedTicks(ticks(scale), px, tick => textWidth(tickLabel(axis, tick))) : []
   return <div ref={ref} className="tradeoff">
@@ -465,6 +466,8 @@ function Scatter({ paired, grouping, points, found, dimensions, axis, scale, spo
       {labels.map(label => {
         const point = points.find(item => item.summary.configuration.id === label.id)
         return point && <text key={`label-${label.id}`} x={label.x} y={label.y} textAnchor={label.anchor} dominantBaseline="middle"
+          aria-hidden="true" fontSize={labelSize} onMouseEnter={event => interactions.hover(label.id, event.currentTarget)} onMouseLeave={interactions.unhover}
+          onClick={() => { interactions.unhover(); onSelect(label.id) }}
           className={label.id === marked ? 'point-label marked' : marked && !spotlight ? 'point-label dimmed' : 'point-label'} style={{ fill: `color-mix(in srgb, ${color(point)} 45%, var(--ink))` }}>{restingText(point.summary.configuration)}</text>
       })}
     </svg>}
@@ -512,17 +515,22 @@ function ChartPoints({ found, color, points, axis, x, y, muted, onSelect, onOver
     const { id, short } = point.summary.configuration
     return { point, index, id, short, cx: x(point), cy: y(point.y) }
   })
-  const radius = 4.5
+  const radius = 4.5, targetRadius = 14
   const tabStop = marks.find(mark => mark.id === focused) ?? marks[0]
   const hovered = useRef<string | null>(null)
-  const nearest = (event: MouseEvent<SVGGElement>) => {
+  // Mobile Chrome can snap a synthesized click to a nearby circle, even between two dots.
+  type Position = Pick<MouseEvent, 'clientX' | 'clientY'>
+  const touch = useRef<Position | null>(null)
+  const hit = (event: MouseEvent<SVGGElement>, { clientX, clientY }: Position = event) => {
     const { left, top } = event.currentTarget.ownerSVGElement!.getBoundingClientRect()
-    const distance = (mark: typeof marks[number]) => Math.hypot(event.clientX - left - mark.cx, event.clientY - top - mark.cy)
-    return marks.reduce((best, mark) => distance(mark) < distance(best) ? mark : best)
+    const distance = (mark: typeof marks[number]) => Math.hypot(clientX - left - mark.cx, clientY - top - mark.cy)
+    return { selected: marks.reduce((best, mark) => distance(mark) < distance(best) ? mark : best), distance }
   }
   return <g role="group" aria-label="Use arrow keys to move between setups and Enter to inspect evidence"
+    onPointerDown={event => { touch.current = event.pointerType === 'touch' ? { clientX: event.clientX, clientY: event.clientY } : null }}
+    onPointerCancel={() => { touch.current = null }}
     onMouseMove={event => {
-      const mark = nearest(event)
+      const mark = hit(event).selected
       if (hovered.current === mark.id) return
       hovered.current = mark.id
       interactions.hover(mark.id, event.currentTarget.querySelectorAll('.chart-point')[mark.index]!)
@@ -530,14 +538,15 @@ function ChartPoints({ found, color, points, axis, x, y, muted, onSelect, onOver
     onMouseLeave={() => { hovered.current = null; interactions.unhover() }}
     onClick={event => {
       if (!event.detail) return
-      const selected = nearest(event)
-      const nearby = marks.filter(mark => mark !== selected && Math.hypot(mark.cx - selected.cx, mark.cy - selected.cy) < 2 * radius)
+      const { selected, distance } = hit(event, touch.current ?? event)
+      touch.current = null
+      const nearby = nearbyMarks(marks, selected, distance, radius, targetRadius)
       if (!nearby.length) { onSelect(selected.id); return }
       hovered.current = null
       interactions.unhover()
       onOverlap([selected.point, ...nearby.map(mark => mark.point)])
     }}>
-    {marks.map(({ id, cx, cy }) => <circle key={id} aria-hidden="true" className="point-target" cx={cx} cy={cy} r={14} fill="transparent" />)}
+    {marks.map(({ id, cx, cy }) => <circle key={id} aria-hidden="true" className="point-target" cx={cx} cy={cy} r={targetRadius} fill="transparent" />)}
     {marks.map(mark => {
       const { point, id, short, cx, cy } = mark
       return <g key={id} role="button" tabIndex={mark === tabStop ? 0 : -1} className={muted?.(point) ? 'chart-point muted' : 'chart-point'}
