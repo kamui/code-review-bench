@@ -384,7 +384,7 @@ fn new_round_requires_evidence_in_the_record_and_the_pinned_case() {
     let Value::Object(sheet) = &mut round else {
         panic!()
     };
-    sheet.insert("opened".into(), text("2026-12-22"));
+    sheet.insert("opened".into(), text("2026-12-23"));
     std::fs::write(
         root.0.join(round_path),
         pyjson::dumps(&round, &Dumps::default()),

@@ -756,7 +756,7 @@ pub(crate) fn requires_decision_evidence(repo: &Repo, path: &PyPath) -> bool {
         .ok()
         .and_then(|s| super::evidence::field(s, "opened"))
         .and_then(Value::as_str)
-        .is_some_and(|date| pyvalue::is_date(date) && date < "2026-12-22")
+        .is_some_and(|date| pyvalue::is_date(date) && date < "2026-12-23")
 }
 
 pub(crate) fn evidence_faults(repo: &Repo, record: &Value, path: &PyPath) -> Py<Vec<String>> {
