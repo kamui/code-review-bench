@@ -2317,10 +2317,38 @@ fn a_harness_stop_is_replaced_once_on_the_frozen_run_and_a_valid_review_never_is
     );
     fx.assert_blocked(
         fx.replace(RUN_A, "att-002"),
-        "run-a/att-002 is not a filed failure; a valid attempt is never replaced",
+        "run-a/att-002 is not a filed failure; a valid attempt is never replaced unless the owner voided it",
     );
     assert_eq!(fx.run(None), 0);
     assert_eq!(fx.launched().len(), 5);
+}
+
+#[test]
+fn a_valid_review_the_owner_voided_blocks_the_queue_until_it_is_replaced_once() {
+    let fx = fake();
+    assert_eq!(fx.run(None), 0, "{:?}", fx.events());
+    let deviations = fx.run_dir(RUN_A).join("deviations");
+    fs::create_dir_all(&deviations).expect("a directory");
+    fs::write(
+        deviations.join("att-001.json"),
+        r#"{"predecessor": "att-001", "cause": "owner-voided", "ruled_by": "owner", "reason": "Wrote to /tmp."}"#,
+    )
+    .expect("a void");
+    fx.assert_blocked(
+        fx.run(None),
+        "run-a/att-001: diagnosed as owner-voided; replace it before the queue goes on",
+    );
+    let before = fx.open(RUN_A).filed.len();
+    assert_eq!(fx.replace(RUN_A, "att-001"), 0, "{:?}", fx.events());
+    let run = fx.open(RUN_A);
+    assert_eq!(run.filed.len(), before + 1);
+    let (_, last) = run.filed.last_key_value().expect("the replacement");
+    assert_eq!(get(last, "predecessor").py_str(), "att-001");
+    fx.assert_blocked(
+        fx.replace(RUN_A, "att-001"),
+        "run-a/att-001 already has the replacement",
+    );
+    assert_eq!(fx.run(None), 0);
 }
 
 #[test]

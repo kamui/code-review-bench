@@ -105,7 +105,9 @@
 //! captured in the failed attempt, or a valid completed attempt of the same arm. Without one it is a first-call
 //! rejection, and like `setup-rejection` it stops the arm: the queue skips that arm's remaining cells and goes on
 //! with the others. `skill-timeout` and `reviewer-stop`, a reviewer that ended its own session without a result,
-//! are kept as the cell's result and never replaced. A valid attempt is never replaced.
+//! are kept as the cell's result and never replaced. A valid attempt is never replaced unless the owner voided it:
+//! `confirmed-leak`, or `owner-voided` with `"ruled_by": "owner"`. A voided attempt blocks the queue until it is
+//! replaced.
 //!
 //! A failed attempt with no diagnosis stopped at the plan's model limit when its retained `stdout.jsonl` records the
 //! Claude client's `model_requires_usage_credits` error. The queue treats it as a quota stop, not a reviewer failure,
@@ -172,6 +174,7 @@
 //! Exit codes: 0 done, stopped at the quota, or printed; 1 blocked or refused, with the reasons on stdout; 2 an
 //! input is missing or a helper failed, named on stderr.
 
+use crate::current_grading::VOID_CAUSES;
 use crate::grade::runtime::{self as rust_runtime, Checked};
 use crate::normalize_review::{utc_now, utc_stamp};
 use crate::pyjson::{self, Dumps, Duplicates, Object, Value};
@@ -214,8 +217,8 @@ const EXIT_POLL_SECONDS: f64 = 0.25;
 const FIRST_CLAIM_POLL_SECONDS: f64 = 0.1;
 pub const SCAN_GAP_SECONDS: f64 = 0.2;
 pub const UNREADABLE_WAIT_SECONDS: f64 = 5.0;
-const CAUSES: &str = "['harness-invalid', 'harness-stop', 'reviewer-stop', 'setup-rejection', 'skill-timeout', \
-                      'transient-capacity']";
+const CAUSES: &str = "['confirmed-leak', 'harness-invalid', 'harness-stop', 'owner-voided', 'reviewer-stop', \
+                      'setup-rejection', 'skill-timeout', 'transient-capacity']";
 
 static ENDED: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?m)^exit=-?\d+$").expect("pattern"));
 static PINNED_NAME: LazyLock<Regex> = LazyLock::new(|| {
@@ -239,7 +242,7 @@ fn replaced(cause: &str) -> Option<bool> {
     match cause {
         "harness-invalid" => Some(false),
         "harness-stop" | "transient-capacity" => Some(true),
-        _ => None,
+        _ => VOID_CAUSES.contains(&cause).then_some(false),
     }
 }
 
@@ -2493,6 +2496,11 @@ impl Failed {
     }
 }
 
+/// Whether the filed attempt gives its cell no usable review: it is not valid, or the owner voided it.
+fn failed(run: &Run, attempt: &str, record: &Value) -> Q<bool> {
+    Ok(!is_valid(record) || run_cell::owner_voided(run, attempt)?)
+}
+
 /// The failed attempts with no successor, each with its verdict.
 fn failures(run: &Run) -> Q<Vec<Failed>> {
     let predecessors: Vec<&Value> = run
@@ -2503,10 +2511,10 @@ fn failures(run: &Run) -> Q<Vec<Failed>> {
         .collect();
     let mut rows = Vec::new();
     for (attempt, record) in &run.filed {
-        if is_valid(record)
-            || predecessors
-                .iter()
-                .any(|predecessor| predecessor.py_eq(&text(attempt)))
+        if predecessors
+            .iter()
+            .any(|predecessor| predecessor.py_eq(&text(attempt)))
+            || !failed(run, attempt, record)?
         {
             continue;
         }
@@ -3798,11 +3806,14 @@ fn replace(session: &mut Session<'_, '_>, run_id: &str, attempt: &str) -> Q<u8> 
     if !assessed.blocked.is_empty() {
         return Err(Failure::Blocked(assessed.blocked));
     }
-    let Some(record) = run.filed.get(attempt).filter(|record| !is_valid(record)) else {
-        return blocked(format!(
-            "{}/{attempt} is not a filed failure; a valid attempt is never replaced",
-            run.id
-        ));
+    let record = match run.filed.get(attempt) {
+        Some(record) if failed(run, attempt, record)? => record,
+        _ => {
+            return blocked(format!(
+                "{}/{attempt} is not a filed failure; a valid attempt is never replaced unless the owner voided it",
+                run.id
+            ));
+        }
     };
     let successor = run
         .claimed

@@ -20,8 +20,9 @@
 //! - `--next` takes the first `sealed_order` cell with no attempt; `--cell` names a planned cell with no attempt.
 //!   A cell with an attempt is only ever re-run by `--replace`.
 //! - `--replace` re-runs the cell of a filed `harness-invalid` attempt, or of a `stopped` attempt when
-//!   `--stopped-by-harness` says the harness stopped it (a session-limit notice). A valid miss, a false finding or
-//!   a skill timeout is not a rerun opportunity.
+//!   `--stopped-by-harness` says the harness stopped it (a session-limit notice), or of an attempt the owner voided
+//!   in the run's `deviations/` (`confirmed-leak` or `owner-voided`), whatever its disposition. A valid miss, a
+//!   false finding or a skill timeout is not a rerun opportunity.
 //! - Attempts claimed plus this one must fit `max_attempts`; replacements used plus this one must fit
 //!   `replacements`; attempts in flight must be fewer than `max_in_flight`.
 //! - Spend must fit: filed attempts at their priced total (when the total is unknown, the attempt's whole
@@ -94,6 +95,7 @@
 //! pin drifted, the cell is not eligible, or a cap does not fit, with the reason on stdout; 2 an input is missing or
 //! a helper failed, named on stderr.
 
+use crate::current_grading;
 use crate::execution_policy;
 use crate::file_attempt;
 use crate::normalize_review::utc_stamp;
@@ -941,6 +943,20 @@ fn check_target(run: &Run, context: &Context<'_>, target: &str) -> R<PathBuf> {
     Ok(directory)
 }
 
+/// Whether the owner voided the filed attempt in the run's `deviations/`.
+pub(crate) fn owner_voided(run: &Run, attempt: &str) -> R<bool> {
+    let directory = PyPath::new(run.dir.as_os_str().as_bytes());
+    match current_grading::voided(&directory, |id| run.filed.contains_key(id)) {
+        Ok(found) => Ok(found.iter().any(|(id, _)| id == attempt)),
+        Err(current_grading::Failure::Inconsistent(message)) => {
+            refuse(String::from_utf8_lossy(&message))
+        }
+        Err(
+            current_grading::Failure::Input(message) | current_grading::Failure::Crash(message),
+        ) => Err(Failure::Input(message)),
+    }
+}
+
 /// The cell to dispatch, with its predecessor and replacement index, or a refusal.
 pub(crate) fn choose(run: &Run, choice: &Choice, reason: Option<&str>) -> R<Object> {
     let mut attempted: BTreeMap<String, Vec<String>> = BTreeMap::new();
@@ -1008,11 +1024,12 @@ pub(crate) fn choose(run: &Run, choice: &Choice, reason: Option<&str>) -> R<Obje
             }
             let disposition = get(record, "disposition").py_str();
             if !(disposition.starts_with("harness-invalid")
-                || (disposition.starts_with("stopped") && *stopped_by_harness))
+                || (disposition.starts_with("stopped") && *stopped_by_harness)
+                || owner_voided(run, attempt)?)
             {
                 return refuse(format!(
-                    "{attempt} is {}: only a harness-invalid attempt, or a stopped one with --stopped-by-harness, \
-                     is replaced; a miss or a skill timeout never is",
+                    "{attempt} is {}: only a harness-invalid attempt, a stopped one with --stopped-by-harness, or one \
+                     the owner voided is replaced; a miss or a skill timeout never is",
                     pytext::repr_str(&disposition)
                 ));
             }
@@ -2440,6 +2457,28 @@ mod tests {
             Some("x"),
             "a miss or a skill timeout never is",
         );
+        let void = fixture.run_dir.join("deviations/void.json");
+        put(
+            &void,
+            r#"{"predecessor": "att-001", "cause": "owner-voided", "reason": "Wrote to /tmp."}"#,
+        );
+        refused(
+            &run,
+            &replace("att-001", false),
+            Some("x"),
+            r#"must carry "ruled_by": "owner""#,
+        );
+        put(
+            &void,
+            r#"{"predecessor": "att-001", "cause": "owner-voided", "ruled_by": "owner", "reason": "Wrote to /tmp."}"#,
+        );
+        refused(
+            &run,
+            &replace("att-001", false),
+            None,
+            "--replace needs --reason",
+        );
+        fs::remove_file(&void).expect("remove");
         refused(
             &run,
             &replace("att-002", false),
