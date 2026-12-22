@@ -2,7 +2,7 @@ import { Fragment, useId, useRef, useState } from 'react'
 import type { CSSProperties, DOMAttributes, FocusEvent, MouseEvent, ReactNode } from 'react'
 import { Modal } from '@mantine/core'
 import { useElementSize } from '@mantine/hooks'
-import { ArrowDown, ArrowUpLeft, ChevronRight, ChevronUp } from 'lucide-react'
+import { ArrowDown, ArrowUpLeft, ChevronDown, ChevronRight } from 'lucide-react'
 import { groupPaths, logScale, overlaps, paretoFrontier, placeLabels, position, sideTip, sqrtScale, ticks, tipPlace } from '../lib/chart'
 import type { Scale, TipPlace } from '../lib/chart'
 import { compact, detectionLabel, duration, lowerFirst, money, percent, reasonCounts, share } from '../lib/metrics'
@@ -137,6 +137,11 @@ export function Chart({ summaries, detection, matching, axis, beside, view, onSe
     const group = groupOf(point)
     if (!tops.has(group)) tops.set(group, point)
   }
+  const alternatives = new Map<string, Point[]>()
+  for (const point of points) {
+    const group = groupOf(point)
+    if (point.summary !== tops.get(group)?.summary) alternatives.set(group, [...alternatives.get(group) ?? [], point])
+  }
   const pinned = pinnedGroup && tops.has(pinnedGroup) ? pinnedGroup : null
   const lows = new Map<string, (typeof measured)[number]>()
   for (const point of [...measured].sort((left, right) => left.x - right.x || right.y - left.y)) {
@@ -185,16 +190,17 @@ export function Chart({ summaries, detection, matching, axis, beside, view, onSe
         const { method, model, effort } = setupParts(configuration)
         const methodName = <>{method}{configuration.experimental && <span className="row-tag">Experiment</span>}</>
         const expanded = pinned === group
-        const alternatives = expanded ? points.filter(point => groupOf(point) === group && point.summary !== top.summary) : []
+        const others = alternatives.get(group)
+        const action = expanded ? 'Clear highlight' : others ? `Compare ${setups(others.length + 1)}` : `Highlight ${grouping}`
         return <Fragment key={group}>
-          <button type="button" {...groupEvents(group, configuration.id)} aria-expanded={expanded}
-            aria-label={`${setupLabel(configuration)}, ${percent(top.y, 0)} found, ${valuesLabel(top)}. ${expanded ? 'Clear highlight' : `Highlight ${grouping} and compare setups`}`}>
+          <button type="button" {...groupEvents(group, configuration.id)} aria-expanded={others ? expanded : undefined}
+            aria-label={`${setupLabel(configuration)}, ${percent(top.y, 0)} found, ${valuesLabel(top)}. ${action}`}>
             <span className="key-method"><Mark configuration={configuration} color={seriesColor(configuration, grouping)} />{byModel ? model || configuration.short : methodName}
-              {expanded && <ChevronUp size={14} aria-hidden="true" />}</span>
+              {others && <ChevronDown size={14} aria-hidden="true" />}</span>
             <span className="key-model">{byModel ? methodName : <><VendorMark configuration={configuration} />{model}</>}{effort && ` · ${effort}`}</span>
             {cells(top)}
           </button>
-          {alternatives.map(point => {
+          {expanded && others?.map(point => {
             const setup = point.summary.configuration
             const parts = setupParts(setup)
             const highlight = () => linked?.point(setup.id)
@@ -541,11 +547,13 @@ function Tooltip({ point, measure, axes, place }: { point: Point; measure: strin
       const metric = metricOf(summary, axis), bounded = boundedOn(summary, axis)
       const note = metric === null || bounded ? summary.reasons[axis]
         : axis === 'doubt' ? `Refuted or unproven claims across ${summary.card.reliability.admitted} admitted reviews` : undefined
-      return row(axis, axis === 'doubt' ? 'Reviews affected' : shortAxis[axis], formatMetric(axis, metric, point.starred, bounded), note)
+      const label = axis === 'doubt' ? 'Reviews affected' : bounded && axis === 'cost' ? 'Minimum cost per trial' : shortAxis[axis]
+      return row(axis, label, formatMetric(axis, metric, point.starred, bounded), note)
     }),
     axes.includes('time') && summary.time && <span key="time" className="tip-note">Mean {duration(summary.time.mean)} · middle 50% {duration(summary.time.q1)} to {duration(summary.time.q3)} · {summary.time.reviews} timed trials</span>,
     row('count', `Trials admitted, ${summary.tasks} PRs`, `${summary.admitted} of ${summary.trials}`, summary.completed < summary.trials && `${summary.completed} complete`),
     summary.configuration.builtin ? row('method', 'Method', 'Built-in reviewer') : row('skill', 'Skill', skillReleaseLabel([summary.configuration])),
+    <span className="tip-keys" key="keys">Arrow keys move between setups. Enter opens evidence.</span>,
   ]
   return <div className={place.side ? `chart-tip side-${place.side}` : place.below ? 'chart-tip below' : 'chart-tip'} role="presentation" style={{ left: place.left, top: place.top }}><strong><SetupName configuration={summary.configuration} mark={false} /></strong>{lines}</div>
 }

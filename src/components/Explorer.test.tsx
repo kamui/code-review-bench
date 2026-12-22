@@ -308,6 +308,8 @@ describe('overview', () => {
     expect(text(overview)).toContain('Lines connect tested methods for the same model')
     expect(text(overview)).toContain('9 known problems weighted equally')
     expect(text(overview)).toContain('Compare costs')
+    expect(overview).toMatch(/aria-expanded="false" aria-label="[^"]+Compare \d+ setups"/)
+    expect(overview).toMatch(/aria-pressed="false" aria-label="[^"]+Highlight model"/)
     expect(text(overview)).toContain('Select a model to compare its setups in the key and on the plot.')
     expect(text(overview)).toContain('Some costs are minimums.')
     expect(text(overview)).toContain('Compare detection and recorded costs')
