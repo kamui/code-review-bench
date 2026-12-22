@@ -57,7 +57,10 @@ case "$1 $2" in
  authorize) touch approved;;
  status) echo '{"saved":1,"planned":1,"unsettled":[],"spentUpperUsd":1}';;
  esac;;
-"evaluator-audit compare") echo '{"units":[{"id":"private/att-001#c1","unit":"claim","agreement":false,"strata":["some"],"first":{"result":"unsupported"},"second":{"result":"refuted"}}]}' > bench/grading/current/audit/seed/comparison.json;;
+"evaluator-audit compare")
+ sample=bench/grading/current/audit/seed/sample.json
+ digest=$(sha256sum "$sample" | cut -d' ' -f1)
+ echo '{"sample":{"path":"'"$sample"'","sha256":"'"$digest"'"},"units":[{"id":"private/att-001#c1","unit":"claim","agreement":false,"strata":["some"],"first":{"result":"unsupported"},"second":{"result":"refuted"}}]}' > bench/grading/current/audit/seed/comparison.json;;
 esac"#,
     );
     script(

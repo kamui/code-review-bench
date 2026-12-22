@@ -141,11 +141,8 @@ fn contradiction(record: &Value) -> Result<(), String> {
     Ok(())
 }
 
-fn audit_requirements(record: &Value, row: &Value) -> Result<(), String> {
+fn audit_requirements(record: &Value, row: &Value, subject: &str) -> Result<(), String> {
     let kind = text(row, "unit")?;
-    let id = text(row, "id")?;
-    let subject = id.rsplit_once('#').map(|(_, id)| id).unwrap_or(id);
-    let subject = subject.strip_prefix("pre-existing:").unwrap_or(subject);
     let pairs = field(record, "decision_evidence")
         .and_then(|e| field(e, "comparisons"))
         .and_then(Value::as_array)
@@ -223,14 +220,25 @@ pub(crate) fn check_requirements(repo: &Repo, record: &Value) -> Result<(), Stri
     }
     let doc = repo.load(&path_of(pin)?).map_err(|e| e.describe())?;
     let id = text(filing, "unit")?;
-    let row = field(&doc, "units")
-        .and_then(Value::as_array)
-        .and_then(|rows| {
-            rows.iter()
-                .find(|r| field(r, "id").and_then(Value::as_str) == Some(id))
-        })
-        .ok_or("missing reconciliation comparison unit")?;
-    audit_requirements(record, row)
+    fn unit<'a>(document: &'a Value, id: &str) -> Result<&'a Value, String> {
+        field(document, "units")
+            .and_then(Value::as_array)
+            .and_then(|rows| {
+                rows.iter()
+                    .find(|row| field(row, "id").and_then(Value::as_str) == Some(id))
+            })
+            .ok_or_else(|| format!("missing reconciliation unit {id}"))
+    }
+    let row = unit(&doc, id)?;
+    if text(row, "unit")? == "control-review" {
+        return Ok(());
+    }
+    let sample_pin = field(&doc, "sample").ok_or("missing reconciliation sample pin")?;
+    if !super::record::pinned(repo, sample_pin).map_err(|e| e.describe())? {
+        return Err("invalid reconciliation sample pin".into());
+    }
+    let sample = repo.load(&path_of(sample_pin)?).map_err(|e| e.describe())?;
+    audit_requirements(record, row, text(unit(&sample, id)?, "subject")?)
 }
 
 pub(super) fn faults(repo: &Repo, record: &Value) -> Py<Vec<String>> {
@@ -417,16 +425,70 @@ mod tests {
         };
         let one = pair("GT-1").replace("Dropped retry", "c4");
         let both = format!("{one},{}", pair("GT-1").replace("Dropped retry", "c5"));
-        assert!(audit_requirements(&recon(&format!(r#""comparisons":[{one}]"#)), &review).is_err());
-        assert!(audit_requirements(&recon(&format!(r#""comparisons":[{both}]"#)), &review).is_ok());
+        assert!(
+            audit_requirements(
+                &recon(&format!(r#""comparisons":[{one}]"#)),
+                &review,
+                "GT-1"
+            )
+            .is_err()
+        );
+        assert!(
+            audit_requirements(
+                &recon(&format!(r#""comparisons":[{both}]"#)),
+                &review,
+                "GT-1"
+            )
+            .is_ok()
+        );
         let claim = json(
             r#"{"id":"att#c1","unit":"claim","first":{"result":"refuted"},"second":{"result":"unproven"}}"#,
         );
         let unknown = r#""no_pair":"One exit status","refutation":{"unknown":"Status was lost"}"#;
-        assert!(audit_requirements(&recon(unknown), &claim).is_err());
+        assert!(audit_requirements(&recon(unknown), &claim, "c1").is_err());
         assert!(
-            audit_requirements(&recon(&unknown.replace("unknown", "contradiction")), &claim)
-                .is_ok()
+            audit_requirements(
+                &recon(&unknown.replace("unknown", "contradiction")),
+                &claim,
+                "c1"
+            )
+            .is_ok()
         );
+    }
+
+    #[test]
+    fn reconciliation_preserves_the_pinned_samples_exact_subject() {
+        use std::fs;
+        let dir = std::env::temp_dir().join(crate::clean_context::uuid4().unwrap());
+        fs::create_dir(&dir).unwrap();
+        let save = |path: &str, document: String| {
+            fs::write(dir.join(path), &document).unwrap();
+            format!(
+                r#"{{"path":"{path}","sha256":"{}"}}"#,
+                crate::sha256::hex_digest(document.as_bytes())
+            )
+        };
+        let subject = "pre-existing:section#c1";
+        let family = "GT#1";
+        let unit = format!("attempt#{subject}");
+        let sample = save(
+            "sample.json",
+            format!(r#"{{"units":[{{"id":"{unit}","subject":"{subject}"}}]}}"#),
+        );
+        let compared = save(
+            "comparison.json",
+            format!(
+                r#"{{"sample":{sample},"units":[{{"id":"{unit}","unit":"claim","first":{{"result":"problem","says_what":{{"{family}":"yes"}}}},"second":{{"result":"unproven"}}}}]}}"#
+            ),
+        );
+        let repo = Repo::new(dir.as_os_str().as_encoded_bytes());
+        for (name, valid) in [(subject, true), ("c1", false), ("section#c1", false)] {
+            let comparison = pair(family).replace("Dropped retry", name);
+            let record = json(&format!(
+                r#"{{"decision_type":"reconciliation","filing":{{"comparison":{compared},"unit":"{unit}"}},"answers":[],"decision_evidence":{{"comparisons":[{comparison}]}}}}"#
+            ));
+            assert_eq!(check_requirements(&repo, &record).is_ok(), valid, "{name}");
+        }
+        fs::remove_dir_all(dir).unwrap();
     }
 }
