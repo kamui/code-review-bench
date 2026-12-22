@@ -1,4 +1,4 @@
-import { Fragment, useId, useRef, useState } from 'react'
+import { createContext, Fragment, useContext, useId, useRef, useState } from 'react'
 import type { CSSProperties, DOMAttributes, FocusEvent, MouseEvent, ReactNode } from 'react'
 import { Modal } from '@mantine/core'
 import { useElementSize } from '@mantine/hooks'
@@ -14,6 +14,7 @@ import { VendorMark } from './VendorMark'
 
 type ChartView = 'setups' | 'tradeoff'
 type Grouping = 'model' | 'method'
+export const SeriesGrouping = createContext<Grouping>('model')
 
 const modelPalette = ['claude-fable-5-2', 'claude-opus-5-5', 'gemini-4-neon', 'gpt-6.3-astra', 'gpt-6.1-sol',
   'gpt-6-astra', 'gpt-6.1-terra', 'claude-sonnet-5-5', 'claude-fable-5-1', 'gpt-6-luna', 'claude-haiku-5-5']
@@ -37,7 +38,7 @@ const seriesKeys: Record<string, string> = {
   'review-code/v5b-30-x382': 'review-a', 'review-code/9aeab17': 'review-b', 'review-code/0d8dd70': 'review-c',
 }
 
-export function reviewColor(configuration: Pick<Configuration, 'method' | 'reviewEdition'>) {
+function reviewColor(configuration: Pick<Configuration, 'method' | 'reviewEdition'>) {
   return `var(--series-${seriesKeys[`${configuration.method}/${configuration.reviewEdition}`] ?? seriesKeys[configuration.method] ?? 'other'})`
 }
 
@@ -47,8 +48,9 @@ export function Mark({ configuration, size = 10, color = reviewColor(configurati
 }
 
 export function SetupName({ configuration, mark = true }: { configuration: Configuration; mark?: boolean }) {
+  const grouping = useContext(SeriesGrouping)
   const { method, model, effort } = setupParts(configuration)
-  return <span className="setup-name">{mark && <Mark configuration={configuration} size={10} />}
+  return <span className="setup-name">{mark && <Mark configuration={configuration} color={seriesColor(configuration, grouping)} />}
     <span className="setup-name-text"><span className="setup-method">{method}</span>{model && <><span className="setup-sep"> / </span><span className="setup-model"><VendorMark configuration={configuration} />{model}
       {effort && <><span className="setup-sep setup-dot"> / </span>{effort}</>}</span></>}</span></span>
 }
@@ -187,7 +189,7 @@ export function Chart({ summaries, detection, matching, axis, beside, view, onSe
     </>
     return <aside ref={sharedKey ? keyRef : undefined} tabIndex={sharedKey ? -1 : undefined} className="method-key" data-group={grouping} data-shared={sharedKey || undefined} aria-label={`Most problems found by ${grouping}`}>
       <div className="key-intro">
-        <span>Each dot is a setup. Each {grouping} lists its highest detection first.</span>
+        <span>Each dot is a setup. {axes.includes('cost') && `Lines connect ${other}s tested with the same ${grouping}. `}Most found first per {grouping}.</span>
         {sharedKey && !paired && <a href="#measure-lead" aria-label="Back to cost chart">Cost chart<ArrowUp size={14} aria-hidden="true" /></a>}
       </div>
       {sharedKey && boundNote}
@@ -235,7 +237,7 @@ export function Chart({ summaries, detection, matching, axis, beside, view, onSe
         : <div className="twin">{panels.map((panel, index) => <div className="scatter-panel" key={panel.on}>
           {index === 1 && comparison}
           <div className="chart-comparison">
-            <Scatter grouping={grouping} points={panel.points} dimensions={`${lowerFirst(measure)} against ${lowerFirst(axisLabels[panel.on])}`}
+            <Scatter paired={paired} grouping={grouping} points={panel.points} dimensions={`${lowerFirst(measure)} against ${lowerFirst(axisLabels[panel.on])}`}
               found={measure} axis={panel.on} scale={panel.scale} spotlight={pinned ?? previewGroup} marked={hovered?.id ?? linked?.id ?? null} tops={topIds} onSelect={pinAndSelect} interactions={interactions} height={height} />
             {!sharedKey && keyFor([panel.on])}
             {index === 0 && sharedKey && !paired && tops.size > 0 && <div className="key-jump">
@@ -372,15 +374,15 @@ const labelOf = (points: Point[], style: Grouping | 'short' | 'full') => {
 
 type Plotted = Point & { x: number; y: number }
 
-function Scatter({ grouping, points, found, dimensions, axis, scale, spotlight, marked, tops, onSelect, interactions, height = 400 }: {
-  grouping: Grouping; found: string; dimensions: string; points: Plotted[]; axis: Axis; scale: Scale; spotlight: string | null; marked: string | null; tops: Set<string>; onSelect: (id: string) => void; interactions: Interactions; height?: number
+function Scatter({ paired, grouping, points, found, dimensions, axis, scale, spotlight, marked, tops, onSelect, interactions, height = 400 }: {
+  paired?: boolean; grouping: Grouping; found: string; dimensions: string; points: Plotted[]; axis: Axis; scale: Scale; spotlight: string | null; marked: string | null; tops: Set<string>; onSelect: (id: string) => void; interactions: Interactions; height?: number
 }) {
   const { ref, width } = useElementSize()
   const corner = useId()
   const [choices, setChoices] = useState<Plotted[]>([])
   const zeros = points.filter(point => point.x === 0).length
   const zeroBand = scale.kind === 'sqrt' && zeros > 2 ? Math.min(80, Math.max(60, width * .16)) : 0
-  const margin = { top: zeroBand ? 26 : 18, right: 22, bottom: 50, left: 40 }
+  const margin = { top: paired || zeroBand ? 26 : 18, right: 22, bottom: 50, left: 40 }
   const plot = { left: margin.left, right: Math.max(margin.left + 1, width - margin.right), top: margin.top, bottom: height - margin.bottom }
   const px = (value: number) => value === 0 && zeroBand ? plot.left + zeroBand / 2 : position(scale, value, plot.left + zeroBand, plot.right)
   const py = (value: number) => plot.bottom - value / 100 * (plot.bottom - plot.top)

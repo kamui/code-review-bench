@@ -313,7 +313,7 @@ describe('overview', () => {
   test('defaults to model lines and groups the same charts by method on request', () => {
     const main = markup(fixture, 'scorecard')
     expect(main).toContain('checked="" value="model"')
-    expect(text(main)).toContain('Each dot is a setup. Each model lists its highest detection first.')
+    expect(text(main)).toContain('Each dot is a setup. Lines connect methods tested with the same model. Most found first per model.')
     expect(text(main)).not.toContain('By setup')
     expect(text(overview)).toContain('Lines connect tested methods for the same model')
     expect(text(overview)).toContain('9 known problems weighted equally')
@@ -328,11 +328,24 @@ describe('overview', () => {
     expect(text(overview)).toContain('Compare detection and recorded costs')
     const methods = markup(fixture, 'scorecard', { chart: 'skills' })
     expect(methods).toContain('checked="" value="method"')
-    expect(text(methods)).toContain('Each dot is a setup. Each method lists its highest detection first.')
+    expect(text(methods)).toContain('Each dot is a setup. Lines connect models tested with the same method. Most found first per method.')
     expect(text(methods)).toContain('Lines connect tested models for the same method')
     for (const rendered of [main, methods]) {
       expect(rendered).toContain('Cost vs Serious problems found')
       expect(rendered).toContain('Refuted or unproven claims vs Serious problems found')
+    }
+  })
+
+  test('keeps setup marks and table bars in the chart grouping colors', () => {
+    for (const [chart, palette] of [['models', 'model'], ['skills', 'series']] as const) {
+      const html = markup(fixture, 'scorecard', { chart })
+      const table = html.split('aria-label="Detection by impact band and average"')[1]?.split('</table>')[0] ?? ''
+      const marks = [...table.matchAll(/--mark-color:var\(--([\w-]+)\)/g)].map(match => match[1])
+      expect(marks.length).toBeGreaterThan(0)
+      for (let i = 0; i < marks.length; i += 2) {
+        expect(marks[i]).toStartWith(`${palette}-`)
+        expect(marks[i + 1]).toBe(marks[i])
+      }
     }
   })
 

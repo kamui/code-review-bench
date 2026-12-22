@@ -13,7 +13,7 @@ import type { Axis, Reading } from '../lib/metrics'
 import { estimators, leaderboard, matched, meanTaskRecall, overviewOrder, pendingCandidates, referenceCoverage } from '../lib/scoring'
 import { axes, clearedSearch, inspectionOf, inspectionParams, listParam, listValue, unlessDefault } from '../lib/view'
 import type { ExplorerSearch, Inspection, Section } from '../lib/view'
-import { Chart, Mark, seriesColor, setupParts } from './Chart'
+import { Chart, Mark, seriesColor, SeriesGrouping, setupParts } from './Chart'
 import { EvidenceDrawer } from './EvidenceDrawer'
 import { MethodologyViews } from './MethodologyViews'
 import { Overview } from './Overview'
@@ -210,7 +210,7 @@ export function Dashboard({ dataset: recorded, page, search, onSearch, now = new
     concern && { label: `Task concern: ${concern}`, clear: () => setConcern(null) }, findingConcern && { label: `Findings: ${findingConcern}`, clear: () => setFindingConcern(null) },
   ].flatMap(item => item ? [item] : [])
   const hero = heroCounts(dataset)
-  return <>
+  return <SeriesGrouping.Provider value={grouping}>
     <header className="site-header"><Container size="xl" className="nav-inner">
       <Link className="brand" to="/" search={{ ...clearedSearch, edition: search.edition }} hash={undefined} aria-label="codereviewbench home"><span className="brand-mark"><CodeXml size={22} strokeWidth={2} /></span><span>code<span className="brand-review">review</span>bench<span className="brand-dot">.</span></span></Link>
       <div className="header-links">
@@ -420,7 +420,7 @@ export function Dashboard({ dataset: recorded, page, search, onSearch, now = new
         <Text size="xs" c="dimmed">© <Anchor href="https://jackchu.com/" target="_blank" rel="noreferrer" c="dimmed" inherit>Jack Chu</Anchor></Text></nav></footer>
     </Container>
     <EvidenceDrawer dataset={dataset} results={summaries} band={band} estimator={estimator} inspection={inspection} now={now} onChange={inspect()} />
-  </>
+  </SeriesGrouping.Provider>
 }
 
 const methodName = (configuration: Configuration) => configuration.builtin ? configuration.method === 'codex' ? 'Codex built-in' : 'Claude built-in' : `/${configuration.method}`

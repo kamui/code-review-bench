@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useContext, useState } from 'react'
 import type { ReactNode } from 'react'
 import { ArrowLeftRight, ChartNoAxesCombined, ChevronDown, CircleCheck, ScanSearch, TableProperties } from 'lucide-react'
 import { Group, Menu, Paper, Select, Stack, Switch, Table, Tabs, Text, Title } from '@mantine/core'
@@ -10,7 +10,7 @@ import type { ConditionalMetric, Estimator, PreExistingLabel, Scorecard, Selecti
 import { scorecardTabs } from '../lib/view'
 import type { Inspection, ScorecardTab, Section } from '../lib/view'
 import { ClaimLabels } from './ClaimLabels'
-import { reviewColor, SetupName, setupLabel, setupParts } from './Chart'
+import { seriesColor, SeriesGrouping, SetupName, setupLabel, setupParts } from './Chart'
 import { costNote, costText, DataTable, Disclosure, Referenced, Rich, Value } from './Reading'
 import { SeriousMisses } from './SeriousMisses'
 import type { Column } from './Reading'
@@ -47,7 +47,8 @@ export function MethodologyViews({ fullTable, dataset, configurations, cards, se
   const rows = overviewOrder(byName, row => ({ name: row.configuration.short, card: row.card }), { column: 'detection', direction: 'descending' }, band, estimator)
   type Row = (typeof rows)[number]
   const key = (row: Row) => row.configuration.id
-  const tint = (row: Row) => reviewColor(row.configuration)
+  const grouping = useContext(SeriesGrouping)
+  const tint = (row: Row) => seriesColor(row.configuration, grouping)
   const setup: Column<Row> = { label: 'Setup', value: row => row.configuration.short, render: row => <SetupName configuration={row.configuration} /> }
   const short = (id: string) => {
     const configuration = configurations.find(item => item.id === id)
