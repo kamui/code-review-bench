@@ -159,7 +159,7 @@ export function Overview({ summaries, detection, axis, matching, basis, onSelect
         <header className="measure-head"><h3 id="measure-lead" tabIndex={-1}>Cost{sideBySide && ` and ${lowerFirst(secondLabel)}`} vs {foundLabels[detection.band]}</h3>
           {sideBySide && comparison}
           <p className="lead-about"><span className="lead-scope">{basis.prs} shared PR{basis.prs !== 1 && 's'} · {basis.problems} {detection.band === 'all' ? 'known' : lowerFirst(bandLabels[detection.band])} problem{basis.problems !== 1 && 's'}{detection.estimator === 'equalProblem' ? ' weighted equally' : ' · PRs weighted equally'}</span>
-            {hasMinimumCost && <span className="cost-caveat">Some costs are minimums.</span>}</p>
+            {hasMinimumCost && <span className="cost-caveat">Some setups may cost more than shown.</span>}</p>
           {sideBySide && reviewShare}</header>
         <Chart key={grouping} grouping={grouping} sharedKey={wide === false || sideBySide} summaries={summaries} detection={detection} matching={matching} axis="cost" beside={second} paired={sideBySide} view="tradeoff"
           comparison={!sideBySide && <header className="comparison-head"><div><h3>{secondLabel} vs {foundLabels[detection.band]}</h3>{reviewShare}</div>{comparison}</header>} height={chartHeight} onSelect={onSelect} linked={{ id: active, point: setFocus, pin }}

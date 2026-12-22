@@ -157,6 +157,7 @@ export function Dashboard({ dataset: recorded, page, search, onSearch, now = new
   })
   const summaries = overviewOrder(comparisonSummaries.filter(row => activeIds.includes(row.configuration.id)),
     row => ({ name: row.configuration.short, card: row.card }), { column: 'detection', direction: 'descending' }, band, estimator)
+  const plottedModels = new Set(summaries.flatMap(row => row.detection !== null && row.cost !== null ? row.configuration.models : []))
   const topFound = (group: Pick<Configuration, 'method' | 'reviewEdition'>) => Math.max(-1, ...summaries
     .filter(row => row.configuration.method === group.method && row.configuration.reviewEdition === group.reviewEdition).map(row => row.detection ?? -1))
   const tableShown = comparisonSummaries.map(row => row.configuration)
@@ -287,15 +288,15 @@ export function Dashboard({ dataset: recorded, page, search, onSearch, now = new
                       checked={selected.includes(configuration.id)} onChange={() => setSelected(selected.includes(configuration.id) ? selected.filter(id => id !== configuration.id) : [...selected, configuration.id])} size="xs" />)}</div> })}
                 </Stack></Popover.Dropdown>
               </Popover>
-              <Popover position="bottom-start" width={240} withArrow arrowPosition="side" trapFocus returnFocus>
-                <Popover.Target><Button variant="default" size="xs" className="refine-button" leftSection={<Cpu size={14} aria-hidden="true" />} rightSection={<ChevronDown size={14} aria-hidden="true" />}>Models ({selectedModels.length}/{modelChoices.length})</Button></Popover.Target>
-                <Popover.Dropdown className="refine-dropdown"><Stack gap="sm"><Group justify="space-between"><Text size="xs" fw={700}>Models</Text><Group gap="xs"><Button variant="subtle" size="compact-xs" className="popover-action" onClick={() => setSelectedModels(modelChoices.map(model => model.value))}>Select all</Button>
+              <Popover position="bottom-start" width={300} withArrow arrowPosition="side" trapFocus returnFocus>
+                <Popover.Target><Button variant="default" size="xs" className="refine-button" leftSection={<Cpu size={14} aria-hidden="true" />} rightSection={<ChevronDown size={14} aria-hidden="true" />}>Models {selectedModels.length === modelChoices.length ? `· ${plottedModels.size} plotted` : `(${selectedModels.length}/${modelChoices.length})`}</Button></Popover.Target>
+                <Popover.Dropdown className="refine-dropdown" style={{ maxHeight: 'min(70vh, 520px)', overflowY: 'auto', maxWidth: 'calc(100vw - 24px)' }}><Stack gap="sm"><Group justify="space-between"><Text size="xs" fw={700}>Models</Text><Group gap="xs"><Button variant="subtle" size="compact-xs" className="popover-action" onClick={() => setSelectedModels(modelChoices.map(model => model.value))}>Select all</Button>
                   <Button variant="subtle" size="compact-xs" className="popover-action" onClick={() => setSelectedModels([])}>Clear all</Button></Group></Group>
-                  {modelChoices.map(model => <Checkbox key={model.value} label={<><VendorMark configuration={{ models: [model.value] }} />{model.label}</>} aria-label={model.label} checked={selectedModels.includes(model.value)} onChange={() => setSelectedModels(selectedModels.includes(model.value) ? selectedModels.filter(value => value !== model.value) : [...selectedModels, model.value])} size="xs" />)}
+                  {modelChoices.map(model => <Checkbox key={model.value} label={<><VendorMark configuration={{ models: [model.value] }} />{model.label}{experimentOnly.includes(model) && ' (experiment only)'}</>} aria-label={model.label} checked={selectedModels.includes(model.value)} onChange={() => setSelectedModels(selectedModels.includes(model.value) ? selectedModels.filter(value => value !== model.value) : [...selectedModels, model.value])} size="xs" />)}
                 </Stack></Popover.Dropdown>
               </Popover>
+              {experimentOnly.length > 0 && <Text size="sm" c="dimmed">Only skill experiments include {experimentOnly.map(model => model.label).join(', ')}.</Text>}
             </div>
-            {experimentOnly.length > 0 && <Text size="xs" c="dimmed" className="experiment-only">Only skill experiments include {experimentOnly.map(model => model.label).join(', ')}.</Text>}
           </div>
           <div className="chart-main">
             {activeFilters.length > 0 && <div className="chart-context">

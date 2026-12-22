@@ -174,6 +174,7 @@ export function Chart({ summaries, detection, matching, axis, beside, view, onSe
   }
   const pinAndSelect = (id: string) => { linked?.pin(id); onSelect(id) }
   const phoneKey = sharedKey && !paired
+  const comparisonLabel = pair === 'doubt' || pair === 'refuted' ? 'reliability' : lowerFirst(lowValueHeads[pair])
   const lineKey = measured.length > tops.size && <span className="line-key" role="img" aria-label={`Lines connect ${other}s tested with the same ${grouping}`}>
     <svg width="26" height="10" aria-hidden="true">
       <line x1="4" y1="5" x2="22" y2="5" stroke="currentColor" strokeWidth="1.5" opacity=".6" />
@@ -258,7 +259,7 @@ export function Chart({ summaries, detection, matching, axis, beside, view, onSe
               <button className="text-button" type="button" onClick={() => {
                 keyRef.current?.focus({ preventScroll: true })
                 keyRef.current?.scrollIntoView({ block: 'start' })
-              }}>Compare costs{!pinnedSetup && panel.points.some(point => point.bounded) && ' & minimums'}<ArrowDown size={14} aria-hidden="true" /></button>
+              }}>{pinnedSetup ? 'Cost' : 'Compare cost'} &amp; {comparisonLabel}<ArrowDown size={14} aria-hidden="true" /></button>
             </div>}
           </div>
         </div>)}{sharedKey && keyFor(shownAxes)}</div>}
