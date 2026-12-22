@@ -279,7 +279,8 @@ describe('overview', () => {
   const card = (index: number) => setups(measureCards).slice(index * selected.length, (index + 1) * selected.length)
 
   test('leads with cost and shows refuted or unproven claims in the second chart', () => {
-    expect(shown).toContain('Serious problems found vs. cost')
+    expect(shown).toContain('Cost vs Serious problems found')
+    expect(shown).toContain('Refuted or unproven claims vs Serious problems found')
     expect(shown).toContain('Side by side')
     expect(markup(fixture, 'scorecard')).toContain('value="Refuted or unproven"')
     expect(text(overview)).toContain('The 9 known problems weigh the same, so one problem caught in every review is 11.1 points.')
@@ -287,8 +288,16 @@ describe('overview', () => {
 
   test('keeps cost first when the plotted measure is paired with it', () => {
     const linked = markup(fixture, 'scorecard', { axis: 'refuted' })
-    expect(linked).toMatch(/Serious problems found vs. cost.*value="Refuted claims per review"/s)
+    expect(linked).toMatch(/Cost vs Serious problems found.*value="Refuted claims per review"/s)
     expect(linked).toContain('aria-label="Second chart measure"')
+  })
+
+  test('side by side shares one method key with both measures', () => {
+    const paired = renderToStaticMarkup(<MantineProvider><Chart summaries={summaries} detection={{ band: 'all', estimator: 'equalProblem' }}
+      axis="cost" view="tradeoff" paired matching={{ included: 0, excluded: 0 }} onSelect={() => {}} /></MantineProvider>)
+    expect(paired.match(/class="method-key"/g)).toHaveLength(1)
+    expect(text(paired)).toContain('Method Model Found Cost per trial Refuted or unproven')
+    expect(overview.match(/class="method-key"/g)).toHaveLength(2)
   })
 
   test('the lead chart lists each review method\'s top setup, from most found, with its found share and cost', () => {

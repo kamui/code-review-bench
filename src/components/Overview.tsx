@@ -73,7 +73,7 @@ export function Overview({ summaries, detection, axis, matching, basis, onSelect
   const wide = useMediaQuery('(min-width: 1001px)')
   const sideBySide = paired && wide
   const second = axis === 'cost' ? 'doubt' : axis
-  const secondLabel = { doubt: 'refuted or unproven claims', refuted: 'refuted claims', time: 'time', tokens: 'output tokens' }[second]
+  const secondLabel = { doubt: 'Refuted or unproven claims', refuted: 'Refuted claims', time: 'Time', tokens: 'Output tokens' }[second]
   const limit = phone ? firstRows.phone : firstRows.wide
   const active = focus ?? pinned
   const pin = (id: string) => setPinned(current => current === id ? null : id)
@@ -152,12 +152,12 @@ export function Overview({ summaries, detection, axis, matching, basis, onSelect
   return <div className="overview" data-focusing={active ? '' : undefined} onMouseLeave={() => { setTip(null); setFocus(null) }}>
     <div className="measure-grid">
       <section className="measure-card lead-card" data-paired={sideBySide || undefined} data-lead aria-labelledby="measure-lead">
-        <header className="measure-head"><div><h3 id="measure-lead">{foundLabels[detection.band]} vs. cost{sideBySide && ` and ${secondLabel}`}</h3>
-          <p className="lead-about"><span className="lead-scope">{[`${basis.prs} shared PRs`,
+        <header className="measure-head"><div><h3 id="measure-lead">Cost{sideBySide && ` and ${lowerFirst(secondLabel)}`} vs {foundLabels[detection.band]}</h3>
+          <p className="lead-about"><span className="lead-scope">{[`Comparing ${basis.prs} shared PRs`,
             detection.band === 'all' ? `${basis.known} known problems` : `${basis.problems} of ${basis.known} problems are ${lowerFirst(bandLabels[detection.band])}`,
             basis.awaiting > 0 && `${basis.awaiting} awaiting a ruling`, estimatorLabels[detection.estimator]].filter(Boolean).join(' · ')}</span></p></div>{sideBySide && comparison}</header>
-        <Chart summaries={summaries} detection={detection} matching={matching} axis="cost" beside={second} view="tradeoff"
-          comparison={!sideBySide && <header className="comparison-head"><h3>{foundLabels[detection.band]} vs. {secondLabel}</h3>{comparison}</header>} height={phone ? 340 : sideBySide ? 380 : 480} onSelect={onSelect} linked={{ id: active, point: setFocus, pin }}
+        <Chart summaries={summaries} detection={detection} matching={matching} axis="cost" beside={second} paired={sideBySide} view="tradeoff"
+          comparison={!sideBySide && <header className="comparison-head"><h3>{secondLabel} vs {foundLabels[detection.band]}</h3>{comparison}</header>} height={phone ? 340 : sideBySide ? 380 : 480} onSelect={onSelect} linked={{ id: active, point: setFocus, pin }}
           guide={<><GuideItem label="Terms"><KeyTerms terms={['Review setup', 'Known problem', 'Impact band', 'Problems or PRs weighted equally', 'Refuted or unproven', 'Admitted review']} /></GuideItem>
             {weight(detection, basis) && <GuideItem label="Weight">{weight(detection, basis)}</GuideItem>}
             <GuideItem label="Charts below">Each ranks the setups by one measure, on its own scale; a setup without a value comes last. No single number ranks the setups. Select a setup to open its evidence.</GuideItem></>} />
