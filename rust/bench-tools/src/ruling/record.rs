@@ -744,7 +744,27 @@ fn second_faults(repo: &Repo, record: &Value) -> Py<Vec<String>> {
 pub fn faults(repo: &Repo, record: &Value, path: &PyPath) -> Py<Vec<String>> {
     let mut found = shape_faults(repo, record)?;
     found.extend(policy_pin_faults(repo, record, path)?);
+    found.extend(evidence_faults(repo, record, path)?);
     Ok(found)
+}
+
+pub(crate) fn requires_decision_evidence(repo: &Repo, path: &PyPath) -> bool {
+    let sheet =
+        repo.load(&PyPath::new(super::summary::parent_bytes(path.as_bytes())).join(b"round.json"));
+    !sheet
+        .as_ref()
+        .ok()
+        .and_then(|s| super::evidence::field(s, "opened"))
+        .and_then(Value::as_str)
+        .is_some_and(|date| pyvalue::is_date(date) && date < "2026-12-22")
+}
+
+pub(crate) fn evidence_faults(repo: &Repo, record: &Value, path: &PyPath) -> Py<Vec<String>> {
+    if requires_decision_evidence(repo, path) || has(record, "decision_evidence")? {
+        super::evidence::faults(repo, record)
+    } else {
+        Ok(Vec::new())
+    }
 }
 
 /// The owner decided on 2026-11-16 that a round opened after this date must pin its policy, so that an opening copied
@@ -1190,6 +1210,13 @@ fn card_head(record: &Value, case_text: &str) -> Py<(Vec<String>, Vec<String>)> 
             ),
         ],
     ));
+    if let Some(evidence) = super::evidence::field(record, "decision_evidence") {
+        let block = super::evidence::render(evidence).map_err(Raised::Value)?;
+        lines.extend(labelled(
+            "EVIDENCE",
+            &block.lines().map(str::to_owned).collect::<Vec<_>>(),
+        ));
+    }
     Ok((
         lines,
         labelled(

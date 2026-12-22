@@ -149,28 +149,54 @@ impl Pipeline {
                 &shown(&sheet),
             ])?;
         }
-        let packet = indented(&obj([
+        let repo = crate::ruling::Repo::new(b".");
+        let needs_evidence =
+            crate::ruling::record::requires_decision_evidence(&repo, &repo.join(&shown(&path)));
+        let mut packet = obj([
             ("target", s(case.target)),
             ("decision_type", s(case.kind)),
             ("facts", case.facts),
-        ]));
+        ]);
+        if needs_evidence {
+            put(
+                &mut packet,
+                "evidence_instructions",
+                s(read(Path::new("docs/decision-evidence.md"))?),
+            )?;
+        }
+        let packet = indented(&packet);
         exposed(&packet, known)?;
         let research = if case.kind == "band" {
-            obj([(
-                "case",
-                field(&case.filing, "card")
-                    .and_then(|p| checked(Path::new("."), p))
-                    .and_then(|path| read_json(&path))
-                    .and_then(|card| {
-                        crate::delegation::card_text(&card)
-                            .map(|lines| s(lines.join("\n\n")))
-                            .map_err(|_| "invalid impact card".to_owned())
-                    })?,
-            )])
+            let card = checked(Path::new("."), field(&case.filing, "card")?)?;
+            let lines = crate::delegation::card_text(&read_json(&card)?)
+                .map_err(|_| "invalid impact card".to_owned())?;
+            let mut research = obj([("case", s(lines.join("\n\n")))]);
+            if needs_evidence {
+                put(
+                    &mut research,
+                    "decision_evidence",
+                    obj([(
+                        "no_pair",
+                        s(format!(
+                            "This impact decision rates the one accepted problem {}.",
+                            text(&case.filing, "subject")?
+                        )),
+                    )]),
+                )?;
+            }
+            research
         } else {
             self.session(name, "research", &packet)?
         };
-        let neutral = text(&research, "case")?;
+        let mut neutral = text(&research, "case")?.to_owned();
+        let evidence = if needs_evidence {
+            let evidence = field(&research, "decision_evidence")?;
+            neutral.push_str("\n\n");
+            neutral.push_str(&crate::ruling::evidence::render(evidence)?);
+            Some(evidence)
+        } else {
+            None
+        };
         let case_file = folder.join("case.md");
         let prompt = format!(
             "{}\n\n{}\n\n{}\n\n{neutral}",
@@ -179,7 +205,7 @@ impl Pipeline {
             read(&sheet)?
         );
         exposed(&prompt, known)?;
-        once(&case_file, neutral)?;
+        once(&case_file, &neutral)?;
         let mut dossier = Value::Null;
         let mut group = field(
             &case.filing,
@@ -238,7 +264,11 @@ impl Pipeline {
             &mut case_pin,
             "written_by",
             if case.kind == "band" {
-                s("bench-tools, verbatim impact card")
+                s(if needs_evidence {
+                    "bench-tools, impact card and decision evidence"
+                } else {
+                    "bench-tools, verbatim impact card"
+                })
             } else {
                 s(text(
                     field(field(&self.auth, "parties")?, "research")?,
@@ -280,6 +310,38 @@ impl Pipeline {
                     ("source", pin(&evidence)?),
                 ]),
             )?;
+        }
+        if let Some(evidence) = evidence {
+            put(&mut record, "decision_evidence", evidence.clone())?;
+        }
+        if needs_evidence
+            && let Err(missing) = crate::ruling::evidence::check_requirements(&repo, &record)
+        {
+            let supplement = folder.join("supplement.json");
+            if !supplement.exists() {
+                return Err(format!(
+                    "{name}: {missing}. Save the neutral case, written_by and complete decision_evidence in {}, then resume with the saved first answers.",
+                    shown(&supplement)
+                ));
+            }
+            let update = read_json(&supplement)?;
+            let updated = field(&update, "decision_evidence")?;
+            let block = crate::ruling::evidence::render(updated)?;
+            let content = format!("{}\n\n{block}", text(&update, "case")?);
+            exposed(&content, known)?;
+            put(&mut record, "decision_evidence", updated.clone())?;
+            crate::ruling::evidence::check_requirements(&repo, &record)?;
+            let owner_case = folder.join("supplemented-case.md");
+            let author = text(&update, "written_by")?;
+            if author.trim().is_empty() {
+                return Err("supplement needs written_by".into());
+            }
+            once(&owner_case, &content)?;
+            let mut case_pin = pin(&owner_case)?;
+            put(&mut case_pin, "first_answers_read", pin(&case_file)?)?;
+            put(&mut case_pin, "written_by", s(author))?;
+            put(&mut case_pin, "precedents", pin(&sheet)?)?;
+            put(&mut record, "case", case_pin)?;
         }
         once(&path, &indented(&record))?;
         Ok(path)

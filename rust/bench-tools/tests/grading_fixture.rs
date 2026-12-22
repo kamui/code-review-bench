@@ -675,6 +675,11 @@ fn a_void_naming_an_attempt_outside_its_run_is_refused() {
 
 /// `bench-tools ruling check` on the fixture's before-record, and its after-record if any.
 fn ruling_problems(root: &Path) -> (Option<i32>, String) {
+    std::fs::write(
+        root.join("bench/grading/rulings/fixture/round.json"),
+        r#"{"round":"fixture","opened":"2026-11-13","closed":false}"#,
+    )
+    .unwrap();
     let mut command = Command::new(env!("CARGO_BIN_EXE_bench-tools"));
     command
         .args(["ruling", "check", grading_fixture::BEFORE])

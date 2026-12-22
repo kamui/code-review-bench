@@ -9,6 +9,14 @@ fn json(raw: &str) -> Value {
     crate::pyjson::loads(raw, crate::pyjson::Duplicates::Refuse).unwrap()
 }
 fn fixture() -> R<Value> {
+    fixture_opened("2026-12-12")
+}
+
+fn fixture_opened(opened: &str) -> R<Value> {
+    save(
+        Path::new("docs/decision-evidence.md"),
+        "evidence instructions",
+    )?;
     script(
         "bun",
         r#"echo "$*" >> calls
@@ -53,7 +61,10 @@ case "$1 $2" in
  authorize) touch approved;;
  status) echo '{"saved":1,"planned":1,"unsettled":[],"spentUpperUsd":1}';;
  esac;;
-"evaluator-audit compare") echo '{"units":[{"id":"private/att-001#c1","unit":"claim","agreement":false,"strata":["some"],"first":{"result":"unsupported"},"second":{"result":"refuted"}}]}' > bench/grading/current/audit/seed/comparison.json;;
+"evaluator-audit compare")
+ sample=bench/grading/current/audit/seed/sample.json
+ digest=$(sha256sum "$sample" | cut -d' ' -f1)
+ echo '{"sample":{"path":"'"$sample"'","sha256":"'"$digest"'"},"units":[{"id":"private/att-001#c1","unit":"claim","agreement":false,"strata":["some"],"first":{"result":"unsupported"},"second":{"result":"refuted"}}]}' > bench/grading/current/audit/seed/comparison.json;;
 esac"#,
     );
     script(
@@ -63,7 +74,7 @@ test -f clean-context.json
 test ! -e .git
 input=$(cat)
 case "$1" in
-research) result='{"case":"neutral text","dossier":"saved evidence","summary":{"kind":"candidate","group":"N1","recommendation":"refuted"}}';;
+research) result='{"case":"neutral text","decision_evidence":{"no_pair":"Only the reported exit status is at issue.","refutation":{"premise":"The process failed","checked":"Ran the given command","fact":"It exited zero","source":"run.log","contradiction":"the reported exit status differs"}},"dossier":"saved evidence","summary":{"kind":"candidate","group":"N1","recommendation":"refuted"}}';;
 *) test "$input" = "instructions
 
 instructions
@@ -71,7 +82,12 @@ instructions
 earlier rulings
 
 
-neutral text"
+neutral text
+
+No pair: Only the reported exit status is at issue.
+What checked fact rules out this exact claim in the situation the reviewer describes?
+Claim requires: The process failed. Checked: Ran the given command. Established: It exited zero. Source: run.log.
+These cannot both hold because the reported exit status differs"
 result='{"outcome":"refuted","reason":"the test contradicts the claim"}';;
 esac
 echo '{"spentUpperUsd":0.25,"complete":true,"result":'"$result"'}'"#,
@@ -155,7 +171,10 @@ echo '{"spentUpperUsd":0.25,"complete":true,"result":'"$result"'}'"#,
             ("policy", pin(Path::new(POLICY))?),
         ])),
     )?;
-    save(Path::new("docs/research/fixture/rulings/round.json"), "{}")?;
+    save(
+        Path::new("docs/research/fixture/rulings/round.json"),
+        &indented(&obj([("opened", s(opened))])),
+    )?;
     Ok(auth)
 }
 
@@ -213,7 +232,7 @@ fn unattended_pipeline() -> R<()> {
     if !isolated("unattended_pipeline")? {
         return Ok(());
     }
-    let auth = fixture()?;
+    let auth = fixture_opened("2026-12-22")?;
     let dir = PathBuf::from(".local/test");
     let authorization = PathBuf::from("approved.json");
     save(&authorization, &indented(&auth))?;
@@ -1101,3 +1120,140 @@ fn label_changes_refresh_the_decision_queue_before_the_next_publication() -> R<(
 }
 
 mod veto;
+
+#[test]
+fn resume_with_evidence_for_a_blind_duplicate() -> R<()> {
+    if !isolated("resume_with_evidence_for_a_blind_duplicate")? {
+        return Ok(());
+    }
+    let mut auth = fixture_opened("2026-12-22")?;
+    script(
+        "adapter",
+        r#"case "$1" in
+research) reply='{"case":"A retry drops an update.","decision_evidence":{"no_pair":"One lost update."},"summary":{"kind":"candidate","group":"N1","recommendation":"unproven"},"dossier":"Read the counter."}';;
+inspector) reply='{"outcome":"duplicate","same_fault_as":"GT-1"}';;
+*) reply='{"outcome":"unproven"}';;
+esac
+echo '{"complete":true,"spentUpperUsd":0.25,"result":'"$reply"'}'"#,
+    );
+    for role in ["research", "recommender", "inspector", "assessor"] {
+        let parties = members(&mut auth)?.get_mut("parties").unwrap();
+        put(
+            members(parties)?.get_mut(role).unwrap(),
+            "executor",
+            pin(Path::new("adapter"))?,
+        )?;
+    }
+    let mut pipeline = Pipeline {
+        dir: ".local/test".into(),
+        executable: io(Path::new("tools").canonicalize())?,
+        auth,
+        state: json(r#"{"spentUpperUsd":0,"batches":0}"#),
+    };
+    let run = |p: &mut Pipeline| {
+        p.prepare_case(
+            adjudicate::Case {
+                name: "retry".into(),
+                kind: "candidate",
+                target: "task",
+                filing: obj([("subject", s("retry"))]),
+                facts: s("Dropped update"),
+            },
+            &BTreeSet::new(),
+        )
+    };
+    assert!(
+        run(&mut pipeline)
+            .unwrap_err()
+            .contains("missing comparison with GT-1")
+    );
+    let folder = Path::new("docs/research/fixture/cases/retry");
+    let original = pin(&folder.join("case.md"))?;
+    let check = r#"{"answer":"yes","checked":"Read both branches","fact":"Same lost update","source":"counter:9"}"#;
+    let evidence = format!(
+        r#"{{"comparisons":[{{"finding":"Dropped retry","other_finding":"GT-1","causal_identity":{check},"invariant_identity":{check},"independent_fixability":{check}}}]}}"#
+    );
+    save(
+        &folder.join("supplement.json"),
+        &format!(
+            r#"{{"case":"The retry loses the update described by GT-1.","written_by":"preparer","decision_evidence":{evidence}}}"#
+        ),
+    )?;
+    let before = read_json(&run(&mut pipeline)?)?;
+    let owner_case = field(&before, "case")?;
+    assert!(field(owner_case, "first_answers_read")?.py_eq(&original));
+    assert!(
+        read(&checked(Path::new("."), owner_case)?)?.contains("Compare Dropped retry with GT-1")
+    );
+    assert_eq!(text(&list(&before, "answers")?[1], "outcome")?, "duplicate");
+    assert_eq!(Usd::of(field(&pipeline.state, "spentUpperUsd")?)?, Usd::ONE);
+    Ok(())
+}
+
+#[test]
+fn pre_cutover_round_reuses_saved_requests_and_receipts() -> R<()> {
+    if !isolated("pre_cutover_round_reuses_saved_requests_and_receipts")? {
+        return Ok(());
+    }
+    let auth = fixture_opened("2026-12-21")?;
+    let mut pipeline = Pipeline {
+        dir: ".local/test".into(),
+        executable: io(Path::new("tools").canonicalize())?,
+        auth,
+        state: json(r#"{"spentUpperUsd":0,"batches":0}"#),
+    };
+    for role in ["research", "recommender", "inspector", "assessor"] {
+        let folder = pipeline.dir.join("sessions/retry").join(role);
+        let request = folder.join("request.txt");
+        let (input, result) = if role == "research" {
+            (
+                indented(&json(
+                    r#"{"target":"task","decision_type":"candidate","facts":"Dropped update"}"#,
+                )),
+                json(
+                    r#"{"case":"Dropped update","summary":{"kind":"candidate","group":"N1","recommendation":"unproven"},"dossier":"Read the counter."}"#,
+                ),
+            )
+        } else {
+            (
+                "instructions\n\ninstructions\n\nearlier rulings\n\n\nDropped update".into(),
+                json(r#"{"outcome":"unproven"}"#),
+            )
+        };
+        save(&request, &input)?;
+        let party = field(field(&pipeline.auth, "parties")?, role)?;
+        save(
+            &folder.join("reservation.json"),
+            &indented(&obj([
+                ("request", pin(&request)?),
+                ("party", party.clone()),
+            ])),
+        )?;
+        save(
+            &folder.join("response.json"),
+            &indented(&obj([
+                ("result", result),
+                ("complete", Value::Bool(true)),
+                ("spentUpperUsd", json("0.25")),
+            ])),
+        )?;
+    }
+    let before = pipeline.prepare_case(
+        adjudicate::Case {
+            name: "retry".into(),
+            kind: "candidate",
+            target: "task",
+            facts: s("Dropped update"),
+            filing: obj([("subject", s("retry"))]),
+        },
+        &BTreeSet::new(),
+    )?;
+    let record = read_json(&before)?;
+    assert!(optional(&record, "decision_evidence").is_none());
+    assert_eq!(
+        read(&checked(Path::new("."), field(&record, "case")?)?)?,
+        "Dropped update"
+    );
+    assert_eq!(Usd::of(field(&pipeline.state, "spentUpperUsd")?)?, Usd::ONE);
+    Ok(())
+}

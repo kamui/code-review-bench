@@ -149,6 +149,7 @@ impl Pipeline {
     pub(super) fn entries(&self) -> R<Vec<Value>> {
         let dir = self.round()?.join("digest");
         let mut entries = Vec::new();
+        let repo = Repo::new(b".");
         if dir.is_dir() {
             for file in io(fs::read_dir(dir))? {
                 let path = io(file)?.path();
@@ -173,6 +174,14 @@ impl Pipeline {
                     || !field(&before, "round_opening")?.py_eq(field(&self.auth, "opening")?)
                 {
                     return Err(format!("digest entry {name} differs from its ruling"));
+                }
+                let faults = py(record::evidence_faults(
+                    &repo,
+                    &before,
+                    &repo.join(&shown(&before_path)),
+                ))?;
+                if !faults.is_empty() {
+                    return Err(faults.join("; "));
                 }
                 checked(Path::new("."), field(&before, "case")?)?;
                 if let Some(after) = optional(&row, "after") {

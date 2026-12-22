@@ -375,3 +375,70 @@ fn the_top_block_aligns_the_picks_and_names_who_differs_on_each_part() {
     }
     assert!(!reconcile.contains("- recommender picks "), "{routed}");
 }
+
+#[test]
+fn new_round_requires_evidence_in_the_record_and_the_pinned_case() {
+    let root = root();
+    let round_path = Path::new(BEFORE).with_file_name("round.json");
+    let mut round = json(&std::fs::read_to_string(root.0.join(&round_path)).unwrap());
+    let Value::Object(sheet) = &mut round else {
+        panic!()
+    };
+    sheet.insert("opened".into(), text("2026-12-22"));
+    std::fs::write(
+        root.0.join(round_path),
+        pyjson::dumps(&round, &Dumps::default()),
+    )
+    .unwrap();
+    assert!(
+        String::from_utf8(root.check().stdout)
+            .unwrap()
+            .contains("missing decision_evidence")
+    );
+    let check = r#"{"answer":"partial","checked":"Read the counter reset","fact":"Both paths reset it","source":"counter.rs:9","partial_reason":"Only one path increments first"}"#;
+    let evidence = json(&format!(
+        r#"{{"comparisons":[{{"finding":"Wrong total","other_finding":"GT-1","causal_identity":{check},"invariant_identity":{check},"independent_fixability":{check}}}]}}"#
+    ));
+    root.edit(|r| {
+        r.insert("decision_evidence".into(), evidence.clone());
+    });
+    assert!(
+        String::from_utf8(root.check().stdout)
+            .unwrap()
+            .contains("pinned neutral case")
+    );
+    root.edit(|r| {
+        let Some(Value::Object(case)) = r.get_mut("case") else {
+            panic!()
+        };
+        let path = case.get("path").unwrap().as_str().unwrap().to_string();
+        let block = bench_tools::ruling::evidence::render(&evidence).unwrap();
+        std::fs::write(root.0.join(&path), block).unwrap();
+        case.insert(
+            "sha256".into(),
+            root.pin(&path)
+                .as_object()
+                .unwrap()
+                .get("sha256")
+                .unwrap()
+                .clone(),
+        );
+    });
+    // This fixture predates the round-policy pin requirement.
+    let mut round = json(
+        &std::fs::read_to_string(root.0.join(Path::new(BEFORE).with_file_name("round.json")))
+            .unwrap(),
+    );
+    let Value::Object(sheet) = &mut round else {
+        panic!()
+    };
+    sheet.insert("opened".into(), text("2026-02-01"));
+    std::fs::write(
+        root.0.join(Path::new(BEFORE).with_file_name("round.json")),
+        pyjson::dumps(&round, &Dumps::default()),
+    )
+    .unwrap();
+    let routed = root.route();
+    assert!(card(&routed).contains("Causal identity: partial"));
+    assert!(routed.contains("Only one path increments first"));
+}
