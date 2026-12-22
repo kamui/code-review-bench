@@ -1,7 +1,7 @@
 import { useState } from 'react'
 import type { ReactNode } from 'react'
-import { ArrowLeftRight, ChartNoAxesCombined, CircleCheck, ScanSearch, SlidersHorizontal } from 'lucide-react'
-import { Group, Paper, Select, Stack, Switch, Table, Tabs, Text, Title } from '@mantine/core'
+import { ArrowLeftRight, ChartNoAxesCombined, ChevronDown, CircleCheck, ScanSearch, TableProperties } from 'lucide-react'
+import { Group, Menu, Paper, Select, Stack, Switch, Table, Tabs, Text, Title } from '@mantine/core'
 import type { Configuration, Dataset } from '../lib/data'
 import { bandLabels, compact, conditionDifferences, detectionLabel, foundLabels, duration, estimatorLabels, lowerFirst, measured, percent, perReview, points, reading, scaled, share } from '../lib/metrics'
 import type { DetectionView, Reading } from '../lib/metrics'
@@ -80,24 +80,42 @@ export function MethodologyViews({ fullTable, dataset, configurations, cards, se
     { label: 'Sampled: unresolved', value: row => String(row.card.advice.unresolved) },
     { label: 'Reviews sampled / usable', value: row => `${row.card.advice.sampledReviews} / ${row.card.advice.admitted}` },
     { label: 'Generic advisory dossiers, benefit unmeasured', value: row => String(row.card.advice.generic) }]} />
-  const groups: { group: string; icon: typeof ScanSearch; tabs: { value: ScorecardTab; label: string }[] }[] = [
-    { group: 'What it finds', icon: ScanSearch, tabs: [{ value: 'detection', label: 'Detection' }, { value: 'misses', label: 'Serious misses' }, { value: 'pre-existing', label: 'Pre-existing' }] },
-    { group: 'How right it is', icon: CircleCheck, tabs: [{ value: 'reliability', label: 'Reliability' }, { value: 'remedies', label: 'Remedies' }, { value: 'advice', label: 'Advice benefit' }, { value: 'controls', label: 'Controls' }] },
-    { group: 'What it takes', icon: ChartNoAxesCombined, tabs: [{ value: 'delivery', label: 'Delivery' }, { value: 'usage', label: 'Cost and time' }] },
-    { group: 'Tools', icon: SlidersHorizontal, tabs: [{ value: 'candidates', label: `Pending candidates (${novel.length + awaiting.length})` }, { value: 'comparison', label: 'Compare setups' }, { value: 'table', label: 'Full table' }] },
+  const primary: { value: ScorecardTab; label: string; icon: typeof ScanSearch }[] = [
+    { value: 'detection', label: 'Detection', icon: ScanSearch },
+    { value: 'reliability', label: 'Reliability', icon: CircleCheck },
+    { value: 'usage', label: 'Cost and time', icon: ChartNoAxesCombined },
+    { value: 'comparison', label: 'Compare setups', icon: ArrowLeftRight },
+    { value: 'table', label: 'Full table', icon: TableProperties },
   ]
+  const more: { value: ScorecardTab; label: string }[] = [
+    { value: 'misses', label: 'Serious misses' }, { value: 'pre-existing', label: 'Pre-existing' },
+    { value: 'remedies', label: 'Remedies' }, { value: 'advice', label: 'Advice benefit' },
+    { value: 'controls', label: 'Controls' }, { value: 'delivery', label: 'Delivery' },
+    { value: 'candidates', label: `Pending candidates (${novel.length + awaiting.length})` },
+  ]
+  const extra = more.find(item => item.value === tab)
+  const changeTab = (value: string | null) => {
+    const next = scorecardTabs.find(item => item === value)
+    if (next) onTab(next)
+  }
   return <Paper withBorder radius="lg" className="methodology-panel" id="dimensions">
     <div className="dimension-head"><Title order={3}>Full numbers</Title>
-      <Text className="subsection-lede">Each measure stands on its own, for the selected setups and PRs; no single score combines them. Rows start with the setup that finds the most known problems. A small number beside a value points to a note under its table.</Text></div>
-    <Tabs value={tab} onChange={value => { const next = scorecardTabs.find(item => item === value); if (next) onTab(next) }} className="dimension-tabs">
-      <Select className="dimension-select" aria-label="Measure" size="sm" allowDeselect={false} value={tab} onChange={value => { const next = scorecardTabs.find(item => item === value); if (next) onTab(next) }}
-        data={groups.map(group => ({ group: group.group, items: group.tabs }))} />
-      <Tabs.List>
-        {groups.map(({ group, icon: Icon, tabs }) => <div key={group} className="dimension-group" role="presentation">
-          <span className="dimension-group-title" aria-hidden="true"><Icon size={15} />{group}</span>
-          {tabs.map(item => <Tabs.Tab key={item.value} value={item.value}>{item.label}</Tabs.Tab>)}
-        </div>)}
-      </Tabs.List>
+      <Text className="subsection-lede">Rows start with the setup that found the most known problems. Numbered notes appear below each table.</Text></div>
+    <Tabs value={tab} onChange={changeTab} className="dimension-tabs">
+      <Select className="dimension-select" aria-label="Measure" size="sm" allowDeselect={false} value={tab} onChange={changeTab}
+        data={[{ group: 'Overview', items: primary.map(({ value, label }) => ({ value, label })) }, { group: 'More measures', items: more }]} />
+      <div className="dimension-nav">
+        <Tabs.List aria-label="Full numbers">
+          {primary.map(({ value, label, icon: Icon }) => <Tabs.Tab key={value} value={value} leftSection={<Icon size={15} aria-hidden="true" />}>{label}</Tabs.Tab>)}
+          {extra && <Tabs.Tab value={extra.value}>{extra.label}</Tabs.Tab>}
+        </Tabs.List>
+        <Menu position="bottom-end" width={228} returnFocus>
+          <Menu.Target><button className="text-button dimension-more" type="button">More measures<ChevronDown size={15} aria-hidden="true" /></button></Menu.Target>
+          <Menu.Dropdown className="dimension-menu">
+            {more.map(item => <Menu.Item key={item.value} aria-current={item.value === tab || undefined} onClick={() => onTab(item.value)}>{item.label}</Menu.Item>)}
+          </Menu.Dropdown>
+        </Menu>
+      </div>
 
       <Tabs.Panel value="table">{fullTable}</Tabs.Panel>
       <Tabs.Panel value="detection" ><Stack>

@@ -49,6 +49,13 @@ describe('scorecard page on the fixture', () => {
   const fixture = scorecardFixture()
   const rendered = `${page(fixture)} ${panels(fixture)}`
 
+  test('keeps the common comparisons visible and names the selected extra measure', () => {
+    const nav = (dimension: ExplorerSearch['dimension']) => text(markup(fixture, 'scorecard', { dimension }).split('class="dimension-nav"')[1]?.split('role="tabpanel"')[0] ?? '')
+    const primary = 'Detection Reliability Cost and time Compare setups Full table'
+    expect(nav('detection')).toContain(`${primary} More measures`)
+    expect(nav('misses')).toContain(`${primary} Serious misses More measures`)
+  })
+
   test('shows both averages for every band, serious-caught rates and repeated serious misses without a blended score', () => {
     for (const heading of ['Serious, per problem', 'Serious, per PR', 'Other material, per problem', 'Unknown impact, per PR', 'All references, per problem',
       'All labelled serious caught', 'Repeated serious misses']) expect(rendered).toContain(heading)
@@ -281,6 +288,7 @@ describe('overview', () => {
   test('leads with cost and shows refuted or unproven claims in the second chart', () => {
     expect(shown).toContain('Cost vs Serious problems found')
     expect(shown).toContain('Refuted or unproven claims vs Serious problems found')
+    expect(overview).toMatch(/class="comparison-head".*?<p>Share of admitted reviews with at least one refuted or unproven claim\.<\/p>/)
     expect(shown).toContain('Side by side')
     expect(markup(fixture, 'scorecard')).toContain('value="Refuted or unproven"')
     expect(text(overview)).toContain('The 9 known problems weigh the same, so one problem caught in every review is 11.1 points.')
@@ -290,6 +298,7 @@ describe('overview', () => {
     const linked = markup(fixture, 'scorecard', { axis: 'refuted' })
     expect(linked).toMatch(/Cost vs Serious problems found.*value="Refuted claims per review"/s)
     expect(linked).toContain('aria-label="Second chart measure"')
+    expect(linked.match(/class="comparison-head".*?<\/header>/)?.[0]).not.toContain('Share of admitted reviews')
   })
 
   test('side by side shares one model key with both measures', () => {
@@ -311,7 +320,7 @@ describe('overview', () => {
     expect(overview).toMatch(/aria-expanded="false" aria-label="[^"]+Compare \d+ setups"/)
     expect(overview).toMatch(/aria-pressed="false" aria-label="[^"]+Highlight model"/)
     expect(text(overview)).toContain('Select a model to compare its setups in the key and on the plot.')
-    expect(text(overview)).toContain('Some costs are minimums.')
+    expect(overview.match(/class="lead-about".*?<\/p>/)?.[0]).toContain('Some costs are minimums.')
     expect(text(overview)).toContain('Compare detection and recorded costs')
     const methods = markup(fixture, 'scorecard', { chart: 'skills' })
     expect(methods).toContain('checked="" value="method"')

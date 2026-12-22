@@ -231,7 +231,6 @@ export function Chart({ summaries, detection, matching, axis, beside, view, onSe
               found={measure} axis={panel.on} scale={panel.scale} spotlight={pinned ?? previewGroup} marked={hovered?.id ?? linked?.id ?? null} tops={topIds} onSelect={pinAndSelect} interactions={interactions} height={height} />
             {!sharedKey && keyFor([panel.on])}
             {index === 0 && sharedKey && !paired && tops.size > 0 && <div className="key-jump">
-              {panel.points.some(point => point.bounded) && <span>Some costs are minimums.</span>}
               <button className="text-button" type="button" onClick={() => {
                 keyRef.current?.focus({ preventScroll: true })
                 keyRef.current?.scrollIntoView({ block: 'start' })
@@ -468,12 +467,14 @@ function Axes({ plot, axis, scale, xTicks, px, py, height, fullTitle = true }: {
   plot: { left: number; right: number; top: number; bottom: number }; axis: Axis; scale: Scale; xTicks: number[]
   px: (value: number) => number; py: (value: number) => number; height: number; fullTitle?: boolean
 }) {
+  const title = fullTitle ? axisLabels[axis] : shortAxis[axis]
+  const reviewTitle = fullTitle ? 'Admitted reviews affected' : 'Reviews affected'
   return <>
     {scoreTicks.map(tick => <g key={tick}><line x1={plot.left} x2={plot.right} y1={py(tick)} y2={py(tick)} className="grid-line" />
       <text x={plot.left - 8} y={py(tick)} className="tick-label" textAnchor="end" dominantBaseline="middle">{tick}%</text></g>)}
     {xTicks.map(tick => <g key={tick}><line x1={px(tick)} x2={px(tick)} y1={plot.top} y2={plot.bottom} className="grid-line" />
       <text x={px(tick)} y={plot.bottom + 17} className="tick-label" textAnchor="middle">{tickLabel(axis, tick)}</text></g>)}
-    <text x={(plot.left + plot.right) / 2} y={height - 8} className="axis-title" textAnchor="middle">{fullTitle ? axisLabels[axis] : axis === 'doubt' ? 'Reviews affected' : shortAxis[axis]}{scale.kind === 'linear' ? '' : ` (${scaleNames[scale.kind]})`}</text>
+    <text x={(plot.left + plot.right) / 2} y={height - 8} className="axis-title" textAnchor="middle">{axis === 'doubt' ? reviewTitle : title}{scale.kind === 'linear' ? '' : ` (${scaleNames[scale.kind]})`}</text>
   </>
 }
 
