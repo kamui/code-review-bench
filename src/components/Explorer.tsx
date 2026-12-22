@@ -310,7 +310,9 @@ export function Dashboard({ dataset: recorded, page, search, onSearch, now = new
           </div>
           <div className="edition-notes" aria-label="Review method editions">
             {editions.filter(configuration => !configuration.builtin).map(configuration => <span className="edition-note" key={`${configuration.method}/${configuration.reviewEdition}`}>
-              <strong>/{configuration.method}</strong> {lowerFirst(skillReleaseLabel(edition(configuration)))}
+              <strong>{configuration.experimental ? setupParts(configuration).method : methodName(configuration)}</strong>
+              {configuration.experimental && <span className="row-tag">Experiment</span>}{' '}
+              <span className="edition-release">{lowerFirst(skillReleaseLabel(edition(configuration)))}</span>
               <PeerNote configurations={edition(configuration)} className="edition-peer" />
               {configuration.reviewChange && <Anchor className="edition-change" href={configuration.reviewChange.url} target="_blank" rel="noreferrer" title={configuration.reviewChange.summary}>Review changed<ArrowUpRight size={12} aria-hidden="true" /></Anchor>}
             </span>)}

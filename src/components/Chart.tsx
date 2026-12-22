@@ -492,7 +492,7 @@ function Scatter({ paired, grouping, points, found, dimensions, axis, scale, spo
         }}>
           <Mark configuration={configuration} color={color(point)} />
           <span><strong>{setupLabel(configuration)}</strong>
-            <span>{percent(point.y)} found · {shortAxis[axis]} {formatMetric(axis, point.x, point.starred, point.bounded)}</span></span>
+            <span>{percent(point.y)} found · {point.bounded && axis === 'cost' ? 'Minimum cost' : shortAxis[axis]} {formatMetric(axis, point.x, point.starred, point.bounded)}</span></span>
           <ChevronRight size={16} aria-hidden="true" />
         </button>
       })}

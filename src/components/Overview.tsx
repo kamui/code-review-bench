@@ -85,8 +85,10 @@ export function Overview({ publishedModels, onRestore, summaries, detection, axi
   const ordered = (column: Column) => overviewOrder(summaries, summary => ({ name: summary.configuration.short, card: summary.card }),
     { column, direction: overviewFirstDirection[column] }, detection.band, detection.estimator)
   const claimScale = linearScale(summaries.map(summary => sum(summary.card.reliability.labelsPerAdmittedReview, trueSegments)))
+  const scope = <span className="lead-scope">{basis.prs} shared PR{basis.prs !== 1 && 's'} · {basis.problems} {detection.band === 'all' ? 'known' : lowerFirst(bandLabels[detection.band])} problem{basis.problems !== 1 && 's'}{detection.estimator === 'equalProblem' ? ' weighted equally' : ' · PRs weighted equally'}</span>
   const costs = summaries.flatMap(summary => summary.card.cost.perTrial.kind === 'unavailable' ? [] : [summary.card.cost.perTrial.value])
   const hasMinimumCost = summaries.some(summary => summary.detection !== null && summary.card.cost.perTrial.kind === 'atLeast')
+  const costNote = hasMinimumCost && <span className="cost-caveat">With partial usage data, we show a minimum cost.</span>
   const costScale = logScale(costs.length ? costs : [0.1, 1])
   const times = summaries.flatMap(summary => { const time = measured(summary.card.time.summary); return time ? [time.q1, time.q3] : [] })
   const time = timeScale(times)
@@ -156,12 +158,19 @@ export function Overview({ publishedModels, onRestore, summaries, detection, axi
   return <div className="overview" data-focusing={active ? '' : undefined} onMouseLeave={() => { setTip(null); setFocus(null) }}>
     <div className="measure-grid">
       <section className="measure-card lead-card" data-paired={sideBySide || undefined} data-lead aria-labelledby="measure-lead">
-        <header className="measure-head"><h3 id="measure-lead" tabIndex={-1}>Cost{sideBySide && ` and ${lowerFirst(secondLabel)}`} vs {foundLabels[detection.band]}</h3>
+        <header className="measure-head">
+          <h3 id="measure-lead" tabIndex={-1}>{!sideBySide && 'Cost vs '}{foundLabels[detection.band]}</h3>
           {sideBySide && comparison}
-          <p className="lead-about"><span className="lead-scope">{basis.prs} shared PR{basis.prs !== 1 && 's'} · {basis.problems} {detection.band === 'all' ? 'known' : lowerFirst(bandLabels[detection.band])} problem{basis.problems !== 1 && 's'}{detection.estimator === 'equalProblem' ? ' weighted equally' : ' · PRs weighted equally'}</span>
-            {(wide === false || hasMinimumCost) && <span className="lead-note">{wide === false && 'Each dot is a setup. '}
-              {hasMinimumCost && <span className="cost-caveat">With partial usage data, we show a minimum cost.</span>}</span>}</p>
-          {sideBySide && reviewShare}</header>
+          <p className="lead-about">{scope}
+            {!sideBySide && (wide === false || costNote) && <span className="lead-note">
+              {wide === false && `Dots are setups. Labels favor the highest detection per ${grouping}. `}{costNote}
+            </span>}
+          </p>
+          {sideBySide && <>
+            <div className="panel-title"><h4>Cost per trial</h4>{costNote && <p>{costNote}</p>}</div>
+            <div className="panel-title"><h4>{second === 'doubt' ? 'Reviews affected' : axisLabels[second]}</h4>{reviewShare}</div>
+          </>}
+        </header>
         <Chart key={grouping} publishedModels={publishedModels} grouping={grouping} sharedKey={wide === false || sideBySide} summaries={summaries} detection={detection} matching={matching} axis="cost" beside={second} paired={sideBySide} view="tradeoff"
           comparison={!sideBySide && <header className="comparison-head"><div><h3>{secondLabel} vs {foundLabels[detection.band]}</h3>{reviewShare}</div>{comparison}</header>} height={chartHeight} onSelect={onSelect} linked={{ id: active, point: setFocus, pin }}
           guide={<><GuideItem label="Terms"><KeyTerms terms={['Review setup', 'Known problem', 'Impact band', 'Problems or PRs weighted equally', 'Refuted or unproven', 'Admitted review']} /></GuideItem>
