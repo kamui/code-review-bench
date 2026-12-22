@@ -26,7 +26,7 @@ const markup = (dataset: Dataset, view: Page, search: ExplorerSearch = {}) => re
   <Dashboard dataset={dataset} page={view} search={search} onSearch={() => {}} now={now} /></MantineProvider></RouterContextProvider>)
 const page = (dataset: Dataset) => text(`${markup(dataset, 'scorecard', { dimension: 'table' })} ${markup(dataset, 'tasks')}`)
 
-function chart(dataset: Dataset, detection: DetectionView, view: 'setups' | 'tradeoff' = 'setups', axis: 'cost' | 'refuted' = 'cost', omit: string[] = []) {
+function chart(dataset: Dataset, detection: DetectionView, view: 'setups' | 'tradeoff' = 'setups', axis: 'cost' | 'refuted' = 'cost', omit: string[] = [], highlightMinimums = false) {
   const selected = dataset.configurations.filter(configuration => !configuration.experimental && !omit.includes(configuration.id))
   const board = leaderboard(dataset, { selected: selected.map(configuration => configuration.id), candidateTaskIds: dataset.tasks.map(item => item.id), concern: null })
   const common = matched(dataset, selected.map(configuration => configuration.id), board.selection, 'refuted')
@@ -35,7 +35,7 @@ function chart(dataset: Dataset, detection: DetectionView, view: 'setups' | 'tra
     return card.configurationId === configuration.id && refuted ? [summarize(configuration, card, detection, refuted.equalPr)] : []
   }))
   return text(renderToStaticMarkup(<MantineProvider><Chart summaries={summaries} detection={detection} matching={{ included: common.included.length, excluded: common.excluded.length }}
-    axis={axis} view={view} onSelect={() => {}} /></MantineProvider>))
+    axis={axis} view={view} highlightMinimums={highlightMinimums} onSelect={() => {}} /></MantineProvider>))
 }
 
 function panels(dataset: Dataset, taskIds = dataset.tasks.map(item => item.id)) {
@@ -289,7 +289,7 @@ describe('overview', () => {
 
   test('leads with cost and shows refuted or unproven claims in the second chart', () => {
     expect(shown).toContain('Cost vs Serious problems found')
-    expect(shown).toContain('Refuted or unproven claims vs Serious problems found')
+    expect(shown).toContain('Reviews affected vs Serious problems found')
     expect(overview).toMatch(/class="comparison-head".*?<p>Share of admitted reviews with at least one refuted or unproven claim\.<\/p>/)
     expect(shown).toContain('Side by side')
     expect(markup(fixture, 'scorecard')).toContain('value="Refuted or unproven"')
@@ -344,7 +344,7 @@ describe('overview', () => {
     expect(text(methods)).toContain('Lines connect tested models for the same method')
     for (const rendered of [main, methods]) {
       expect(rendered).toContain('Cost vs Serious problems found')
-      expect(rendered).toContain('Refuted or unproven claims vs Serious problems found')
+      expect(rendered).toContain('Reviews affected vs Serious problems found')
     }
   })
 
@@ -478,6 +478,8 @@ describe('chart', () => {
     expect(setups).toContain('a Nothing cheaper finds more 100% ≥ $0.75 b Nothing cheaper finds more 50% $1.00')
     expect(setups).toContain('≥ means actual cost may be higher.')
     const overview = chart(dataset, { band: 'all', estimator: 'equalProblem' }, 'tradeoff')
+    const minimums = chart(dataset, { band: 'all', estimator: 'equalProblem' }, 'tradeoff', 'cost', [], true)
+    expect(minimums).toContain('Setup Found Min cost a 100% $0.75 Partial usage records')
     expect(overview).toContain('Min $0.75')
     expect(overview.match(/Min means actual cost may be higher/g)).toHaveLength(1)
     expect(setups).not.toContain('No cost per trial for a')

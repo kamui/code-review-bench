@@ -77,7 +77,7 @@ export function Overview({ published, onRestore, summaries, detection, axis, mat
   const sideBySide = paired && wide
   const chartHeight = phone ? 374 : sideBySide ? 380 : wide && tall ? 552 : 480
   const second = axis === 'cost' ? 'doubt' : axis
-  const secondLabel = { doubt: 'Refuted or unproven claims', refuted: 'Refuted claims', time: 'Time', tokens: 'Output tokens' }[second]
+  const secondLabel = { doubt: 'Reviews affected', refuted: 'Refuted claims', time: 'Time', tokens: 'Output tokens' }[second]
   const reviewShare = second === 'doubt' && <p>Share of admitted reviews with at least one refuted or unproven claim.</p>
   const limit = phone ? firstRows.phone : firstRows.wide
   const active = focus ?? pinned
@@ -172,7 +172,7 @@ export function Overview({ published, onRestore, summaries, detection, axis, mat
             <p className="lead-about">{scope}{costNote && <span className="lead-note">{costNote}</span>}</p>
           </div>
           {sideBySide && <div className="panel-title">
-            <div className="panel-measure"><h3>{second === 'doubt' ? 'Reviews affected' : secondLabel} vs {foundLabels[detection.band]}</h3>{comparison}</div>
+            <div className="panel-measure"><h3>{secondLabel} vs {foundLabels[detection.band]}</h3>{comparison}</div>
             {reviewShare}
           </div>}
         </header>

@@ -168,7 +168,8 @@ export function Chart({ highlightMinimums, published, onRestore, summaries, dete
   const total = published && published.total > groupCount && (!byModel || shown.every(setup => setup.models.length === 1))
     ? published.total : null
   const topIds = new Set([...tops.values()].map(point => point.summary.configuration.id))
-  const costLabels = highlightMinimums ? new Set(measured.filter(point => point.bounded).map(point => point.summary.configuration.id)) : topIds
+  const minimums = highlightMinimums ? measured.filter(point => point.bounded).sort((left, right) => left.x - right.x) : []
+  const costLabels = minimums.length ? new Set(minimums.map(point => point.summary.configuration.id)) : topIds
   const pair = beside ?? 'doubt', shownAxes = [axis, pair]
   const plotted = (on: Axis): Plotted[] => points.flatMap(point => {
     const metric = metricOf(point.summary, on)
@@ -187,7 +188,7 @@ export function Chart({ highlightMinimums, published, onRestore, summaries, dete
   }
   const pinAndSelect = (id: string) => { linked?.pin(id); onSelect(id) }
   const phoneKey = sharedKey && !paired
-  const belowCost = phoneKey && inlineKey
+  const belowCost = phoneKey && inlineKey && !highlightMinimums
   const lineKey = measured.length > tops.size && <span className="line-key" role="img" aria-label={`Lines connect ${other}s tested with the same ${grouping}`}>
     <svg width="26" height="10" aria-hidden="true">
       <line x1="4" y1="5" x2="22" y2="5" stroke="currentColor" strokeWidth="1.5" opacity=".6" />
@@ -267,9 +268,11 @@ export function Chart({ highlightMinimums, published, onRestore, summaries, dete
           {index === 1 && comparison}
           <div className="chart-comparison">
             <Scatter paired={paired} grouping={grouping} points={panel.points} dimensions={`${lowerFirst(measure)} against ${lowerFirst(axisLabels[panel.on])}`}
-              found={measure} axis={panel.on} scale={panel.scale} spotlight={pinned ?? previewGroup} marked={hovered?.id ?? linked?.id ?? null} labelIds={panel.on === 'cost' ? costLabels : topIds} onSelect={pinAndSelect} interactions={interactions} height={height} />
-            {!sharedKey && keyFor([panel.on])}
-            {index === 0 && phoneKey && tops.size > 0 && <div className="key-jump">
+              found={measure} axis={panel.on} scale={panel.scale} spotlight={panel.on === 'cost' && highlightMinimums ? null : pinned ?? previewGroup} marked={hovered?.id ?? linked?.id ?? null} labelIds={panel.on === 'cost' ? costLabels : topIds} onSelect={pinAndSelect} interactions={interactions} height={height} />
+            {panel.on === 'cost' && minimums.length > 0
+              ? <MinimumCosts points={minimums} grouping={grouping} onFocus={linked?.point} onSelect={pinAndSelect} />
+              : !sharedKey && keyFor([panel.on])}
+            {index === 0 && phoneKey && !highlightMinimums && tops.size > 0 && <div className="key-jump">
               {pinnedSetup ? <button type="button" className="filter-chip" aria-label={`Clear ${pinnedName} highlight`} onClick={() => setPinnedGroup(null)}>
                 <Mark configuration={pinnedSetup} color={seriesColor(pinnedSetup, grouping)} size={8} />{pinnedName}<X size={13} aria-hidden="true" />
               </button> : lineKey}
@@ -334,6 +337,32 @@ export function Chart({ highlightMinimums, published, onRestore, summaries, dete
 
 const noted = (summary: Summary) => summary.detectionNote ? ` (${summary.detectionNote.replace(/\.$/, '')})` : ''
 const Score = ({ summary }: { summary: Summary }) => <span className={summary.detectionNote ? 'annotated' : undefined}>{percent(summary.detection, 0)}</span>
+
+function MinimumCosts({ points, grouping, onFocus, onSelect }: {
+  points: Plotted[]; grouping: Grouping; onFocus?: (id: string | null) => void; onSelect: (id: string) => void
+}) {
+  return <aside className="minimum-costs" aria-label="Setups with minimum costs">
+    <div className="minimum-row"><span>Setup</span><span>Found</span><span>Min cost</span></div>
+    {points.map(({ summary, x, starred }) => {
+      const { configuration } = summary
+      const { method, model, effort } = setupParts(configuration)
+      const name = shortMethods[configuration.method] ?? method
+      const byModel = grouping === 'model' && model
+      const focus = () => onFocus?.(configuration.id)
+      const clear = () => onFocus?.(null)
+      const price = formatMetric('cost', x, starred)
+      return <button type="button" className="minimum-row" key={configuration.id}
+        aria-label={`${setupLabel(configuration)}, ${percent(summary.detection, 0)} found${noted(summary)}, at least ${price} per trial. Inspect evidence`}
+        onMouseEnter={focus} onMouseLeave={clear} onFocus={focus} onBlur={clear} onClick={() => onSelect(configuration.id)}>
+        <span><Mark configuration={configuration} color={seriesColor(configuration, grouping)} />
+          <span>{byModel ? model : name}<span className="minimum-detail">{byModel ? name : model}{effort && ` · ${effort}`}</span></span>
+        </span>
+        <Score summary={summary} /><span>{price}</span><ChevronRight size={14} aria-hidden="true" />
+      </button>
+    })}
+    <p>Partial usage records give a minimum cost per trial. Actual costs may be higher.</p>
+  </aside>
+}
 
 type Interactions = { hover: (id: string, element: Element) => void; unhover: () => void }
 type RowEvents = (id: string) => Pick<DOMAttributes<Element>, 'onMouseEnter' | 'onFocus' | 'onMouseLeave' | 'onBlur'>
