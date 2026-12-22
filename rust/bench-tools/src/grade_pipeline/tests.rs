@@ -232,7 +232,7 @@ fn unattended_pipeline() -> R<()> {
     if !isolated("unattended_pipeline")? {
         return Ok(());
     }
-    let auth = fixture_opened("2026-12-22")?;
+    let auth = fixture_opened("2026-12-23")?;
     let dir = PathBuf::from(".local/test");
     let authorization = PathBuf::from("approved.json");
     save(&authorization, &indented(&auth))?;
@@ -1126,7 +1126,7 @@ fn resume_with_evidence_for_a_blind_duplicate() -> R<()> {
     if !isolated("resume_with_evidence_for_a_blind_duplicate")? {
         return Ok(());
     }
-    let mut auth = fixture_opened("2026-12-22")?;
+    let mut auth = fixture_opened("2026-12-23")?;
     script(
         "adapter",
         r#"case "$1" in
@@ -1195,7 +1195,7 @@ fn pre_cutover_round_reuses_saved_requests_and_receipts() -> R<()> {
     if !isolated("pre_cutover_round_reuses_saved_requests_and_receipts")? {
         return Ok(());
     }
-    let auth = fixture_opened("2026-12-21")?;
+    let auth = fixture_opened("2026-12-22")?;
     let mut pipeline = Pipeline {
         dir: ".local/test".into(),
         executable: io(Path::new("tools").canonicalize())?,
