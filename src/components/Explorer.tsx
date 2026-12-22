@@ -4,26 +4,24 @@ import { ActionIcon, Alert, Anchor, Badge, Button, Checkbox, Container, Group, L
   SegmentedControl, Select, Stack, Switch, Table, Tabs, Text, TextInput, Title, Tooltip, VisuallyHidden, useComputedColorScheme, useMantineColorScheme } from '@mantine/core'
 import { useClickOutside, useMediaQuery } from '@mantine/hooks'
 import { Link, Navigate, useLocation, useMatch, useNavigate, useSearch } from '@tanstack/react-router'
-import { ArrowDown, ArrowDownToLine, ArrowUp, ArrowUpDown, ArrowUpRight, ChartScatter, ChartNoAxesGantt, Check, ChevronDown, ChevronRight, CircleDashed, CodeXml, Cpu, Database,
+import { ArrowDown, ArrowDownToLine, ArrowUp, ArrowUpDown, ArrowUpRight, Check, ChevronDown, ChevronRight, CircleDashed, CodeXml, Cpu, Database,
   EyeOff, FileCheck2, Grid3x3, Hourglass, LayoutGrid, Moon, RotateCcw, Scale, Search, ShieldCheck, SlidersHorizontal, Sun, X } from 'lucide-react'
-import type { LucideIcon } from 'lucide-react'
 import { datasetUrl, fetchDataset, impactBands, skillReleaseLabel } from '../lib/data'
 import type { Configuration, Dataset, Task } from '../lib/data'
-import { bandLabels, compact, conditionDifferences, datasetStatus, detectionLabel, estimatorLabels, foundLabels, heroCounts, lowerBound, lowerFirst, measured, percent, reading, reasonCounts, share, summarize, upperFirst } from '../lib/metrics'
+import { bandLabels, compact, conditionDifferences, datasetStatus, estimatorLabels, foundLabels, heroCounts, lowerBound, lowerFirst, measured, percent, reading, reasonCounts, share, summarize, upperFirst } from '../lib/metrics'
 import type { Axis, Reading } from '../lib/metrics'
 import { estimators, leaderboard, matched, meanTaskRecall, overviewOrder, pendingCandidates, referenceCoverage } from '../lib/scoring'
-import { axes, chartViews, clearedSearch, inspectionOf, inspectionParams, listParam, listValue, unlessDefault } from '../lib/view'
+import { axes, clearedSearch, inspectionOf, inspectionParams, listParam, listValue, unlessDefault } from '../lib/view'
 import type { ExplorerSearch, Inspection, Section } from '../lib/view'
-import { Chart, Mark, setupParts } from './Chart'
+import { Chart, Mark, seriesColor, setupParts } from './Chart'
 import { EvidenceDrawer } from './EvidenceDrawer'
 import { MethodologyViews } from './MethodologyViews'
 import { Overview } from './Overview'
-import { costNote, costText, Disclosure, glossary, Glossed, Notes, notesFor, PeerNote, Tag, Value } from './Reading'
+import { costNote, costText, Disclosure, glossary, Notes, notesFor, PeerNote, Tag, Value } from './Reading'
 import { VendorMark } from './VendorMark'
 
 export type Page = 'scorecard' | 'tasks' | 'methodology'
 type LoadState = { kind: 'loading' } | { kind: 'failed'; message: string } | { kind: 'ready'; dataset: Dataset }
-type MainView = (typeof chartViews)[number]
 const axisChoices: { label: string; value: Axis }[] = [{ label: 'Cost', value: 'cost' }, { label: 'Refuted or unproven', value: 'doubt' },
   { label: 'Refuted claims per review', value: 'refuted' }, { label: 'Tokens', value: 'tokens' }, { label: 'Time', value: 'time' }]
 type ResultsColumn = 'setup' | 'equalProblem' | 'equalPr' | 'seriousCaught' | 'repeatedMisses' | 'cost' | 'tokens' | 'doubt' | 'completed'
@@ -48,8 +46,9 @@ function EditionExplorer({ search }: { search: ExplorerSearch }) {
   const onSearch = (patch: ExplorerSearch, section?: Section) => navigate({ to: page === 'scorecard' ? '/' : `/${page}`, search: current => ({ ...current, ...patch }),
     hash: section ?? true, replace: true, resetScroll: false, hashScrollIntoView: false })
   useEffect(() => {
-    if (state.kind !== 'ready' || !hash) return
-    const scroll = () => document.getElementById(hash)?.scrollIntoView()
+    const section = search.chart === 'setups' && !search.dimension && (!hash || hash === 'scorecard') ? 'review-setups' : hash
+    if (state.kind !== 'ready' || !section) return
+    const scroll = () => document.getElementById(section)?.scrollIntoView()
     scroll()
     // Charts take their height after the first paint, which moves the section.
     const settled = setTimeout(scroll, 400)
@@ -109,12 +108,12 @@ export function Dashboard({ dataset: recorded, page, search, onSearch, now = new
   const band = search.band ?? 'serious'
   const estimator = search.average ?? 'equalProblem'
   const detection = { band, estimator }
-  const view: MainView = search.chart ?? 'overview'
+  const grouping = search.chart === 'skills' || search.chart === 'overview' ? 'method' : 'model'
   const narrow = useMediaQuery('(max-width: 700px)') ?? false
-  const views: { label: string; value: MainView; icon: LucideIcon }[] = [{ label: 'Overview', value: 'overview', icon: ChartScatter },
-    { label: 'By method', value: 'skills', icon: LayoutGrid }, { label: 'By setup', value: 'setups', icon: ChartNoAxesGantt }, { label: 'By model', value: 'models', icon: Cpu }]
-  const plotChoices = view === 'overview' ? axisChoices.filter(choice => choice.value !== 'cost') : axisChoices
-  const plotted = view === 'overview' && axis === 'cost' ? 'doubt' : axis
+  const plotChoices = axisChoices.filter(choice => choice.value !== 'cost')
+  const plotted = axis === 'cost' ? 'doubt' : axis
+  const legacySetups = search.chart === 'setups'
+  const [setupAxis, setSetupAxis] = useState<Axis>(legacySetups ? axis : 'cost')
   const [paired, setPaired] = useState(false)
   const plotAgainst = (value: string | null) => {
     const next = axes.find(item => item === value)
@@ -249,18 +248,14 @@ export function Dashboard({ dataset: recorded, page, search, onSearch, now = new
         <VisuallyHidden><Title order={2}>The scorecard</Title></VisuallyHidden>
         <Paper radius={0} className="leaderboard-paper">
           <div className="chart-toolbar">
-            <SegmentedControl aria-label="Chart view" className="view-switch" value={view} onChange={value => {
-              const next = views.find(item => item.value === value)
-              if (next) onSearch({ chart: unlessDefault(next.value, 'overview') }, 'scorecard')
-            }} data={views.map(item => ({ value: item.value,
-              label: narrow ? item.label.replace(/^By /, '') : <span className="switch-label"><item.icon size={15} strokeWidth={1.9} aria-hidden="true" />{item.label}</span> }))} />
+            <SegmentedControl aria-label="Group chart lines by" className="view-switch" value={grouping}
+              onChange={value => onSearch({ chart: value === 'method' ? 'skills' : undefined }, 'scorecard')}
+              data={[{ value: 'model', label: <span className="switch-label"><Cpu size={15} aria-hidden="true" />By model</span> },
+                { value: 'method', label: <span className="switch-label"><LayoutGrid size={15} aria-hidden="true" />By method</span> }]} />
             <Button variant="default" size="xs" className="filters-toggle" leftSection={!narrow && <SlidersHorizontal size={14} aria-hidden="true" />} rightSection={<ChevronDown size={14} aria-hidden="true" />}
               aria-expanded={optionsOpen} onClick={() => setOptionsOpen(open => !open)}>Filters{(!narrow || activeIds.length !== configurations.length) && ` · ${activeIds.length}/${configurations.length}${narrow ? '' : ' setups'}`}</Button>
-            {view === 'overview' && <Switch size="sm" className="pair-switch" label="Side by side" checked={paired}
-              onChange={event => setPaired(event.currentTarget.checked)} />}
-            {(view === 'skills' || view === 'setups') && <div className="axis-switch"><span className="control-label">Compare with</span>{narrow
-              ? <Select aria-label="Compare with" size="xs" allowDeselect={false} value={axis} onChange={plotAgainst} data={axisChoices} />
-              : <SegmentedControl aria-label="Compare with" size="xs" value={axis} onChange={plotAgainst} data={axisChoices} />}</div>}
+            <Switch size="sm" className="pair-switch" label="Side by side" checked={paired}
+              onChange={event => setPaired(event.currentTarget.checked)} />
           </div>
           <div className="filter-bar" data-open={optionsOpen || undefined}>
             <div className="measure-controls">
@@ -279,7 +274,7 @@ export function Dashboard({ dataset: recorded, page, search, onSearch, now = new
                   </Group></Group>
                   {[...editions].sort((left, right) => topFound(right) - topFound(left)).map(group => { const ids = editionIds(group), all = ids.every(id => selected.includes(id)), some = ids.some(id => selected.includes(id))
                     return <div key={`${group.method}/${group.reviewEdition}`} className="refine-group"><Checkbox size="xs" className="refine-group-title" checked={all} indeterminate={some && !all} onChange={() => toggleEdition(group)}
-                      label={<><Mark configuration={group} size={9} />{methodName(group)}{group.experimental && <span className="chip-partial">experiment</span>}</>} />
+                      label={<>{grouping === 'method' && <Mark configuration={group} size={9} />}{methodName(group)}{group.experimental && <span className="chip-partial">experiment</span>}</>} />
                     {[...edition(group)].sort((left, right) => left.short.localeCompare(right.short)).map(configuration => <Checkbox key={configuration.id} label={<><VendorMark configuration={configuration} />{[setupParts(configuration).model, setupParts(configuration).effort].filter(Boolean).join(' · ')}</>} aria-label={configuration.short}
                       checked={selected.includes(configuration.id)} onChange={() => setSelected(selected.includes(configuration.id) ? selected.filter(id => id !== configuration.id) : [...selected, configuration.id])} size="xs" />)}</div> })}
                 </Stack></Popover.Dropdown>
@@ -294,15 +289,13 @@ export function Dashboard({ dataset: recorded, page, search, onSearch, now = new
             </div>
           </div>
           <div className="chart-main">
-            {(view !== 'overview' || activeFilters.length > 0) && <div className="chart-context">
-              {view !== 'overview' && <span className="basis-chip"><Glossed text={`${detectionLabel(detection)} · ${plural(shared.length, 'PR')} · ${coverage.bands[band]} of ${coverage.bands.all} known problems in this band${candidateCount > 0 ? ` · ${plural(candidateCount, 'pending candidate')}` : ''}`} /></span>}
+            {activeFilters.length > 0 && <div className="chart-context">
               {activeFilters.map(item => <button type="button" key={item.label} className="filter-chip" onClick={item.clear} aria-label={`Remove filter ${item.label}`}>{item.label}<X size={12} aria-hidden="true" /></button>)}
-              {activeFilters.length > 0 && <Link className="filter-link" to="/tasks">Edit filters</Link>}
+              <Link className="filter-link" to="/tasks">Edit filters</Link>
             </div>}
-            {view === 'overview' ? <Overview summaries={summaries} detection={detection} axis={plotted} paired={paired}
-              comparison={<Select size="sm" aria-label="Second chart measure" allowDeselect={false} value={plotted} onChange={plotAgainst} data={plotChoices} />} onTable={tab => { onSearch({ dimension: unlessDefault(tab, 'detection') }, 'dimensions'); document.getElementById('dimensions')?.scrollIntoView() }} matching={{ included: matchedRefuted.included.length, excluded: matchedRefuted.excluded.length }}
+            <Overview grouping={grouping} summaries={summaries} detection={detection} axis={plotted} paired={paired}
+              comparison={<Select size="sm" aria-label="Second chart measure" allowDeselect={false} value={plotted} onChange={plotAgainst} data={plotChoices} />} onTable={tab => { onSearch({ chart: legacySetups ? undefined : search.chart, dimension: unlessDefault(tab, 'detection') }, 'dimensions'); document.getElementById('dimensions')?.scrollIntoView() }} matching={{ included: matchedRefuted.included.length, excluded: matchedRefuted.excluded.length }}
               basis={{ problems: coverage.bands[band], known: coverage.bands.all, prs: shared.length, awaiting: candidateCount }} onSelect={id => inspect('scorecard')({ kind: 'configuration', id })} />
-              : <Chart summaries={summaries} detection={detection} matching={{ included: matchedRefuted.included.length, excluded: matchedRefuted.excluded.length }} axis={axis} view={view} onSelect={id => inspect('scorecard')({ kind: 'configuration', id })} />}
           </div>
           <div className="edition-notes" aria-label="Review method editions">
             {editions.filter(configuration => !configuration.builtin).map(configuration => <span className="edition-note" key={`${configuration.method}/${configuration.reviewEdition}`}>
@@ -315,6 +308,13 @@ export function Dashboard({ dataset: recorded, page, search, onSearch, now = new
           </div>
         </Paper>
         <MethodologyViews fullTable={<div id="review-setups" className="full-table">
+        <details className="chart-guide setup-comparison" open={legacySetups || undefined}>
+          <summary><ChevronRight className="chevron" size={14} aria-hidden="true" />Compare selected setups</summary>
+          <Select label="Compare detection with" size="sm" allowDeselect={false} value={setupAxis} data={axisChoices}
+            onChange={value => { const next = axes.find(item => item === value); if (next) setSetupAxis(next) }} />
+          <Chart summaries={summaries} detection={detection} matching={{ included: matchedRefuted.included.length, excluded: matchedRefuted.excluded.length }}
+            axis={setupAxis} grouping={grouping} view="setups" onSelect={id => inspect('review-setups')({ kind: 'configuration', id })} />
+        </details>
         <Text className="subsection-lede">Every measure for all {tableRows.length} setups, skill experiments included, whatever the selection above. Same {shared.length} comparison PRs as the chart, in the {bandLabels[band].toLowerCase()} band. Rows start with the most found, problems weighted equally; a column heading sorts by that one measure only.</Text>
         <div className="table-frame"><Table.ScrollContainer minWidth={1050}><Table verticalSpacing={6} horizontalSpacing="xs" className="leaderboard-table" aria-label="All review setup results">
           <Table.Thead><Table.Tr>{resultsColumns.map(column => <Table.Th key={column.key} data-numeric={column.key !== 'setup' || undefined} aria-sort={sort.column === column.key ? sort.direction : 'none'}>
@@ -323,7 +323,7 @@ export function Dashboard({ dataset: recorded, page, search, onSearch, now = new
             </button>
           </Table.Th>)}<Table.Th data-numeric><span className="th-title">PRs<span className="th-sub">covered</span></span></Table.Th><Table.Th /></Table.Tr></Table.Thead>
           <Table.Tbody>{tableRows.map(row => <Table.Tr key={row.configuration.id}>
-            <Table.Td><button className="text-button setup-label" onClick={() => inspect('review-setups')({ kind: 'configuration', id: row.configuration.id })} aria-label={`${row.configuration.short}. Inspect evidence`}><Mark configuration={row.configuration} size={10} />
+            <Table.Td><button className="text-button setup-label" onClick={() => inspect('review-setups')({ kind: 'configuration', id: row.configuration.id })} aria-label={`${row.configuration.short}. Inspect evidence`}><Mark configuration={row.configuration} color={seriesColor(row.configuration, grouping)} size={10} />
               <span><span className="setup-method">{setupParts(row.configuration).method}</span><span className="setup-model"><VendorMark configuration={row.configuration} />{[setupParts(row.configuration).model, setupParts(row.configuration).effort].filter(Boolean).join(' · ')}</span>
               <PeerNote configurations={[row.configuration]} className="setup-model" /></span></button></Table.Td>
             {(['equalProblem', 'equalPr', 'seriousCaught', 'repeatedMisses', 'cost', 'tokens', 'doubt'] as const).map(column => <Table.Td key={column} data-numeric><Value cell={row.cells[column]} notes={tableNotes} /></Table.Td>)}
@@ -337,7 +337,7 @@ export function Dashboard({ dataset: recorded, page, search, onSearch, now = new
         <Text size="xs" c="dimmed" mt="sm" className="footnote">Cost and output tokens add every attempt, retries included, and divide by scheduled trials. ≥ marks a lower bound where usage was only partly recorded; hover it for the count. {costNote(tableShown)} Output includes reasoning and subagents. Refuted claims and proposed fixes never change detection.</Text>
         <Text size="sm" mt="sm"><Anchor href="https://github.com/kamui/code-review-bench/blob/main/docs/research/skill-matrix-2026-10-02/README.md#time-and-cost" target="_blank" rel="noreferrer">October 2 time and cost report</Anchor> · Per-setup and per-task totals, including failed attempts and held runs, with grading listed separately. This report covers a fixed batch.</Text>
           </div>} dataset={dataset} configurations={configurations.filter(c => activeIds.includes(c.id))} cards={board.cards} selection={board.selection} detection={detection} now={now} onInspect={inspect('dimensions')}
-          tab={search.dimension ?? 'detection'} onTab={tab => onSearch({ dimension: unlessDefault(tab, 'detection') }, 'dimensions')} />
+          tab={search.dimension ?? (legacySetups ? 'table' : 'detection')} onTab={tab => onSearch({ chart: legacySetups ? undefined : search.chart, dimension: unlessDefault(tab, 'detection') }, 'dimensions')} />
       </section></>}
 
       {page === 'tasks' && <section id="tasks" className="tasks-section">

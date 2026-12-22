@@ -11,7 +11,7 @@ import type { Axis as ChartAxis, DetectionView, Reading, Summary } from '../lib/
 import type { Configuration } from '../lib/data'
 import { labelSegments, overviewFirstDirection, overviewOrder } from '../lib/scoring'
 import type { LabelSegment, Measure, OverviewColumn, Scorecard } from '../lib/scoring'
-import { axisLabels, Chart, Mark, reviewColor, SetupName, setupParts } from './Chart'
+import { axisLabels, Chart, Mark, seriesColor, SetupName, setupParts } from './Chart'
 import { segmentLabels, trueSegments } from './ClaimLabels'
 import { VendorMark } from './VendorMark'
 import { costScaleNote, costText, Glossed, GuideItem, KeyTerms, Notes, notesFor, PeerBadge, Value } from './Reading'
@@ -61,8 +61,8 @@ const weight = ({ band, estimator }: DetectionView, { problems, prs }: Basis) =>
 const tables: Record<Column, ScorecardTab> = { detection: 'detection', claims: 'reliability', doubt: 'reliability', cost: 'usage', time: 'usage' }
 const orderText: Record<Column, string> = { detection: 'Most first', claims: 'Most first', doubt: 'Fewest first', cost: 'Lowest first', time: 'Shortest first' }
 
-export function Overview({ summaries, detection, axis, matching, basis, onSelect, onTable, paired, comparison }: {
-  paired?: boolean; comparison?: ReactNode
+export function Overview({ summaries, detection, axis, matching, basis, onSelect, onTable, grouping = 'model', paired, comparison }: {
+  grouping?: 'model' | 'method'; paired?: boolean; comparison?: ReactNode
   summaries: Summary[]; detection: DetectionView; axis: ChartAxis; matching: { included: number; excluded: number }; basis: Basis; onSelect: (id: string) => void; onTable?: (tab: ScorecardTab) => void
 }) {
   const [tipState, setTip] = useState<Tip | null>(null)
@@ -156,7 +156,7 @@ export function Overview({ summaries, detection, axis, matching, basis, onSelect
           <p className="lead-about"><span className="lead-scope">{[`Comparing ${basis.prs} shared PRs`,
             detection.band === 'all' ? `${basis.known} known problems` : `${basis.problems} of ${basis.known} problems are ${lowerFirst(bandLabels[detection.band])}`,
             basis.awaiting > 0 && `${basis.awaiting} pending candidate${basis.awaiting === 1 ? '' : 's'}`, estimatorLabels[detection.estimator]].filter(Boolean).join(' · ')}</span></p></div>{sideBySide && comparison}</header>
-        <Chart summaries={summaries} detection={detection} matching={matching} axis="cost" beside={second} paired={sideBySide} view="tradeoff"
+        <Chart key={grouping} grouping={grouping} sharedKey={wide === false || sideBySide} summaries={summaries} detection={detection} matching={matching} axis="cost" beside={second} paired={sideBySide} view="tradeoff"
           comparison={!sideBySide && <header className="comparison-head"><h3>{secondLabel} vs {foundLabels[detection.band]}</h3>{comparison}</header>} height={phone ? 374 : sideBySide ? 380 : 480} onSelect={onSelect} linked={{ id: active, point: setFocus, pin }}
           guide={<><GuideItem label="Terms"><KeyTerms terms={['Review setup', 'Known problem', 'Impact band', 'Problems or PRs weighted equally', 'Refuted or unproven', 'Admitted review']} /></GuideItem>
             {weight(detection, basis) && <GuideItem label="Weight">{weight(detection, basis)}</GuideItem>}
@@ -183,8 +183,8 @@ export function Overview({ summaries, detection, axis, matching, basis, onSelect
               const { draw, more, description } = marks(column, summary)
               const lines = [{ label: panel.title, value: cell.text, note: cell.reason ?? cell.annotation }, ...more]
               return <div role="row" key={configuration.id} className="measure-row" data-focus={active === configuration.id || undefined}
-                style={{ '--mark-color': reviewColor(configuration) } as CSSProperties} onMouseEnter={() => setFocus(configuration.id)} onClick={() => { pin(configuration.id); onSelect(configuration.id) }}>
-                <div role="rowheader" className="measure-name"><SetupButton configuration={configuration} badges={column === 'detection'} onSelect={id => { pin(id); onSelect(id) }} onFocus={() => setFocus(configuration.id)} /></div>
+                style={{ '--mark-color': seriesColor(configuration, grouping) } as CSSProperties} onMouseEnter={() => setFocus(configuration.id)} onClick={() => { pin(configuration.id); onSelect(configuration.id) }}>
+                <div role="rowheader" className="measure-name"><SetupButton grouping={grouping} configuration={configuration} badges={column === 'detection'} onSelect={id => { pin(id); onSelect(id) }} onFocus={() => setFocus(configuration.id)} /></div>
                 <div role="cell" className={cell.text === 'Unavailable' ? 'measure-value missing' : 'measure-value'}><Value cell={cell} notes={notes} />{description && <VisuallyHidden>{description}</VisuallyHidden>}</div>
                 <span className="measure-track" aria-hidden="true" onMouseEnter={show(configuration, lines)} onMouseLeave={() => setTip(null)}>
                   {panel.axis.map(tick => <span key={tick.at} className="rank-grid" style={{ left: `${tick.at}%` }} />)}{draw}</span>
@@ -204,11 +204,11 @@ export function Overview({ summaries, detection, axis, matching, basis, onSelect
   </div>
 }
 
-function SetupButton({ configuration, badges, onSelect, onFocus }: { configuration: Configuration; badges: boolean; onSelect: (id: string) => void; onFocus: () => void }) {
+function SetupButton({ grouping, configuration, badges, onSelect, onFocus }: { grouping: 'model' | 'method'; configuration: Configuration; badges: boolean; onSelect: (id: string) => void; onFocus: () => void }) {
   const { method, model, effort } = setupParts(configuration)
   return <button type="button" className="text-button measure-setup" onFocus={onFocus} onClick={event => { event.stopPropagation(); onSelect(configuration.id) }}
     aria-label={`${configuration.short}. Inspect evidence`}>
-    <Mark configuration={configuration} size={10} /><strong>{method}</strong>
+    <Mark configuration={configuration} color={seriesColor(configuration, grouping)} size={10} /><strong>{method}</strong>
     <span className="measure-model"><VendorMark configuration={configuration} />{model}{effort && <span className="measure-effort">&nbsp;· {effort}</span>}</span>
     {badges && <PeerBadge configuration={configuration} />}{configuration.experimental && <span className="row-tag">Experiment</span>}
   </button>

@@ -26,7 +26,7 @@ const markup = (dataset: Dataset, view: Page, search: ExplorerSearch = {}) => re
   <Dashboard dataset={dataset} page={view} search={search} onSearch={() => {}} now={now} /></MantineProvider></RouterContextProvider>)
 const page = (dataset: Dataset) => text(`${markup(dataset, 'scorecard', { dimension: 'table' })} ${markup(dataset, 'tasks')}`)
 
-function chart(dataset: Dataset, detection: DetectionView, view: 'setups' | 'tradeoff' | 'models' = 'setups', axis: 'cost' | 'refuted' = 'cost', omit: string[] = []) {
+function chart(dataset: Dataset, detection: DetectionView, view: 'setups' | 'tradeoff' = 'setups', axis: 'cost' | 'refuted' = 'cost', omit: string[] = []) {
   const selected = dataset.configurations.filter(configuration => !configuration.experimental && !omit.includes(configuration.id))
   const board = leaderboard(dataset, { selected: selected.map(configuration => configuration.id), candidateTaskIds: dataset.tasks.map(item => item.id), concern: null })
   const common = matched(dataset, selected.map(configuration => configuration.id), board.selection, 'refuted')
@@ -292,16 +292,34 @@ describe('overview', () => {
     expect(linked).toContain('aria-label="Second chart measure"')
   })
 
-  test('side by side shares one method key with both measures', () => {
+  test('side by side shares one model key with both measures', () => {
     const paired = renderToStaticMarkup(<MantineProvider><Chart summaries={summaries} detection={{ band: 'all', estimator: 'equalProblem' }}
       axis="cost" view="tradeoff" paired matching={{ included: 0, excluded: 0 }} onSelect={() => {}} /></MantineProvider>)
     expect(paired.match(/class="method-key"/g)).toHaveLength(1)
-    expect(text(paired)).toContain('Method Model Found Cost per trial Refuted or unproven')
-    expect(overview.match(/class="method-key"/g)).toHaveLength(2)
+    expect(text(paired)).toContain('Most found by model Method Found Cost per trial Reviews affected')
+    expect(overview.match(/class="method-key"/g)).toHaveLength(1)
   })
 
-  test('the lead chart lists each review method\'s top setup, from most found, with its found share and cost', () => {
-    expect(text(overview)).toMatch(/ce-code-review Fixture A · High 85% \$2\.50 .*Claude built-in Fixture A · High 78% \$1\.20/)
+  test('defaults to model lines and groups the same charts by method on request', () => {
+    const main = markup(fixture, 'scorecard')
+    expect(main).toContain('checked="" value="model"')
+    expect(text(main)).toContain('Most found by model')
+    expect(text(main)).not.toContain('By setup')
+    expect(text(overview)).toContain('Lines connect tested methods for the same model')
+    const methods = markup(fixture, 'scorecard', { chart: 'skills' })
+    expect(methods).toContain('checked="" value="method"')
+    expect(text(methods)).toContain('Most found by method')
+    expect(text(methods)).toContain('Lines connect tested models for the same method')
+    for (const rendered of [main, methods]) {
+      expect(rendered).toContain('Cost vs Serious problems found')
+      expect(rendered).toContain('Refuted or unproven claims vs Serious problems found')
+    }
+  })
+
+  test('old setup links open the detailed comparison with the linked metric', () => {
+    const rendered = markup(fixture, 'scorecard', { chart: 'setups', axis: 'time' })
+    expect(rendered).toContain('class="chart-guide setup-comparison" open=""')
+    expect(text(rendered)).toContain('Median time')
   })
 
   test('ranks each measure in its own chart, in that measure\'s order, with setups lacking a value last', () => {
@@ -351,7 +369,7 @@ describe('chart', () => {
     const note = '1 unresolved detection decision across 1 reference problem counts as zero credit.'
     for (const band of ['other-material', 'all'] as const) {
       for (const estimator of ['equalProblem', 'equalPr'] as const) {
-        for (const view of ['setups', 'tradeoff', 'models'] as const) {
+        for (const view of ['setups', 'tradeoff'] as const) {
           const rendered = chart(dataset, { band, estimator }, view)
           expect(rendered).toContain('unresolved detection decisions as zero credit; point at it for the count.')
           expect(rendered).not.toContain('Not plotted,')
@@ -371,7 +389,7 @@ describe('chart', () => {
   test('the model view explains missing cost evidence with the kernel reason and attempt count', () => {
     const subject = task('pr', [family('s', 'serious')])
     const dataset = build([subject], { a: [[subject, [review(subject, ['s'], { cost: null })]]] })
-    const models = chart(dataset, { band: 'serious', estimator: 'equalProblem' }, 'models')
+    const models = chart(dataset, { band: 'serious', estimator: 'equalProblem' }, 'tradeoff')
     expect(models).toContain('100%')
     expect(models).toContain('No cost per trial for a (1 attempt has no recorded usage.).')
   })
@@ -420,9 +438,9 @@ describe('chart', () => {
     expect(delivered).not.toContain('0.13')
   })
 
-  test('the scatter says its lines join each review method\'s setups and are not a trend', () => {
+  test('the scatter distinguishes measured setups from intermediate values', () => {
     expect(chart(fixture, { band: 'all', estimator: 'equalPr' }, 'tradeoff'))
-      .toContain('Lines connect models reviewed with the same method. They show no measurements between points.')
+      .toContain('Lines connect tested methods for the same model. Values between dots were not tested.')
   })
 })
 
@@ -454,7 +472,8 @@ describe('a linked view', () => {
 
   test('opens on the chart, measure, selection and dimension the link names', () => {
     const linked = markup(fixture, 'scorecard', { chart: 'skills', axis: 'tokens', band: 'serious', average: 'equalPr', dimension: 'delivery', experiments: true })
-    for (const value of ['skills', 'tokens']) expect(linked).toMatch(new RegExp(`checked="" value="${value}"`))
+    expect(linked).toContain('checked="" value="method"')
+    expect(linked).toContain('value="Tokens"')
     expect(linked).toContain('value="Serious (3)"')
     expect(linked).toContain('value="PRs weighted equally"')
     expect(linked).toMatch(/aria-selected="true"[^>]*><span[^>]*>Delivery</)
