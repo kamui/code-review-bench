@@ -320,7 +320,7 @@ describe('overview', () => {
     const main = markup(fixture, 'scorecard')
     expect(main).toContain('checked="" value="model"')
     expect(main).toContain('aria-label="Lines connect methods tested with the same model"')
-    expect(text(main)).toContain('Each model shows its highest detection first.')
+    expect(text(main)).toContain('most found first for each model.')
     expect(text(main)).toMatch(/Models · (\d+) plotted .*?\1 of 4 models plotted/)
     expect(text(main)).not.toContain('By setup')
     expect(text(overview)).toContain('Lines connect tested methods for the same model')
@@ -332,19 +332,39 @@ describe('overview', () => {
     expect(overview).toMatch(/aria-expanded="false" aria-label="[^"]+Compare \d+ setups"/)
     expect(overview).toMatch(/aria-pressed="false" aria-label="[^"]+Highlight model"/)
     expect(text(overview)).toContain('Select a model to compare its setups in the key and on the plot.')
-    expect(overview.match(/class="lead-about".*?<\/p>/)?.[0]).toContain('Dots are setups.')
-    expect(text(overview)).toContain('Labels favor the highest detection per model. With partial usage data, we show a minimum cost.')
+    expect(text(overview)).toContain('One dot per setup,')
+    expect(text(overview)).toMatch(/\d+ of \d+ costs may be higher than shown/)
+    expect(main.match(/class="key-exclusion".*?<\/span>/)?.[0]).toContain('Only skill experiments include Fixture D.')
     expect(text(overview)).toContain('Compare detection and recorded costs')
     const methods = markup(fixture, 'scorecard', { chart: 'skills' })
     expect(methods).toContain('checked="" value="method"')
     expect(methods).toContain('aria-label="Lines connect models tested with the same method"')
-    expect(text(methods)).toContain('Labels favor the highest detection per method.')
-    expect(text(methods)).toContain('Each method shows its highest detection first.')
+    expect(text(methods)).toContain('2 methods plotted')
+    expect(text(methods)).toContain('most found first for each method.')
     expect(text(methods)).toContain('Lines connect tested models for the same method')
     for (const rendered of [main, methods]) {
       expect(rendered).toContain('Cost vs Serious problems found')
       expect(rendered).toContain('Refuted or unproven claims vs Serious problems found')
     }
+  })
+
+  test('counts one published method across separately plotted experiment revisions', () => {
+    const subject = task('pr', [family('s', 'serious')])
+    const dataset = build([subject], {
+      baseline: [[subject, [review(subject, ['s'])]]],
+      early: [[subject, [review(subject, ['s'])]]],
+      late: [[subject, [review(subject, ['s'])]]],
+    }, { experimental: ['early', 'late'], configurations: {
+      early: { method: 'demo', builtin: false, reviewEdition: 'early' },
+      late: { method: 'demo', builtin: false, reviewEdition: 'late' },
+    } })
+    const standard = text(markup(dataset, 'scorecard', { chart: 'skills' }))
+    expect(standard).toContain('1 of 2 methods plotted')
+    expect(standard).toContain('Only skill experiments include /demo.')
+    const all = text(markup(dataset, 'scorecard', { chart: 'skills', experiments: true }))
+    expect(all).toContain('3 method editions shown separately.')
+    expect(all).toContain('2 methods plotted')
+    expect(all).not.toContain('Only skill experiments include /demo.')
   })
 
   test('keeps setup marks and table bars in the chart grouping colors', () => {
@@ -450,6 +470,7 @@ describe('chart', () => {
       b: [[subject, [review(subject, ['s']), review(subject, ['s'])]]],
     })
     const whole = page(dataset)
+    expect(whole).toContain('1 of 2 costs may be higher than shown.')
     expect(whole).toContain("≥ $0.75 : 1 attempt's usage was only partly recorded.")
     expect(whole).toContain('≥ marks a lower bound where usage was only partly recorded')
     const setups = chart(dataset, { band: 'all', estimator: 'equalProblem' })

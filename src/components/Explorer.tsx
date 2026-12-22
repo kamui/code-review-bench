@@ -213,6 +213,10 @@ export function Dashboard({ dataset: recorded, page, search, onSearch, now = new
     concern && { label: `Task concern: ${concern}`, clear: () => setConcern(null) }, findingConcern && { label: `Findings: ${findingConcern}`, clear: () => setFindingConcern(null) },
   ].flatMap(item => item ? [item] : [])
   const hero = heroCounts(dataset)
+  const published = grouping === 'model'
+    ? { total: hero.models, experimentOnly: experimentOnly.map(model => model.label) }
+    : { total: hero.methods, experimentOnly: [...new Set(dataset.configurations
+        .filter(item => item.experimental && !configurations.some(other => other.method === item.method)).map(methodName))] }
   return <SeriesGrouping.Provider value={grouping}>
     <header className="site-header"><Container size="xl" className="nav-inner">
       <Link className="brand" to="/" search={{ ...clearedSearch, edition: search.edition }} hash={undefined} aria-label="codereviewbench home"><span className="brand-mark"><CodeXml size={22} strokeWidth={2} /></span><span>code<span className="brand-review">review</span>bench<span className="brand-dot">.</span></span></Link>
@@ -284,7 +288,7 @@ export function Dashboard({ dataset: recorded, page, search, onSearch, now = new
                   </Group></Group>
                   {[...editions].sort((left, right) => topFound(right) - topFound(left)).map(group => { const ids = editionIds(group), all = ids.every(id => selected.includes(id)), some = ids.some(id => selected.includes(id))
                     return <div key={`${group.method}/${group.reviewEdition}`} className="refine-group"><Checkbox size="xs" className="refine-group-title" checked={all} indeterminate={some && !all} onChange={() => toggleEdition(group)}
-                      label={<>{grouping === 'method' && <Mark configuration={group} size={9} />}{methodName(group)}{group.experimental && <span className="chip-partial">experiment</span>}</>} />
+                      label={<>{grouping === 'method' && <Mark configuration={group} size={9} />}{setupParts(group).method}{group.experimental && <span className="chip-partial">experiment</span>}</>} />
                     {[...edition(group)].sort((left, right) => left.short.localeCompare(right.short)).map(configuration => <Checkbox key={configuration.id} label={<><VendorMark configuration={configuration} />{[setupParts(configuration).model, setupParts(configuration).effort].filter(Boolean).join(' · ')}</>} aria-label={configuration.short}
                       checked={selected.includes(configuration.id)} onChange={() => setSelected(selected.includes(configuration.id) ? selected.filter(id => id !== configuration.id) : [...selected, configuration.id])} size="xs" />)}</div> })}
                 </Stack></Popover.Dropdown>
@@ -304,13 +308,13 @@ export function Dashboard({ dataset: recorded, page, search, onSearch, now = new
               {activeFilters.map(item => <button type="button" key={item.label} className="filter-chip" onClick={item.clear} aria-label={`Remove filter ${item.label}`}>{item.label}<X size={12} aria-hidden="true" /></button>)}
               <Link className="filter-link" to="/tasks">Edit filters</Link>
             </div>}
-            <Overview publishedModels={hero.models} onRestore={restoreSelection} grouping={grouping} summaries={summaries} detection={detection} axis={plotted} paired={paired}
+            <Overview published={published} onRestore={restoreSelection} grouping={grouping} summaries={summaries} detection={detection} axis={plotted} paired={paired}
               comparison={<Select size="sm" aria-label="Second chart measure" allowDeselect={false} value={plotted} onChange={plotAgainst} data={plotChoices} />} onTable={tab => { onSearch({ chart: legacySetups ? undefined : search.chart, dimension: unlessDefault(tab, 'detection') }, 'dimensions'); document.getElementById('dimensions')?.scrollIntoView() }} matching={{ included: matchedRefuted.included.length, excluded: matchedRefuted.excluded.length }}
               basis={{ problems: coverage.bands[band], known: coverage.bands.all, prs: shared.length, awaiting: candidateCount }} onSelect={id => inspect('scorecard')({ kind: 'configuration', id })} />
           </div>
           <div className="edition-notes" aria-label="Review method editions">
             {editions.filter(configuration => !configuration.builtin).map(configuration => <span className="edition-note" key={`${configuration.method}/${configuration.reviewEdition}`}>
-              <strong>{configuration.experimental ? setupParts(configuration).method : methodName(configuration)}</strong>
+              <strong>{setupParts(configuration).method}</strong>
               {configuration.experimental && <span className="row-tag">Experiment</span>}{' '}
               <span className="edition-release">{lowerFirst(skillReleaseLabel(edition(configuration)))}</span>
               <PeerNote configurations={edition(configuration)} className="edition-peer" />
