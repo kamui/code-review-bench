@@ -11,7 +11,7 @@ import type { Axis as ChartAxis, DetectionView, Reading, Summary } from '../lib/
 import type { Configuration } from '../lib/data'
 import { labelSegments, overviewFirstDirection, overviewOrder } from '../lib/scoring'
 import type { LabelSegment, Measure, OverviewColumn, Scorecard } from '../lib/scoring'
-import { axisLabels, Chart, Mark, seriesColor, SetupName, setupParts } from './Chart'
+import { axisLabels, Chart, EmptySelection, Mark, seriesColor, SetupName, setupParts } from './Chart'
 import { segmentLabels, trueSegments } from './ClaimLabels'
 import { VendorMark } from './VendorMark'
 import { costScaleNote, costText, Glossed, GuideItem, KeyTerms, Notes, notesFor, PeerBadge, Value } from './Reading'
@@ -61,8 +61,8 @@ const weight = ({ band, estimator }: DetectionView, { problems, prs }: Basis) =>
 const tables: Record<Column, ScorecardTab> = { detection: 'detection', claims: 'reliability', doubt: 'reliability', cost: 'usage', time: 'usage' }
 const orderText: Record<Column, string> = { detection: 'Most first', claims: 'Most first', doubt: 'Fewest first', cost: 'Lowest first', time: 'Shortest first' }
 
-export function Overview({ summaries, detection, axis, matching, basis, onSelect, onTable, grouping = 'model', paired, comparison }: {
-  grouping?: 'model' | 'method'; paired?: boolean; comparison?: ReactNode
+export function Overview({ onRestore, summaries, detection, axis, matching, basis, onSelect, onTable, grouping = 'model', paired, comparison }: {
+  onRestore?: () => void; grouping?: 'model' | 'method'; paired?: boolean; comparison?: ReactNode
   summaries: Summary[]; detection: DetectionView; axis: ChartAxis; matching: { included: number; excluded: number }; basis: Basis; onSelect: (id: string) => void; onTable?: (tab: ScorecardTab) => void
 }) {
   const [tipState, setTip] = useState<Tip | null>(null)
@@ -80,7 +80,7 @@ export function Overview({ summaries, detection, axis, matching, basis, onSelect
   const limit = phone ? firstRows.phone : firstRows.wide
   const active = focus ?? pinned
   const pin = (id: string) => setPinned(current => current === id ? null : id)
-  if (!summaries.length) return <div className="plot-empty" role="status"><span>Select at least one review method and model.</span></div>
+  if (!summaries.length) return <EmptySelection onRestore={onRestore} />
   const shown = summaries.map(summary => summary.configuration)
   const ordered = (column: Column) => overviewOrder(summaries, summary => ({ name: summary.configuration.short, card: summary.card }),
     { column, direction: overviewFirstDirection[column] }, detection.band, detection.estimator)
@@ -159,7 +159,8 @@ export function Overview({ summaries, detection, axis, matching, basis, onSelect
         <header className="measure-head"><h3 id="measure-lead" tabIndex={-1}>Cost{sideBySide && ` and ${lowerFirst(secondLabel)}`} vs {foundLabels[detection.band]}</h3>
           {sideBySide && comparison}
           <p className="lead-about"><span className="lead-scope">{basis.prs} shared PR{basis.prs !== 1 && 's'} · {basis.problems} {detection.band === 'all' ? 'known' : lowerFirst(bandLabels[detection.band])} problem{basis.problems !== 1 && 's'}{detection.estimator === 'equalProblem' ? ' weighted equally' : ' · PRs weighted equally'}</span>
-            {hasMinimumCost && <span className="cost-caveat">Some setups may cost more than shown.</span>}</p>
+            {wide === false ? <span className="dot-note">Each dot is a setup.{hasMinimumCost && <span className="cost-caveat"> Costs may be higher.</span>}</span>
+              : hasMinimumCost && <span className="cost-caveat">Some setups may cost more than shown.</span>}</p>
           {sideBySide && reviewShare}</header>
         <Chart key={grouping} grouping={grouping} sharedKey={wide === false || sideBySide} summaries={summaries} detection={detection} matching={matching} axis="cost" beside={second} paired={sideBySide} view="tradeoff"
           comparison={!sideBySide && <header className="comparison-head"><div><h3>{secondLabel} vs {foundLabels[detection.band]}</h3>{reviewShare}</div>{comparison}</header>} height={chartHeight} onSelect={onSelect} linked={{ id: active, point: setFocus, pin }}

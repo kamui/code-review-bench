@@ -1,6 +1,6 @@
 import { createContext, Fragment, useContext, useId, useRef, useState } from 'react'
 import type { CSSProperties, DOMAttributes, FocusEvent, MouseEvent, ReactNode } from 'react'
-import { Modal } from '@mantine/core'
+import { Button, Modal } from '@mantine/core'
 import { useElementSize } from '@mantine/hooks'
 import { ArrowDown, ArrowUp, ArrowUpLeft, ChevronDown, ChevronRight, X } from 'lucide-react'
 import { groupPaths, nearbyMarks, spacedTicks, logScale, overlaps, paretoFrontier, placeLabels, position, sideTip, sqrtScale, ticks, tipPlace } from '../lib/chart'
@@ -95,8 +95,15 @@ const scaleFor = (axis: Axis, values: number[]): Scale => axis === 'refuted' || 
 const fraction = (scale: Scale, value: number) => position(scale, value, 0, 100)
 const scoreTicks = [0, 25, 50, 75, 100]
 
-export function Chart({ summaries, detection, matching, axis, beside, view, onSelect, guide, height, linked, comparison, paired, grouping = 'model', sharedKey = paired }: {
-  grouping?: Grouping; sharedKey?: boolean
+export function EmptySelection({ onRestore }: { onRestore?: () => void }) {
+  return <div className="plot-empty" role="status">
+    <span>Select at least one review method and model.</span>
+    {onRestore && <Button variant="default" size="sm" onClick={onRestore}>Restore all setups and models</Button>}
+  </div>
+}
+
+export function Chart({ onRestore, summaries, detection, matching, axis, beside, view, onSelect, guide, height, linked, comparison, paired, grouping = 'model', sharedKey = paired }: {
+  grouping?: Grouping; sharedKey?: boolean; onRestore?: () => void
   summaries: Summary[]; detection: DetectionView; matching: { included: number; excluded: number }; axis: Axis; beside?: Axis; view: ChartView; onSelect: (id: string) => void
   paired?: boolean; comparison?: ReactNode; guide?: ReactNode; height?: number; linked?: { id: string | null; point: (id: string | null) => void; pin: (id: string) => void }
 }) {
@@ -185,22 +192,22 @@ export function Chart({ summaries, detection, matching, axis, beside, view, onSe
   const keyFor = (axes: Axis[]) => {
     if (!tops.size) return null
     const bounds = panels.filter(panel => axes.includes(panel.on) && panel.points.some(point => point.bounded))
-    const boundNote = bounds.length > 0 && <p className="bound-note">≥ means actual {bounds.map(({ on }) => on === 'cost' ? 'cost' : 'token use').join(' or ')} may be higher.</p>
+    const boundNote = bounds.length > 0 && <p className="bound-note">Min means actual {bounds.map(({ on }) => on === 'cost' ? 'cost' : 'token use').join(' or ')} may be higher.</p>
     const valuesFor = (point: Point) => axes.map(on => {
       const metric = metricOf(point.summary, on)
       const reason = metric === null ? point.summary.reasons[on] ?? undefined : undefined
-      return { on, reason, text: formatMetric(on, metric, point.starred, boundedOn(point.summary, on), 0) }
+      return { on, reason, minimum: metric !== null && boundedOn(point.summary, on), text: formatMetric(on, metric, point.starred, false, 0) }
     })
-    const valuesLabel = (point: Point) => valuesFor(point).map(({ on, text, reason }) => `${axisLabels[on]} ${text}${reason ? ' ' + reason : ''}`).join(', ')
+    const valuesLabel = (point: Point) => valuesFor(point).map(({ on, text, reason, minimum }) => `${axisLabels[on]} ${minimum ? 'at least ' : ''}${text}${reason ? ' ' + reason : ''}`).join(', ')
     const cells = (point: Point) => <>
       <b><Score summary={point.summary} /></b>
-      {valuesFor(point).map(({ on, text, reason }) => <span key={on} className="key-value" title={reason}>{text}</span>)}
+      {valuesFor(point).map(({ on, text, reason, minimum }) => <span key={on} className="key-value" title={reason}>{minimum && <span className="minimum">Min </span>}{text}</span>)}
     </>
     return <aside ref={sharedKey ? keyRef : undefined} tabIndex={sharedKey ? -1 : undefined} className="method-key" data-group={grouping} data-shared={sharedKey || undefined} aria-label={`Most problems found by ${grouping}`}>
       <div className="key-intro">
         <div>
           {!phoneKey && axes.includes('cost') && lineKey}
-          <span>Each dot is a setup. Each {grouping} shows its highest detection first.</span>
+          <span>{!phoneKey && 'Each dot is a setup. '}Each {grouping} shows its highest detection first.</span>
         </div>
         {phoneKey && <a href="#measure-lead" aria-label="Back to cost chart">Cost chart<ArrowUp size={14} aria-hidden="true" /></a>}
       </div>
@@ -241,9 +248,8 @@ export function Chart({ summaries, detection, matching, axis, beside, view, onSe
     </aside>
   }
   return <div className="plot-shell" onMouseLeave={() => setHovered(null)}>
-    {!points.length ? <div className="plot-empty" role="status"><strong>{measure} is unavailable</strong>
-      {summaries.length ? <ul className="reason-list">{withheld.map(row => <li key={row.reason}>{row.reason} ({setups(row.count)})</li>)}</ul>
-        : <span>Select at least one review method and model.</span>}
+    {!summaries.length ? <EmptySelection onRestore={onRestore} /> : !points.length ? <div className="plot-empty" role="status"><strong>{measure} is unavailable</strong>
+      <ul className="reason-list">{withheld.map(row => <li key={row.reason}>{row.reason} ({setups(row.count)})</li>)}</ul>
       <span>No other impact band or average is substituted. Choose them above.</span></div>
       : view === 'setups' ? <SetupRows grouping={grouping} points={points} measure={measure} axis={axis} scale={scale} frontier={frontier} undecided={undecided} onSelect={onSelect} interactions={rowEvents} />
         : <div className="twin">{panels.map((panel, index) => <div className="scatter-panel" key={panel.on}>
@@ -299,7 +305,7 @@ export function Chart({ summaries, detection, matching, axis, beside, view, onSe
       {view === 'tradeoff' && <GuideItem label="Lines">Lines connect tested {other}s for the same {grouping}. Values between dots were not tested.{(pair === 'refuted' || pair === 'doubt') && ' The claims chart draws lines only on highlight. The shaded band spreads out setups with a value of zero.'}{!byModel && summaries.some(summary => summary.configuration.experimental) && ' A dashed line joins a skill experiment.'}</GuideItem>}
       {(view === 'tradeoff' || axis === 'doubt') && <GuideItem label="Unproven">An unproven claim is not shown to be false.</GuideItem>}
       {withheld.length > 0 && <span>Not plotted, {lowerFirst(measure)} unavailable: {withheld.map(row => `${row.reason} (${setups(row.count)})`).join(' ')}</span>}
-      {bounded && <GuideItem label="Lower bounds">Where only part of the usage was recorded, the chart plots the minimum known value. The numbers show ≥.{view === 'setups' && ' These setups are left out of the frontier.'}</GuideItem>}
+      {bounded && <GuideItem label="Lower bounds">Where only part of the usage was recorded, the chart plots the minimum known value. {view === 'setups' ? 'The numbers show ≥. These setups are left out of the frontier.' : 'The key shows Min and the tooltip shows ≥.'}</GuideItem>}
       {view === 'tradeoff' && unplotted.map(point => <span key={point.summary.configuration.id}>{setupLabel(point.summary.configuration)} · {percent(point.summary.detection, 0)} found</span>)}
       {unplotted.length > 0 && <span>No {lowerFirst(axisLabels[axis])} for {unplotted.map(point => `${setupLabel(point.summary.configuration)} (${point.summary.reasons[axis]})`).join('; ')}.</span>}
       {(axis === 'refuted' || (view === 'tradeoff' && pair === 'refuted')) && <span>Refuted claims are compared on the {matching.included} of {matching.included + matching.excluded} selected PRs where every selected setup has admitted, assessed reviews, with PRs weighted equally. A setup that admitted only some trials of a matched PR is measured on the reviews it delivered; the tooltip gives its admitted trials.</span>}
@@ -394,7 +400,8 @@ function Scatter({ paired, grouping, points, found, dimensions, axis, scale, spo
   const [choices, setChoices] = useState<Plotted[]>([])
   const zeros = points.filter(point => point.x === 0).length
   const zeroBand = scale.kind === 'sqrt' && zeros > 2 ? Math.min(80, Math.max(60, width * .16)) : 0
-  const margin = { top: paired || zeroBand ? 26 : 18, right: 22, bottom: 50, left: 40 }
+  const labelSize = width >= 760 ? 14 : 13
+  const margin = { top: paired || zeroBand ? 26 : 18, right: 22, bottom: 50, left: labelSize === 14 ? 44 : 40 }
   const plot = { left: margin.left, right: Math.max(margin.left + 1, width - margin.right), top: margin.top, bottom: height - margin.bottom }
   const px = (value: number) => value === 0 && zeroBand ? plot.left + zeroBand / 2 : position(scale, value, plot.left + zeroBand, plot.right)
   const py = (value: number) => plot.bottom - value / 100 * (plot.bottom - plot.top)
@@ -431,7 +438,6 @@ function Scatter({ paired, grouping, points, found, dimensions, axis, scale, spo
     ...(width ? [{ left: plot.left, top: plot.top, right: plot.left + zeroBand + 30 + textWidth(hint), bottom: plot.top + 30 }] : []),
   ]
   const obstacles = [...marks, ...lines.filter(group => !outside(group.points[0]!)).flatMap(group => group.points.slice(1).flatMap((point, index) => along(group.points[index]!, point)))]
-  const labelSize = width >= 760 ? 14 : 13
   const request = (point: Plotted) => ({ id: point.summary.configuration.id, x: sx(point), y: py(point.y), width: textWidth(restingText(point.summary.configuration), labelSize), height: labelSize + 3 })
   const bounds = { left: plot.left + 2, right: width - 3, top: zeroBand ? plot.top : 2, bottom: plot.bottom - 2 }
   const shown = ordered.filter(point => spotlight ? !outside(point) : tops.has(point.summary.configuration.id))
@@ -445,7 +451,7 @@ function Scatter({ paired, grouping, points, found, dimensions, axis, scale, spo
   const lifted = markedPoint && markedRequest && width && !spotlight && !placed.some(label => label.id === marked)
     ? placeLabels([markedRequest], marks, bounds, distances)[0] : undefined
   const labels = lifted ? [lifted, ...placed.filter(label => label.id !== marked && !overlaps(label.box, lifted.box))] : placed
-  const xTicks = width ? spacedTicks(ticks(scale), px, tick => textWidth(tickLabel(axis, tick))) : []
+  const xTicks = width ? spacedTicks(ticks(scale), px, tick => textWidth(tickLabel(axis, tick), labelSize)) : []
   return <div ref={ref} className="tradeoff">
     {width > 0 && <svg width={width} height={height} role="group" aria-label={`Plot of ${dimensions}. Lines connect tested setups for each ${grouping}${scale.kind === 'sqrt' ? ' on highlight' : ''}.`}>
       <defs><linearGradient id={corner} x1="0" y1="0" x2="1" y2="1">
@@ -453,7 +459,7 @@ function Scatter({ paired, grouping, points, found, dimensions, axis, scale, spo
       </linearGradient></defs>
       <rect className="plot-corner" x={plot.left} y={plot.top} width={plot.right - plot.left} height={plot.bottom - plot.top} fill={`url(#${corner})`} />
       {zeroBand > 0 && <rect className="zero-band" x={plot.left} y={plot.top} width={zeroBand} height={plot.bottom - plot.top} rx={6} />}
-      <Axes plot={plot} axis={axis} scale={scale} xTicks={xTicks} px={px} py={py} height={height} fullTitle={width > 480} />
+      <Axes plot={plot} axis={axis} scale={scale} xTicks={xTicks} px={px} py={py} height={height} fullTitle={width > 480} size={labelSize} />
       {zeroBand > 0 && <text x={plot.left} y={plot.top - 10} className="zero-count">{setups(zeros)} at exactly {tickLabel(axis, 0)}</text>}
       {lines.map(group => <polyline key={group.key} points={group.points.map(point => `${sx(point)},${py(point.y)}`).join(' ')}
         className={[outside(group.points[0]!) ? 'method-line muted' : group.key === active ? 'method-line active' : 'method-line', grouping === 'method' && group.points[0]!.summary.configuration.experimental ? 'experiment' : ''].join(' ').trim()} style={{ stroke: color(group.points[0]!) }} />)}
@@ -491,19 +497,19 @@ function Scatter({ paired, grouping, points, found, dimensions, axis, scale, spo
   </div>
 }
 
-function Axes({ plot, axis, scale, xTicks, px, py, height, fullTitle = true }: {
+function Axes({ plot, axis, scale, xTicks, px, py, height, fullTitle = true, size }: {
   plot: { left: number; right: number; top: number; bottom: number }; axis: Axis; scale: Scale; xTicks: number[]
-  px: (value: number) => number; py: (value: number) => number; height: number; fullTitle?: boolean
+  px: (value: number) => number; py: (value: number) => number; height: number; fullTitle?: boolean; size: number
 }) {
   const title = fullTitle ? axisLabels[axis] : shortAxis[axis]
   const reviewTitle = fullTitle ? 'Admitted reviews affected' : 'Reviews affected'
-  return <>
+  return <g fontSize={size}>
     {scoreTicks.map(tick => <g key={tick}><line x1={plot.left} x2={plot.right} y1={py(tick)} y2={py(tick)} className="grid-line" />
       <text x={plot.left - 8} y={py(tick)} className="tick-label" textAnchor="end" dominantBaseline="middle">{tick}%</text></g>)}
     {xTicks.map(tick => <g key={tick}><line x1={px(tick)} x2={px(tick)} y1={plot.top} y2={plot.bottom} className="grid-line" />
       <text x={px(tick)} y={plot.bottom + 17} className="tick-label" textAnchor="middle">{tickLabel(axis, tick)}</text></g>)}
     <text x={(plot.left + plot.right) / 2} y={height - 8} className="axis-title" textAnchor="middle">{axis === 'doubt' ? reviewTitle : title}{scale.kind === 'linear' ? '' : ` (${scaleNames[scale.kind]})`}</text>
-  </>
+  </g>
 }
 
 function ChartPoints({ found, color, points, axis, x, y, muted, onSelect, onOverlap, interactions }: {

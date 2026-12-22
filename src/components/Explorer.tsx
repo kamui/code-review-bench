@@ -201,6 +201,7 @@ export function Dashboard({ dataset: recorded, page, search, onSearch, now = new
     const ids = editionIds(configuration)
     setSelected(ids.every(id => selected.includes(id)) ? selected.filter(value => !ids.includes(value)) : [...selected, ...ids])
   }
+  const restoreSelection = () => onSearch({ setups: undefined, models: undefined })
   const toggleExperiments = (checked: boolean) => {
     const next = checked ? [...selected, ...experiments.ids] : selected.filter(value => !experiments.ids.has(value))
     onSearch({ experiments: unlessDefault(checked, lastPush), setups: listParam(next, setupIds, defaultSetups(checked)) }, 'scorecard')
@@ -268,16 +269,16 @@ export function Dashboard({ dataset: recorded, page, search, onSearch, now = new
           </div>
           <div className="filter-bar" data-open={optionsOpen || undefined}>
             <div className="measure-controls">
-              <Select label="Impact band" size="xs" styles={{ wrapper: { width: 200 } }} allowDeselect={false} value={band} data={bands.filter(value => coverage.bands[value] > 0 || value === band).map(value => ({ value, label: `${bandLabels[value]} (${coverage.bands[value]})` }))}
+              <Select label="Impact band" size="sm" styles={{ wrapper: { width: 200 } }} allowDeselect={false} value={band} data={bands.filter(value => coverage.bands[value] > 0 || value === band).map(value => ({ value, label: `${bandLabels[value]} (${coverage.bands[value]})` }))}
                 onChange={value => { const next = bands.find(item => item === value); if (next) onSearch({ band: unlessDefault(next, 'serious') }, 'scorecard') }} />
-              <Select label="Average" size="xs" styles={{ wrapper: { width: 210 } }} allowDeselect={false} value={estimator} data={estimators.map(value => ({ value, label: estimatorLabels[value].replace(/^./, letter => letter.toUpperCase()) }))}
+              <Select label="Average" size="sm" styles={{ wrapper: { width: 226 } }} allowDeselect={false} value={estimator} data={estimators.map(value => ({ value, label: estimatorLabels[value].replace(/^./, letter => letter.toUpperCase()) }))}
                 onChange={value => { const next = estimators.find(item => item === value); if (next) onSearch({ average: unlessDefault(next, 'equalProblem') }, 'scorecard') }} />
             </div>
             <div className="refine-controls">
               <Popover position="bottom-start" width={340} withArrow arrowPosition="side" trapFocus returnFocus>
-                <Popover.Target><Button variant="default" size="xs" className="refine-button" leftSection={<SlidersHorizontal size={14} aria-hidden="true" />} rightSection={<ChevronDown size={14} aria-hidden="true" />}>Review setups ({configurations.filter(item => selected.includes(item.id)).length}/{configurations.length})</Button></Popover.Target>
+                <Popover.Target><Button variant="default" size="sm" className="refine-button" leftSection={<SlidersHorizontal size={14} aria-hidden="true" />} rightSection={<ChevronDown size={14} aria-hidden="true" />}>Review setups ({configurations.filter(item => selected.includes(item.id)).length}/{configurations.length})</Button></Popover.Target>
                 <Popover.Dropdown className="refine-dropdown" style={{ maxHeight: 'min(70vh, 520px)', overflowY: 'auto', maxWidth: 'calc(100vw - 24px)' }}><Stack gap="sm">
-                  <Group justify="space-between"><Text size="xs" fw={700}>Review setups</Text><Group gap="xs">
+                  <Group justify="space-between"><Text size="sm" fw={700}>Review setups</Text><Group gap="xs">
                     <Button variant="subtle" size="compact-xs" className="popover-action" onClick={() => setSelected(configurations.map(item => item.id))}>Select all</Button>
                     <Button variant="subtle" size="compact-xs" className="popover-action" onClick={() => setSelected([])}>Clear all</Button>
                   </Group></Group>
@@ -289,8 +290,8 @@ export function Dashboard({ dataset: recorded, page, search, onSearch, now = new
                 </Stack></Popover.Dropdown>
               </Popover>
               <Popover position="bottom-start" width={300} withArrow arrowPosition="side" trapFocus returnFocus>
-                <Popover.Target><Button variant="default" size="xs" className="refine-button" leftSection={<Cpu size={14} aria-hidden="true" />} rightSection={<ChevronDown size={14} aria-hidden="true" />}>Models {selectedModels.length === modelChoices.length ? `· ${plottedModels.size} plotted` : `(${selectedModels.length}/${modelChoices.length})`}</Button></Popover.Target>
-                <Popover.Dropdown className="refine-dropdown" style={{ maxHeight: 'min(70vh, 520px)', overflowY: 'auto', maxWidth: 'calc(100vw - 24px)' }}><Stack gap="sm"><Group justify="space-between"><Text size="xs" fw={700}>Models</Text><Group gap="xs"><Button variant="subtle" size="compact-xs" className="popover-action" onClick={() => setSelectedModels(modelChoices.map(model => model.value))}>Select all</Button>
+                <Popover.Target><Button variant="default" size="sm" className="refine-button" leftSection={<Cpu size={14} aria-hidden="true" />} rightSection={<ChevronDown size={14} aria-hidden="true" />}>Models {selectedModels.length === modelChoices.length ? `· ${plottedModels.size} plotted` : `(${selectedModels.length}/${modelChoices.length})`}</Button></Popover.Target>
+                <Popover.Dropdown className="refine-dropdown" style={{ maxHeight: 'min(70vh, 520px)', overflowY: 'auto', maxWidth: 'calc(100vw - 24px)' }}><Stack gap="sm"><Group justify="space-between"><Text size="sm" fw={700}>Models</Text><Group gap="xs"><Button variant="subtle" size="compact-xs" className="popover-action" onClick={() => setSelectedModels(modelChoices.map(model => model.value))}>Select all</Button>
                   <Button variant="subtle" size="compact-xs" className="popover-action" onClick={() => setSelectedModels([])}>Clear all</Button></Group></Group>
                   {modelChoices.map(model => <Checkbox key={model.value} label={<><VendorMark configuration={{ models: [model.value] }} />{model.label}{experimentOnly.includes(model) && ' (experiment only)'}</>} aria-label={model.label} checked={selectedModels.includes(model.value)} onChange={() => setSelectedModels(selectedModels.includes(model.value) ? selectedModels.filter(value => value !== model.value) : [...selectedModels, model.value])} size="xs" />)}
                 </Stack></Popover.Dropdown>
@@ -303,7 +304,7 @@ export function Dashboard({ dataset: recorded, page, search, onSearch, now = new
               {activeFilters.map(item => <button type="button" key={item.label} className="filter-chip" onClick={item.clear} aria-label={`Remove filter ${item.label}`}>{item.label}<X size={12} aria-hidden="true" /></button>)}
               <Link className="filter-link" to="/tasks">Edit filters</Link>
             </div>}
-            <Overview grouping={grouping} summaries={summaries} detection={detection} axis={plotted} paired={paired}
+            <Overview onRestore={restoreSelection} grouping={grouping} summaries={summaries} detection={detection} axis={plotted} paired={paired}
               comparison={<Select size="sm" aria-label="Second chart measure" allowDeselect={false} value={plotted} onChange={plotAgainst} data={plotChoices} />} onTable={tab => { onSearch({ chart: legacySetups ? undefined : search.chart, dimension: unlessDefault(tab, 'detection') }, 'dimensions'); document.getElementById('dimensions')?.scrollIntoView() }} matching={{ included: matchedRefuted.included.length, excluded: matchedRefuted.excluded.length }}
               basis={{ problems: coverage.bands[band], known: coverage.bands.all, prs: shared.length, awaiting: candidateCount }} onSelect={id => inspect('scorecard')({ kind: 'configuration', id })} />
           </div>
@@ -322,7 +323,7 @@ export function Dashboard({ dataset: recorded, page, search, onSearch, now = new
           <summary><ChevronRight className="chevron" size={14} aria-hidden="true" />Compare selected setups</summary>
           <Select label="Compare detection with" size="sm" allowDeselect={false} value={setupAxis} data={axisChoices}
             onChange={value => { const next = axes.find(item => item === value); if (next) setSetupAxis(next) }} />
-          <Chart summaries={summaries} detection={detection} matching={{ included: matchedRefuted.included.length, excluded: matchedRefuted.excluded.length }}
+          <Chart onRestore={restoreSelection} summaries={summaries} detection={detection} matching={{ included: matchedRefuted.included.length, excluded: matchedRefuted.excluded.length }}
             axis={setupAxis} grouping={grouping} view="setups" onSelect={id => inspect('review-setups')({ kind: 'configuration', id })} />
         </details>
         <Text className="subsection-lede">Every measure for all {tableRows.length} setups, skill experiments included, whatever the selection above. Same {shared.length} comparison PRs as the chart, in the {bandLabels[band].toLowerCase()} band. Rows start with the most found, problems weighted equally; a column heading sorts by that one measure only.</Text>
