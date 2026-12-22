@@ -29,10 +29,7 @@ pub const PROVIDERS: [(&str, &str); 3] = [
         "anthropic",
         "https://docs.anthropic.com/en/docs/about-claude/pricing.md",
     ),
-    (
-        "google",
-        "https://ai.google.dev/gemini-api/docs/pricing.md.txt",
-    ),
+    ("google", "https://aistudio.google.com/docs/pricing.md"),
 ];
 
 /// Why a check stopped.
@@ -546,7 +543,54 @@ fn before_parenthesis(name: &str) -> &str {
 /// Prices by model in table order, and the selected models skipped with their reasons.
 pub type Parsed = (Vec<(String, [f64; 5])>, Vec<(String, String)>);
 
-/// Parse Google's Markdoc pricing page (`ai.google.dev/gemini-api/docs/pricing.md.txt`) for `models`.
+const GOOGLE_HEADER: [&str; 3] = ["Feature", "Free Tier", "Paid Tier, per 1M tokens in USD"];
+
+/// The price rows of the HTML table directly under a Google model section's `Standard` line. The tables of the other
+/// service tiers have the same columns, so a table anywhere else is refused.
+fn google_standard_rows(section: &str) -> Result<Vec<[String; 3]>, String> {
+    let lines: Vec<&str> = section
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect();
+    let mut labels = (0..lines.len()).filter(|index| lines[*index] == "Standard");
+    let label = labels
+        .next()
+        .ok_or("no Standard label in Google pricing section")?;
+    if labels.next().is_some() {
+        return Err("more than one Standard label in Google pricing section".to_string());
+    }
+    let table = lines[label + 1..]
+        .strip_prefix(&["<table>"])
+        .and_then(|rest| {
+            let end = rest.iter().position(|line| *line == "</table>")?;
+            Some(rest[..end].join("\n"))
+        })
+        .ok_or("no table directly under the Standard label in Google pricing section")?;
+    let mut rows = Vec::new();
+    for row in table.replace("th>", "td>").split("<tr>").skip(1) {
+        let cells: Vec<String> = row
+            .split("<td>")
+            .skip(1)
+            .map(|cell| {
+                let text = cell.split_once("</td>").map_or(cell, |(text, _)| text);
+                text.trim().to_string()
+            })
+            .collect();
+        rows.push(<[String; 3]>::try_from(cells).map_err(|cells| {
+            format!(
+                "Google Standard pricing row has {} cells, not 3",
+                cells.len()
+            )
+        })?);
+    }
+    if rows.is_empty() || rows.remove(0) != GOOGLE_HEADER {
+        return Err("Google Standard pricing columns changed".to_string());
+    }
+    Ok(rows)
+}
+
+/// Parse Google's pricing page (`aistudio.google.com/docs/pricing.md`) for `models`.
 fn parse_google_prices(markdown: &str, models: &[String]) -> Result<Parsed, Failure> {
     let mut prices: Vec<(String, [f64; 5])> = Vec::new();
     let mut unsupported: Vec<(String, String)> = Vec::new();
@@ -558,8 +602,8 @@ fn parse_google_prices(markdown: &str, models: &[String]) -> Result<Parsed, Fail
             if let Some(last) = sections.last_mut() {
                 last.2 = index;
             }
-            if let Some((_, after)) = rest.split_once("{% id=\"")
-                && let Some((id, _)) = after.split_once('"')
+            if let Some((_, after)) = rest.rsplit_once(" {#")
+                && let Some(id) = after.strip_suffix('}')
             {
                 sections.push((id.to_string(), index, lines.len()));
             }
@@ -577,42 +621,19 @@ fn parse_google_prices(markdown: &str, models: &[String]) -> Result<Parsed, Fail
             )));
         }
         let body = lines[start..end].join("\n");
-        let Some((_, after_std)) = body.split_once("{% tab title=\"Standard\" %}") else {
-            unsupported.push((id, "no Standard tab in Google pricing section".to_string()));
-            continue;
+        let rows = match google_standard_rows(&body) {
+            Ok(rows) => rows,
+            Err(reason) => {
+                unsupported.push((id, reason));
+                continue;
+            }
         };
-        let std_tab = after_std
-            .split_once("{% /tab %}")
-            .map_or(after_std, |(tab, _)| tab);
-        let Some((_, after_tbl)) = std_tab.split_once("{% table %}") else {
-            unsupported.push((id, "no table in Google Standard pricing tab".to_string()));
-            continue;
-        };
-        let tbl = after_tbl
-            .split_once("{% /table %}")
-            .map_or(after_tbl, |(table, _)| table);
         let mut input = None;
         let mut output = None;
         let mut cache_read = None;
         let mut implicit_only = false;
         let mut reason = None;
-        for row_block in tbl.split("\n  ---") {
-            let mut cells: Vec<String> = Vec::new();
-            for line in row_block.lines() {
-                let t = line.trim();
-                if let Some(item) = t.strip_prefix("* ") {
-                    cells.push(item.trim().to_string());
-                } else if let Some(last) = cells.last_mut()
-                    && !t.is_empty()
-                    && !t.starts_with("{%")
-                {
-                    last.push('\n');
-                    last.push_str(t);
-                }
-            }
-            if cells.len() < 3 {
-                continue;
-            }
+        for cells in rows {
             let feature = cells[0].to_lowercase();
             let paid = cells[2].trim();
             let first_line = paid.lines().next().unwrap_or("").trim();
@@ -692,12 +713,9 @@ fn parse_google_prices(markdown: &str, models: &[String]) -> Result<Parsed, Fail
                         }
                     }
                 }
-            } else if feature.starts_with("context caching price") {
+            } else if feature.contains("cach") {
                 reason.get_or_insert_with(|| {
-                    format!(
-                        "unsupported tiered Google context caching price row: {:?}",
-                        cells[0]
-                    )
+                    format!("unsupported Google caching price row: {:?}", cells[0])
                 });
             }
         }
@@ -1213,6 +1231,7 @@ mod tests {
     use super::*;
 
     const OPENAI: &str = include_str!("../tests/fixtures/rates/openai-pricing.md");
+    const GOOGLE: &str = include_str!("../tests/fixtures/rates/google-pricing.md");
     const ANTHROPIC: &str = "## Model pricing
 | Model | Base input tokens | 5m cache writes | 1h cache writes | Cache hits and refreshes | Output tokens |
 | --- | --- | --- | --- | --- | --- |
@@ -1372,41 +1391,9 @@ mod tests {
 
     #[test]
     fn google_prices_read_gemini_4_neon_and_flag_missing_models() {
-        let doc = "\
-## Gemini 4 Neon  {% id=\"gemini-4-neon\" %}
-
-{% tabs %}
-  {% tab title=\"Standard\" %}
-  {% table %}
-  * Feature
-  * Free Tier
-  * Paid Tier, per 1M tokens in USD
-
-  ---
-
-  * Input price
-  * Not available
-  * $3.00
-
-  ---
-
-  * Output price (including thinking tokens)
-  * Not available
-  * $15.00
-
-  ---
-
-  * Context caching price
-  * Not available
-  * $0.15
-  Implicit caching only (explicit caching is not supported).
-  {% /table %}
-  {% /tab %}
-{% /tabs %}
-";
         let (prices, unsupported) = parse_prices(
             "google",
-            doc,
+            GOOGLE,
             &["gemini-4-neon".to_string(), "gemini-9-missing".to_string()],
         )
         .unwrap();
@@ -1424,68 +1411,84 @@ mod tests {
     }
 
     #[test]
-    fn google_prices_reject_extra_cache_price_lines_and_duplicate_or_tiered_rows() {
-        let base = "\
-## Gemini 4 Neon  {% id=\"gemini-4-neon\" %}
-
-{% tabs %}
-  {% tab title=\"Standard\" %}
-  {% table %}
-  * Feature
-  * Free Tier
-  * Paid Tier, per 1M tokens in USD
-
-  ---
-
-  * Input price
-  * Not available
-  * $3.00
-
-  ---
-
-  * Output price (including thinking tokens)
-  * Not available
-  * $15.00
-
-  ---
-
-  * Context caching price
-  * Not available
-  * $0.15
-  Implicit caching only (explicit caching is not supported).
-  {% /table %}
-  {% /tab %}
-{% /tabs %}
-";
-        let extra_cache_line = base.replace(
-            "  Implicit caching only (explicit caching is not supported).",
-            "  $0.30 (prompts > 200k tokens)\n  Implicit caching only (explicit caching is not supported).",
-        );
-        let duplicate_output = base.replace(
-            "  * Context caching price",
-            "  * Output price (long context)\n  * Not available\n  * $22.50\n\n  ---\n\n  * Context caching price",
-        );
-        let tiered_input = base.replace(
-            "  * Output price (including thinking tokens)",
-            "  * Input price (audio)\n  * Not available\n  * $6.00\n\n  ---\n\n  * Output price (including thinking tokens)",
-        );
-        for (label, doc) in [
-            ("extra cache price line", extra_cache_line),
-            ("duplicate output row", duplicate_output),
-            ("tiered input row", tiered_input),
+    fn google_prices_refuse_a_standard_table_they_cannot_read_exactly() {
+        let row = |feature: &str, paid: &str| {
+            format!(
+                "<tr>\n<td>\n\n{feature}\n\n</td>\n<td>\n\nNot available\n\n</td>\n<td>\n\n{paid}\n\n</td>\n</tr>\n"
+            )
+        };
+        let with_row =
+            |feature, paid| GOOGLE.replacen("</tbody>", &(row(feature, paid) + "</tbody>"), 1);
+        let (before_table, rest) = GOOGLE.split_once("<table>").unwrap();
+        let (_, after_table) = rest.split_once("</table>").unwrap();
+        for (label, doc, reason) in [
+            (
+                "extra cache price line",
+                GOOGLE.replacen("Implicit", "$0.30 (prompts > 200k tokens)\nImplicit", 1),
+                "unsupported provider price",
+            ),
+            (
+                "explicit caching",
+                GOOGLE.replacen("Implicit caching only", "Explicit caching", 1),
+                "explicit context caching",
+            ),
+            (
+                "second output row",
+                with_row("Output price (long context)", "$22.50"),
+                "duplicate Google output price",
+            ),
+            (
+                "tiered input row",
+                with_row("Input price (audio)", "$6.00"),
+                "tiered Google input price",
+            ),
+            (
+                "cache write row",
+                with_row("Cache write price", "$3.75"),
+                "unsupported Google caching price",
+            ),
+            (
+                "changed columns",
+                GOOGLE.replacen("Free Tier", "Batch", 1),
+                "columns changed",
+            ),
+            (
+                "short row",
+                GOOGLE.replacen("<td>\n\nNot available\n\n</td>\n", "", 1),
+                "2 cells",
+            ),
+            (
+                "Standard table gone, Batch table kept",
+                format!("{before_table}{after_table}"),
+                "no table directly under",
+            ),
+            (
+                "Standard label gone",
+                GOOGLE.replacen("\nStandard\n", "\n", 1),
+                "no Standard label",
+            ),
+            (
+                "second Standard label",
+                GOOGLE.replacen("\nBatch\n", "\nStandard\n", 1),
+                "more than one Standard label",
+            ),
         ] {
+            assert_ne!(doc, GOOGLE, "{label}: the page did not change");
             let (prices, unsupported) =
                 parse_prices("google", &doc, &["gemini-4-neon".to_string()]).unwrap();
+            assert_eq!(prices, [], "{label}");
+            assert_eq!(unsupported.len(), 1, "{label}: {unsupported:?}");
+            assert_eq!(unsupported[0].0, "gemini-4-neon", "{label}");
             assert!(
-                prices.is_empty(),
-                "{label}: expected unsupported, got prices={prices:?}"
+                unsupported[0].1.contains(reason),
+                "{label}: {unsupported:?}"
             );
-            assert_eq!(
-                unsupported.len(),
-                1,
-                "{label}: expected 1 unsupported entry, got {unsupported:?}"
-            );
-            assert_eq!(unsupported[0].0, "gemini-4-neon");
         }
+        assert_eq!(
+            parse_prices("google", &GOOGLE.repeat(2), &["gemini-4-neon".to_string()]),
+            Err(Failure::Rate(
+                "ambiguous provider pricing row for gemini-4-neon".to_string()
+            ))
+        );
     }
 }
