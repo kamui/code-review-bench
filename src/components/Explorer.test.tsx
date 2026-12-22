@@ -305,18 +305,21 @@ describe('overview', () => {
     const paired = renderToStaticMarkup(<MantineProvider><Chart summaries={summaries} detection={{ band: 'all', estimator: 'equalProblem' }}
       axis="cost" view="tradeoff" paired matching={{ included: 0, excluded: 0 }} onSelect={() => {}} /></MantineProvider>)
     expect(paired.match(/class="method-key"/g)).toHaveLength(1)
-    expect(text(paired)).toContain('Most found by model Method Found Cost per trial Reviews affected')
+    expect(text(paired)).toContain('Model Method Found Cost per trial Reviews affected')
+    expect(paired).not.toContain('href="#measure-lead"')
     expect(overview.match(/class="method-key"/g)).toHaveLength(1)
   })
 
   test('defaults to model lines and groups the same charts by method on request', () => {
     const main = markup(fixture, 'scorecard')
     expect(main).toContain('checked="" value="model"')
-    expect(text(main)).toContain('Most found by model')
+    expect(text(main)).toContain('Each dot is a setup. Each model lists its highest detection first.')
     expect(text(main)).not.toContain('By setup')
     expect(text(overview)).toContain('Lines connect tested methods for the same model')
     expect(text(overview)).toContain('9 known problems weighted equally')
     expect(text(overview)).toContain('Compare costs')
+    expect(overview).toContain('href="#measure-lead" aria-label="Back to cost chart"')
+    expect(overview).toContain('id="measure-lead" tabindex="-1"')
     expect(overview).toMatch(/aria-expanded="false" aria-label="[^"]+Compare \d+ setups"/)
     expect(overview).toMatch(/aria-pressed="false" aria-label="[^"]+Highlight model"/)
     expect(text(overview)).toContain('Select a model to compare its setups in the key and on the plot.')
@@ -324,7 +327,7 @@ describe('overview', () => {
     expect(text(overview)).toContain('Compare detection and recorded costs')
     const methods = markup(fixture, 'scorecard', { chart: 'skills' })
     expect(methods).toContain('checked="" value="method"')
-    expect(text(methods)).toContain('Most found by method')
+    expect(text(methods)).toContain('Each dot is a setup. Each method lists its highest detection first.')
     expect(text(methods)).toContain('Lines connect tested models for the same method')
     for (const rendered of [main, methods]) {
       expect(rendered).toContain('Cost vs Serious problems found')

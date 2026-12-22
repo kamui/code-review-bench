@@ -2,7 +2,7 @@ import { Fragment, useId, useRef, useState } from 'react'
 import type { CSSProperties, DOMAttributes, FocusEvent, MouseEvent, ReactNode } from 'react'
 import { Modal } from '@mantine/core'
 import { useElementSize } from '@mantine/hooks'
-import { ArrowDown, ArrowUpLeft, ChevronDown, ChevronRight } from 'lucide-react'
+import { ArrowDown, ArrowUp, ArrowUpLeft, ChevronDown, ChevronRight, X } from 'lucide-react'
 import { groupPaths, logScale, overlaps, paretoFrontier, placeLabels, position, sideTip, sqrtScale, ticks, tipPlace } from '../lib/chart'
 import type { Scale, TipPlace } from '../lib/chart'
 import { compact, detectionLabel, duration, lowerFirst, money, percent, reasonCounts, share } from '../lib/metrics'
@@ -143,6 +143,8 @@ export function Chart({ summaries, detection, matching, axis, beside, view, onSe
     if (point.summary !== tops.get(group)?.summary) alternatives.set(group, [...alternatives.get(group) ?? [], point])
   }
   const pinned = pinnedGroup && tops.has(pinnedGroup) ? pinnedGroup : null
+  const pinnedSetup = pinned ? tops.get(pinned)?.summary.configuration : undefined
+  const pinnedName = pinnedSetup && (setupParts(pinnedSetup)[grouping] || pinnedSetup.short)
   const lows = new Map<string, (typeof measured)[number]>()
   for (const point of [...measured].sort((left, right) => left.x - right.x || right.y - left.y)) {
     const group = groupOf(point)
@@ -183,7 +185,11 @@ export function Chart({ summaries, detection, matching, axis, beside, view, onSe
       {valuesFor(point).map(({ on, text, reason }) => <span key={on} className="key-value" title={reason}>{text}</span>)}
     </>
     return <aside ref={sharedKey ? keyRef : undefined} tabIndex={sharedKey ? -1 : undefined} className="method-key" data-group={grouping} data-shared={sharedKey || undefined} aria-label={`Most problems found by ${grouping}`}>
-      <div className="key-heading"><span>Most found by {grouping}</span>{sharedKey && <span className="key-secondary">{byModel ? 'Method' : 'Model'}</span>}<span>Found</span>
+      <div className="key-intro">
+        <span>Each dot is a setup. Each {grouping} lists its highest detection first.</span>
+        {sharedKey && !paired && <a href="#measure-lead" aria-label="Back to cost chart">Cost chart<ArrowUp size={14} aria-hidden="true" /></a>}
+      </div>
+      <div className="key-heading"><span>{byModel ? 'Model' : 'Method'}</span>{sharedKey && <span className="key-secondary">{byModel ? 'Method' : 'Model'}</span>}<span>Found</span>
         {axes.map(on => <span key={on} title={axisLabels[on]}>{on === 'doubt' ? 'Reviews affected' : paired ? shortAxis[on] : lowValueHeads[on]}</span>)}</div>
       {[...tops].map(([group, top]) => {
         const { configuration } = top.summary
@@ -231,6 +237,9 @@ export function Chart({ summaries, detection, matching, axis, beside, view, onSe
               found={measure} axis={panel.on} scale={panel.scale} spotlight={pinned ?? previewGroup} marked={hovered?.id ?? linked?.id ?? null} tops={topIds} onSelect={pinAndSelect} interactions={interactions} height={height} />
             {!sharedKey && keyFor([panel.on])}
             {index === 0 && sharedKey && !paired && tops.size > 0 && <div className="key-jump">
+              {pinnedSetup && <button type="button" className="filter-chip" aria-label={`Clear ${pinnedName} highlight`} onClick={() => setPinnedGroup(null)}>
+                <Mark configuration={pinnedSetup} color={seriesColor(pinnedSetup, grouping)} size={8} />{pinnedName}<X size={13} aria-hidden="true" />
+              </button>}
               <button className="text-button" type="button" onClick={() => {
                 keyRef.current?.focus({ preventScroll: true })
                 keyRef.current?.scrollIntoView({ block: 'start' })
