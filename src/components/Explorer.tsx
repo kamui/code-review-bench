@@ -136,9 +136,9 @@ export function Dashboard({ dataset: recorded, page, search, onSearch, now = new
   const configurations = dataset.configurations.filter(item => includeExperiments || !item.experimental)
   const editions = configurations.filter((item, index) => configurations.findIndex(other => other.method === item.method && other.reviewEdition === item.reviewEdition) === index)
   const activeIds = selected.filter(id => configurations.some(item => item.id === id && item.models.some(model => selectedModels.includes(model))))
-  const setupCount = activeIds.length === configurations.length
-    ? narrow ? '' : plural(activeIds.length, 'setup')
-    : `${activeIds.length}/${configurations.length}${narrow ? '' : ' setups'}`
+  const setupCount = activeIds.length === configurations.length || narrow
+    ? plural(activeIds.length, 'setup')
+    : `${activeIds.length}/${configurations.length} setups`
   const candidates = dataset.tasks.filter(task =>
     `${task.repo} ${task.pr} ${task.shape}`.toLowerCase().includes(query.toLowerCase()) &&
     (!area || task.profile.areas.includes(area)) && (!change || task.profile.changeKinds.includes(change)) &&
@@ -230,7 +230,7 @@ export function Dashboard({ dataset: recorded, page, search, onSearch, now = new
         <div className="edition-bar">
           <VisuallyHidden><Title order={1}>Compare code review setups</Title></VisuallyHidden>
           <div className="benchmark-totals">
-            <span>{compactTotals ? 'Total' : 'Benchmark totals'}</span>
+            <span>{compactTotals ? 'Published' : 'Benchmark totals'}</span>
             <dl className="corpus-stats" aria-label="Whole benchmark">
               <div><dt>{compactTotals ? 'PRs' : 'PR tasks'}</dt><dd>{hero.tasks}</dd></div>
               <div><dt>{hero.awaitingEligibility ? 'provisional problems' : compactTotals ? 'problems' : 'known problems'}</dt><dd>{hero.problems}</dd></div>
@@ -259,8 +259,8 @@ export function Dashboard({ dataset: recorded, page, search, onSearch, now = new
               onChange={value => onSearch({ chart: value === 'method' ? 'skills' : undefined }, 'scorecard')}
               data={[{ value: 'model', label: <span className="switch-label"><Cpu size={15} aria-hidden="true" />By model</span> },
                 { value: 'method', label: <span className="switch-label"><LayoutGrid size={15} aria-hidden="true" />By method</span> }]} />
-            <Button variant="default" size="xs" className="filters-toggle" leftSection={!narrow && <SlidersHorizontal size={14} aria-hidden="true" />} rightSection={<ChevronDown size={14} aria-hidden="true" />}
-              aria-expanded={optionsOpen} onClick={() => setOptionsOpen(open => !open)}>Filters{setupCount && ` · ${setupCount}`}</Button>
+            <Button variant="default" size="xs" className="filters-toggle" aria-label={`Filters · ${setupCount}`} leftSection={<SlidersHorizontal size={14} aria-hidden="true" />} rightSection={<ChevronDown size={14} aria-hidden="true" />}
+              aria-expanded={optionsOpen} onClick={() => setOptionsOpen(open => !open)}>{!narrow && 'Filters · '}{setupCount}</Button>
             <Switch size="sm" className="pair-switch" label="Side by side" checked={paired}
               onChange={event => setPaired(event.currentTarget.checked)} />
           </div>

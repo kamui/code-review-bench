@@ -173,6 +173,14 @@ export function Chart({ summaries, detection, matching, axis, beside, view, onSe
     }
   }
   const pinAndSelect = (id: string) => { linked?.pin(id); onSelect(id) }
+  const phoneKey = sharedKey && !paired
+  const lineKey = measured.length > tops.size && <span className="line-key" role="img" aria-label={`Lines connect ${other}s tested with the same ${grouping}`}>
+    <svg width="26" height="10" aria-hidden="true">
+      <line x1="4" y1="5" x2="22" y2="5" stroke="currentColor" strokeWidth="1.5" opacity=".6" />
+      <circle cx="4" cy="5" r="3.5" fill="currentColor" /><circle cx="22" cy="5" r="3.5" fill="currentColor" />
+    </svg>
+    Same {grouping}
+  </span>
   const keyFor = (axes: Axis[]) => {
     if (!tops.size) return null
     const bounds = panels.filter(panel => axes.includes(panel.on) && panel.points.some(point => point.bounded))
@@ -189,8 +197,11 @@ export function Chart({ summaries, detection, matching, axis, beside, view, onSe
     </>
     return <aside ref={sharedKey ? keyRef : undefined} tabIndex={sharedKey ? -1 : undefined} className="method-key" data-group={grouping} data-shared={sharedKey || undefined} aria-label={`Most problems found by ${grouping}`}>
       <div className="key-intro">
-        <span>Each dot is a setup. {axes.includes('cost') && `Lines connect ${other}s tested with the same ${grouping}. `}Most found first per {grouping}.</span>
-        {sharedKey && !paired && <a href="#measure-lead" aria-label="Back to cost chart">Cost chart<ArrowUp size={14} aria-hidden="true" /></a>}
+        <div>
+          {!phoneKey && axes.includes('cost') && lineKey}
+          <span>Each dot is a setup. Each {grouping} shows its highest detection first.</span>
+        </div>
+        {phoneKey && <a href="#measure-lead" aria-label="Back to cost chart">Cost chart<ArrowUp size={14} aria-hidden="true" /></a>}
       </div>
       {sharedKey && boundNote}
       <div className="key-heading"><span>{tops.size} {grouping}{tops.size !== 1 && 's'}</span>{sharedKey && <span className="key-secondary">{byModel ? 'Method' : 'Model'}</span>}<span>Found</span>
@@ -240,14 +251,14 @@ export function Chart({ summaries, detection, matching, axis, beside, view, onSe
             <Scatter paired={paired} grouping={grouping} points={panel.points} dimensions={`${lowerFirst(measure)} against ${lowerFirst(axisLabels[panel.on])}`}
               found={measure} axis={panel.on} scale={panel.scale} spotlight={pinned ?? previewGroup} marked={hovered?.id ?? linked?.id ?? null} tops={topIds} onSelect={pinAndSelect} interactions={interactions} height={height} />
             {!sharedKey && keyFor([panel.on])}
-            {index === 0 && sharedKey && !paired && tops.size > 0 && <div className="key-jump">
-              {pinnedSetup && <button type="button" className="filter-chip" aria-label={`Clear ${pinnedName} highlight`} onClick={() => setPinnedGroup(null)}>
+            {index === 0 && phoneKey && tops.size > 0 && <div className="key-jump">
+              {pinnedSetup ? <button type="button" className="filter-chip" aria-label={`Clear ${pinnedName} highlight`} onClick={() => setPinnedGroup(null)}>
                 <Mark configuration={pinnedSetup} color={seriesColor(pinnedSetup, grouping)} size={8} />{pinnedName}<X size={13} aria-hidden="true" />
-              </button>}
+              </button> : lineKey}
               <button className="text-button" type="button" onClick={() => {
                 keyRef.current?.focus({ preventScroll: true })
                 keyRef.current?.scrollIntoView({ block: 'start' })
-              }}>Compare costs<ArrowDown size={14} aria-hidden="true" /></button>
+              }}>Compare costs{!pinnedSetup && panel.points.some(point => point.bounded) && ' & minimums'}<ArrowDown size={14} aria-hidden="true" /></button>
             </div>}
           </div>
         </div>)}{sharedKey && keyFor(shownAxes)}</div>}
