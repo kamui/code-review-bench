@@ -102,8 +102,8 @@ export function EmptySelection({ onRestore }: { onRestore?: () => void }) {
   </div>
 }
 
-export function Chart({ onRestore, summaries, detection, matching, axis, beside, view, onSelect, guide, height, linked, comparison, paired, grouping = 'model', sharedKey = paired }: {
-  grouping?: Grouping; sharedKey?: boolean; onRestore?: () => void
+export function Chart({ publishedModels, onRestore, summaries, detection, matching, axis, beside, view, onSelect, guide, height, linked, comparison, paired, grouping = 'model', sharedKey = paired }: {
+  publishedModels?: number; grouping?: Grouping; sharedKey?: boolean; onRestore?: () => void
   summaries: Summary[]; detection: DetectionView; matching: { included: number; excluded: number }; axis: Axis; beside?: Axis; view: ChartView; onSelect: (id: string) => void
   paired?: boolean; comparison?: ReactNode; guide?: ReactNode; height?: number; linked?: { id: string | null; point: (id: string | null) => void; pin: (id: string) => void }
 }) {
@@ -162,6 +162,8 @@ export function Chart({ onRestore, summaries, detection, matching, axis, beside,
   const minimumOnly = [...lows.values()].some(point => point.bounded)
   const lowest = minimumOnly ? 'Lowest recorded cost' : 'Lowest cost'
   const lowsAreTops = [...tops].every(([group, top]) => lows.get(group)?.summary.configuration.id === top.summary.configuration.id)
+  const modelTotal = byModel && publishedModels && publishedModels > tops.size && shown.every(setup => setup.models.length === 1)
+    ? publishedModels : null
   const topIds = new Set([...tops.values()].map(point => point.summary.configuration.id))
   const pair = beside ?? 'doubt', shownAxes = [axis, pair]
   const plotted = (on: Axis): Plotted[] => points.flatMap(point => {
@@ -212,7 +214,7 @@ export function Chart({ onRestore, summaries, detection, matching, axis, beside,
         {phoneKey && <a href="#measure-lead" aria-label="Back to cost chart">Cost chart<ArrowUp size={14} aria-hidden="true" /></a>}
       </div>
       {sharedKey && boundNote}
-      <div className="key-heading"><span>{tops.size} {grouping}{tops.size !== 1 && 's'} plotted</span>{sharedKey && <span className="key-secondary">{byModel ? 'Method' : 'Model'}</span>}<span>Found</span>
+      <div className="key-heading"><span>{tops.size}{modelTotal && ` of ${modelTotal}`} {grouping}{(modelTotal ?? tops.size) !== 1 && 's'} plotted</span>{sharedKey && <span className="key-secondary">{byModel ? 'Method' : 'Model'}</span>}<span>Found</span>
         {axes.map(on => <span key={on} title={axisLabels[on]}>{on === 'doubt' ? 'Reviews affected' : paired ? shortAxis[on] : lowValueHeads[on]}</span>)}</div>
       {[...tops].map(([group, top]) => {
         const { configuration } = top.summary
@@ -224,9 +226,11 @@ export function Chart({ onRestore, summaries, detection, matching, axis, beside,
         return <Fragment key={group}>
           <button type="button" {...groupEvents(group, configuration.id)} aria-expanded={others ? expanded : undefined}
             aria-label={`${setupLabel(configuration)}, ${percent(top.y, 0)} found, ${valuesLabel(top)}. ${action}`}>
-            <span className="key-method"><Mark configuration={configuration} color={seriesColor(configuration, grouping)} />{byModel ? model || configuration.short : methodName}
-              {others && <ChevronDown size={14} aria-hidden="true" />}</span>
-            <span className="key-model">{byModel ? methodName : <><VendorMark configuration={configuration} />{model}</>}{effort && ` · ${effort}`}</span>
+            <span className="key-identity">
+              <span className="key-method"><Mark configuration={configuration} color={seriesColor(configuration, grouping)} />{byModel ? model || configuration.short : methodName}
+                {others && <ChevronDown size={14} aria-hidden="true" />}</span>
+              <span className="key-model">{byModel ? methodName : <><VendorMark configuration={configuration} />{model}</>}{effort && ` · ${effort}`}</span>
+            </span>
             {cells(top)}
           </button>
           {expanded && others?.map(point => {

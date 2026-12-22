@@ -61,8 +61,8 @@ const weight = ({ band, estimator }: DetectionView, { problems, prs }: Basis) =>
 const tables: Record<Column, ScorecardTab> = { detection: 'detection', claims: 'reliability', doubt: 'reliability', cost: 'usage', time: 'usage' }
 const orderText: Record<Column, string> = { detection: 'Most first', claims: 'Most first', doubt: 'Fewest first', cost: 'Lowest first', time: 'Shortest first' }
 
-export function Overview({ onRestore, summaries, detection, axis, matching, basis, onSelect, onTable, grouping = 'model', paired, comparison }: {
-  onRestore?: () => void; grouping?: 'model' | 'method'; paired?: boolean; comparison?: ReactNode
+export function Overview({ publishedModels, onRestore, summaries, detection, axis, matching, basis, onSelect, onTable, grouping = 'model', paired, comparison }: {
+  publishedModels?: number; onRestore?: () => void; grouping?: 'model' | 'method'; paired?: boolean; comparison?: ReactNode
   summaries: Summary[]; detection: DetectionView; axis: ChartAxis; matching: { included: number; excluded: number }; basis: Basis; onSelect: (id: string) => void; onTable?: (tab: ScorecardTab) => void
 }) {
   const [tipState, setTip] = useState<Tip | null>(null)
@@ -159,10 +159,10 @@ export function Overview({ onRestore, summaries, detection, axis, matching, basi
         <header className="measure-head"><h3 id="measure-lead" tabIndex={-1}>Cost{sideBySide && ` and ${lowerFirst(secondLabel)}`} vs {foundLabels[detection.band]}</h3>
           {sideBySide && comparison}
           <p className="lead-about"><span className="lead-scope">{basis.prs} shared PR{basis.prs !== 1 && 's'} · {basis.problems} {detection.band === 'all' ? 'known' : lowerFirst(bandLabels[detection.band])} problem{basis.problems !== 1 && 's'}{detection.estimator === 'equalProblem' ? ' weighted equally' : ' · PRs weighted equally'}</span>
-            {wide === false ? <span className="dot-note">Each dot is a setup.{hasMinimumCost && <span className="cost-caveat"> Costs may be higher.</span>}</span>
-              : hasMinimumCost && <span className="cost-caveat">Some setups may cost more than shown.</span>}</p>
+            {(wide === false || hasMinimumCost) && <span className="lead-note">{wide === false && 'Each dot is a setup. '}
+              {hasMinimumCost && <span className="cost-caveat">With partial usage data, we show a minimum cost.</span>}</span>}</p>
           {sideBySide && reviewShare}</header>
-        <Chart key={grouping} grouping={grouping} sharedKey={wide === false || sideBySide} summaries={summaries} detection={detection} matching={matching} axis="cost" beside={second} paired={sideBySide} view="tradeoff"
+        <Chart key={grouping} publishedModels={publishedModels} grouping={grouping} sharedKey={wide === false || sideBySide} summaries={summaries} detection={detection} matching={matching} axis="cost" beside={second} paired={sideBySide} view="tradeoff"
           comparison={!sideBySide && <header className="comparison-head"><div><h3>{secondLabel} vs {foundLabels[detection.band]}</h3>{reviewShare}</div>{comparison}</header>} height={chartHeight} onSelect={onSelect} linked={{ id: active, point: setFocus, pin }}
           guide={<><GuideItem label="Terms"><KeyTerms terms={['Review setup', 'Known problem', 'Impact band', 'Problems or PRs weighted equally', 'Refuted or unproven', 'Admitted review']} /></GuideItem>
             <GuideItem label="Comparison">{basis.known} known problems across the shared PRs.{basis.awaiting > 0 && ` ${basis.awaiting} pending candidate${basis.awaiting === 1 ? '' : 's'}.`}</GuideItem>
