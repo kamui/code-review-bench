@@ -59,10 +59,10 @@ const weight = ({ band, estimator }: DetectionView, { problems, prs }: Basis) =>
     : `The ${prs} PRs weigh the same, so each PR is ${(100 / prs).toFixed(0)} points, shared among its problems.`
 
 const tables: Record<Column, ScorecardTab> = { detection: 'detection', claims: 'reliability', doubt: 'reliability', cost: 'usage', time: 'usage' }
-const pairedLabels: Record<ChartAxis, string> = { cost: 'cost', doubt: 'refuted or unproven claims', refuted: 'refuted claims', tokens: 'output tokens', time: 'time' }
 const orderText: Record<Column, string> = { detection: 'Most first', claims: 'Most first', doubt: 'Fewest first', cost: 'Lowest first', time: 'Shortest first' }
 
-export function Overview({ summaries, detection, axis, matching, basis, onSelect, onTable }: {
+export function Overview({ summaries, detection, axis, matching, basis, onSelect, onTable, paired, comparison }: {
+  paired?: boolean; comparison?: ReactNode
   summaries: Summary[]; detection: DetectionView; axis: ChartAxis; matching: { included: number; excluded: number }; basis: Basis; onSelect: (id: string) => void; onTable?: (tab: ScorecardTab) => void
 }) {
   const [tipState, setTip] = useState<Tip | null>(null)
@@ -70,6 +70,10 @@ export function Overview({ summaries, detection, axis, matching, basis, onSelect
   const [pinned, setPinned] = useState<string | null>(null)
   const [opened, setOpened] = useState<Column[]>([])
   const phone = useMediaQuery('(max-width: 700px)')
+  const wide = useMediaQuery('(min-width: 1001px)')
+  const sideBySide = paired && wide
+  const second = axis === 'cost' ? 'doubt' : axis
+  const secondLabel = { doubt: 'refuted or unproven claims', refuted: 'refuted claims', time: 'time', tokens: 'output tokens' }[second]
   const limit = phone ? firstRows.phone : firstRows.wide
   const active = focus ?? pinned
   const pin = (id: string) => setPinned(current => current === id ? null : id)
@@ -147,12 +151,13 @@ export function Overview({ summaries, detection, axis, matching, basis, onSelect
 
   return <div className="overview" data-focusing={active ? '' : undefined} onMouseLeave={() => { setTip(null); setFocus(null) }}>
     <div className="measure-grid">
-      <section className="measure-card lead-card" data-lead aria-labelledby="measure-lead">
-        <header className="measure-head"><div><h3 id="measure-lead">{foundLabels[detection.band]} against cost and {pairedLabels[axis]}</h3>
-          <p className="lead-about">Each setup sits at the same height in both panels; up and left is better. <span className="lead-scope">This comparison: {[`the ${basis.prs} PRs every selected setup ran`,
-            detection.band === 'all' ? `${basis.known} known problems` : `${basis.problems} of ${basis.known} known problems are ${lowerFirst(bandLabels[detection.band])}`,
-            basis.awaiting > 0 && `${basis.awaiting} awaiting a ruling`].filter(Boolean).join(' · ')}</span></p></div></header>
-        <Chart summaries={summaries} detection={detection} matching={matching} axis="cost" beside={axis} view="tradeoff" height={280} onSelect={onSelect} linked={{ id: active, point: setFocus, pin }}
+      <section className="measure-card lead-card" data-paired={sideBySide || undefined} data-lead aria-labelledby="measure-lead">
+        <header className="measure-head"><div><h3 id="measure-lead">{foundLabels[detection.band]} vs. cost{sideBySide && ` and ${secondLabel}`}</h3>
+          <p className="lead-about"><span className="lead-scope">{[`${basis.prs} shared PRs`,
+            detection.band === 'all' ? `${basis.known} known problems` : `${basis.problems} of ${basis.known} problems are ${lowerFirst(bandLabels[detection.band])}`,
+            basis.awaiting > 0 && `${basis.awaiting} awaiting a ruling`].filter(Boolean).join(' · ')}</span></p></div>{sideBySide && comparison}</header>
+        <Chart summaries={summaries} detection={detection} matching={matching} axis="cost" beside={second} view="tradeoff"
+          comparison={!sideBySide && <header className="comparison-head"><h3>{foundLabels[detection.band]} vs. {secondLabel}</h3>{comparison}</header>} height={phone ? 340 : sideBySide ? 380 : 480} onSelect={onSelect} linked={{ id: active, point: setFocus, pin }}
           guide={<><GuideItem label="Terms"><KeyTerms terms={['Review setup', 'Known problem', 'Impact band', 'Problems or PRs weighted equally', 'Refuted or unproven', 'Admitted review']} /></GuideItem>
             {weight(detection, basis) && <GuideItem label="Weight">{weight(detection, basis)}</GuideItem>}
             <GuideItem label="Charts below">Each ranks the setups by one measure, on its own scale; a setup without a value comes last. No single number ranks the setups. Select a setup to open its evidence.</GuideItem></>} />

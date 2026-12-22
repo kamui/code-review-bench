@@ -4,8 +4,8 @@ import { ActionIcon, Alert, Anchor, Badge, Button, Checkbox, Container, Group, L
   SegmentedControl, Select, Stack, Switch, Table, Tabs, Text, TextInput, Title, Tooltip, VisuallyHidden, useComputedColorScheme, useMantineColorScheme } from '@mantine/core'
 import { useClickOutside, useMediaQuery } from '@mantine/hooks'
 import { Link, Navigate, useLocation, useMatch, useNavigate, useSearch } from '@tanstack/react-router'
-import { ArrowDown, ArrowDownToLine, ArrowUp, ArrowUpDown, ArrowUpRight, ChartBarStacked, ChartNoAxesGantt, Check, ChevronDown, ChevronRight, CircleDashed, CodeXml, Cpu, Database,
-  EyeOff, FileCheck2, FlaskConical, Grid3x3, Hourglass, LayoutGrid, Moon, RotateCcw, Scale, Search, ShieldCheck, SlidersHorizontal, Sun, X } from 'lucide-react'
+import { ArrowDown, ArrowDownToLine, ArrowUp, ArrowUpDown, ArrowUpRight, ChartScatter, ChartNoAxesGantt, Check, ChevronDown, ChevronRight, CircleDashed, CodeXml, Cpu, Database,
+  EyeOff, FileCheck2, Grid3x3, Hourglass, LayoutGrid, Moon, RotateCcw, Scale, Search, ShieldCheck, SlidersHorizontal, Sun, X } from 'lucide-react'
 import type { LucideIcon } from 'lucide-react'
 import { datasetUrl, fetchDataset, impactBands, skillReleaseLabel } from '../lib/data'
 import type { Configuration, Dataset, Task } from '../lib/data'
@@ -111,10 +111,11 @@ export function Dashboard({ dataset: recorded, page, search, onSearch, now = new
   const detection = { band, estimator }
   const view: MainView = search.chart ?? 'overview'
   const narrow = useMediaQuery('(max-width: 700px)') ?? false
-  const views: { label: string; value: MainView; icon: LucideIcon }[] = [{ label: 'Overview', value: 'overview', icon: ChartBarStacked },
+  const views: { label: string; value: MainView; icon: LucideIcon }[] = [{ label: 'Overview', value: 'overview', icon: ChartScatter },
     { label: 'By method', value: 'skills', icon: LayoutGrid }, { label: 'By setup', value: 'setups', icon: ChartNoAxesGantt }, { label: 'By model', value: 'models', icon: Cpu }]
   const plotChoices = view === 'overview' ? axisChoices.filter(choice => choice.value !== 'cost') : axisChoices
   const plotted = view === 'overview' && axis === 'cost' ? 'doubt' : axis
+  const [paired, setPaired] = useState(false)
   const plotAgainst = (value: string | null) => {
     const next = axes.find(item => item === value)
     if (next) onSearch({ axis: unlessDefault(next, 'cost') }, 'scorecard')
@@ -220,16 +221,27 @@ export function Dashboard({ dataset: recorded, page, search, onSearch, now = new
         <ActionIcon aria-label="Toggle color scheme" variant="subtle" color="gray" onClick={() => toggleColorScheme()}>{colorScheme === 'dark' ? <Sun size={19} /> : <Moon size={19} />}</ActionIcon>
       </div>
     </Container></header>
-    <Container size="xl" component="main" className="main-content">
+    <Container size="xl" component="main" className="main-content" data-scorecard={page === 'scorecard' || undefined}>
+      <div className="edition-bar">
       <nav className="task-editions" aria-label="Task edition">
-        Task edition
+        Edition
         {lastPush ? <Link to="." search={clearedSearch} activeOptions={{ exact: true }}>Main</Link> : <span aria-current="true">Main</span>}
         {lastPush ? <span aria-current="true">Last push</span> : <Link to="." search={{ ...clearedSearch, edition: 'last-push' }}>Last push</Link>}
       </nav>
-      {page === 'scorecard' && <><section className="intro">
-        <div>
-          <Title order={1}>Good reviews find the problems that matter.</Title>
-          <Text className="intro-description">{lastPush ? 'These reviews use the last push as the cutoff. Scores stay separate from the main edition.' : 'Compare code review setups by what they catch, how often they’re wrong, and what they cost.'}</Text>
+      {page === 'scorecard' && <>
+        <VisuallyHidden><Title order={1}>Compare code review setups</Title></VisuallyHidden>
+        <dl className="corpus-stats" aria-label="Whole edition">
+          <div><dt>PR tasks</dt><dd>{hero.tasks}</dd></div>
+          <div><dt>{hero.awaitingEligibility ? 'provisional problems' : 'known problems'}</dt><dd>{hero.problems}</dd></div>
+          <div><dt>review methods</dt><dd>{hero.methods}</dd></div>
+          <div><dt>models tested</dt><dd>{hero.models}</dd></div>
+        </dl>
+        <div className="edition-actions">
+          {experiments.ids.size > 0 && <Switch size="sm" className="experiments-switch" checked={includeExperiments}
+            onChange={event => toggleExperiments(event.currentTarget.checked)}
+            label="Include skill experiments"
+            description={`${experiments.methods} · ${plural(experiments.ids.size, 'setup')} · ${plural(experiments.graded, 'graded review')}`} />}
+
           {!status.complete || unresolved
             ? <div className="intro-meta"><StatusNotice label={status.label} limits={status.limits} unresolved={unresolved}>
               <p className="status-summary">Claude Opus 5.5 graded these reviews, including those written by Claude models.{dataset.evidence.audit.state !== 'assessed' && ' The audit of its grades has not passed yet.'} <Link to="/methodology">How the benchmark is run and judged</Link></p>
@@ -237,22 +249,13 @@ export function Dashboard({ dataset: recorded, page, search, onSearch, now = new
             : <><div className="intro-meta"><Badge variant="outline" color="gray" radius="sm" className="status-badge">{status.label}</Badge></div>
               <p className="intro-disclosure">Claude Opus 5.5 graded these reviews, including those written by Claude models.{dataset.evidence.audit.state !== 'assessed' && ' The audit of its grades has not passed yet.'} <Link to="/methodology">How the benchmark is run and judged</Link></p></>}
         </div>
-        <div className="corpus"><p className="corpus-title">Whole edition</p><dl className="corpus-stats" aria-label="Benchmark statistics">
-          <div><dt>PR tasks</dt><dd>{hero.tasks}</dd></div>
-          <div><dt>{hero.awaitingEligibility ? 'provisional problems' : 'known problems'}</dt><dd>{hero.problems}</dd></div>
-          <div><dt>review methods</dt><dd>{hero.methods}</dd></div>
-          <div><dt>models tested</dt><dd>{hero.models}</dd></div>
-        </dl>
-          {experiments.ids.size > 0 && <Switch className="experiments-switch" labelPosition="left" checked={includeExperiments}
-            onChange={event => toggleExperiments(event.currentTarget.checked)}
-            label={<><FlaskConical size={16} aria-hidden="true" />Include skill experiments</>}
-            description={`${experiments.methods} · ${plural(experiments.ids.size, 'setup')} · ${plural(experiments.graded, 'graded review')}`} />}
-        </div>
-      </section>
-
+      </>}
+      </div>
+      {page === 'scorecard' && <>
+      {lastPush && <p className="edition-cutoff">These reviews use the last push as the cutoff. Scores stay separate from the main edition.</p>}
       <section id="scorecard" className="leaderboard-section">
         <VisuallyHidden><Title order={2}>The scorecard</Title></VisuallyHidden>
-        <Paper withBorder radius="lg" className="leaderboard-paper">
+        <Paper radius={0} className="leaderboard-paper">
           <div className="chart-toolbar">
             <SegmentedControl aria-label="Chart view" className="view-switch" value={view} onChange={value => {
               const next = views.find(item => item.value === value)
@@ -260,10 +263,12 @@ export function Dashboard({ dataset: recorded, page, search, onSearch, now = new
             }} data={views.map(item => ({ value: item.value,
               label: narrow ? item.label : <span className="switch-label"><item.icon size={15} strokeWidth={1.9} aria-hidden="true" />{item.label}</span> }))} />
             <Button variant="default" size="xs" className="filters-toggle" leftSection={<SlidersHorizontal size={14} aria-hidden="true" />} rightSection={<ChevronDown size={14} aria-hidden="true" />}
-              aria-expanded={optionsOpen} onClick={() => setOptionsOpen(open => !open)}>Chart options · {bandLabels[band]} · {configurations.filter(item => selected.includes(item.id)).length} of {configurations.length} setups</Button>
-            <div className="axis-switch" title={view === 'models' ? 'By model shows detection only' : undefined}><span className="control-label" id="axis-label">Compare with</span>{narrow
-              ? <Select aria-label="Compare with" size="xs" disabled={view === 'models'} allowDeselect={false} value={plotted} onChange={plotAgainst} data={plotChoices} />
-              : <SegmentedControl aria-label="Compare with" size="xs" disabled={view === 'models'} value={plotted} onChange={plotAgainst} data={plotChoices} />}</div>
+              aria-expanded={optionsOpen} onClick={() => setOptionsOpen(open => !open)}>Filters · {activeIds.length}/{configurations.length} setups</Button>
+            {view === 'overview' && <Switch size="sm" className="pair-switch" label="Side by side" checked={paired}
+              onChange={event => setPaired(event.currentTarget.checked)} />}
+            {(view === 'skills' || view === 'setups') && <div className="axis-switch"><span className="control-label">Compare with</span>{narrow
+              ? <Select aria-label="Compare with" size="xs" allowDeselect={false} value={axis} onChange={plotAgainst} data={axisChoices} />
+              : <SegmentedControl aria-label="Compare with" size="xs" value={axis} onChange={plotAgainst} data={axisChoices} />}</div>}
           </div>
           <div className="filter-bar" data-open={optionsOpen || undefined}>
             <div className="measure-controls">
@@ -302,7 +307,8 @@ export function Dashboard({ dataset: recorded, page, search, onSearch, now = new
               {activeFilters.map(item => <button type="button" key={item.label} className="filter-chip" onClick={item.clear} aria-label={`Remove filter ${item.label}`}>{item.label}<X size={12} aria-hidden="true" /></button>)}
               {activeFilters.length > 0 && <Link className="filter-link" to="/tasks">Edit filters</Link>}
             </div>}
-            {view === 'overview' ? <Overview summaries={summaries} detection={detection} axis={plotted} onTable={tab => { onSearch({ dimension: unlessDefault(tab, 'detection') }, 'dimensions'); document.getElementById('dimensions')?.scrollIntoView() }} matching={{ included: matchedRefuted.included.length, excluded: matchedRefuted.excluded.length }}
+            {view === 'overview' ? <Overview summaries={summaries} detection={detection} axis={plotted} paired={paired}
+              comparison={<Select size="sm" aria-label="Second chart measure" allowDeselect={false} value={plotted} onChange={plotAgainst} data={plotChoices} />} onTable={tab => { onSearch({ dimension: unlessDefault(tab, 'detection') }, 'dimensions'); document.getElementById('dimensions')?.scrollIntoView() }} matching={{ included: matchedRefuted.included.length, excluded: matchedRefuted.excluded.length }}
               basis={{ problems: coverage.bands[band], known: coverage.bands.all, prs: shared.length, awaiting: candidateCount }} onSelect={id => inspect('scorecard')({ kind: 'configuration', id })} />
               : <Chart summaries={summaries} detection={detection} matching={{ included: matchedRefuted.included.length, excluded: matchedRefuted.excluded.length }} axis={axis} view={view} onSelect={id => inspect('scorecard')({ kind: 'configuration', id })} />}
           </div>
@@ -428,7 +434,7 @@ function Limit({ text }: { text: string }) {
 }
 
 function StatusNotice({ label, limits, unresolved, children }: { label: string; limits: string[]; unresolved: boolean; children: ReactNode }) {
-  const title = limits.length ? <><span className="status-label">{label}</span>Provisional results<span className="status-title-rest">: some checks are still open</span></> : 'Reliability measurements are provisional'
+  const title = limits.length ? 'Provisional' : 'Reliability measurements are provisional'
   const summary = <p className="status-summary">{limits.length > 0 && 'Saved reviews, delivery and usage remain available. Unresolved detection outcomes receive zero credit, with an explanation. Measures blocked by missing evidence are unavailable, with their reasons. '}
     {unresolved && 'Some claim assessments are unresolved. Reliability measurements are provisional.'}</p>
   const icon = <Hourglass className="status-icon" size={15} strokeWidth={2} aria-hidden="true" />
@@ -436,8 +442,8 @@ function StatusNotice({ label, limits, unresolved, children }: { label: string; 
   const outside = useClickOutside<HTMLDetailsElement>(() => setOpen(false))
   return <aside className="status-notice" aria-label="Result status">
     {limits.length ? <details ref={outside} className="status-details" open={open} onToggle={event => setOpen(event.currentTarget.open)}
-      onKeyDown={event => { if (event.key === 'Escape') setOpen(false) }}><summary>{icon}<span className="status-title">{title}</span><span className="status-more">What is still open ({limits.length})<ChevronDown size={14} aria-hidden="true" /></span></summary>
-      <div className="status-body">{summary}<ul>{limits.map(limit => <Limit key={limit} text={limit} />)}</ul>{children}</div></details>
+      onKeyDown={event => { if (event.key === 'Escape') setOpen(false) }}><summary>{icon}<span className="status-title">{title}</span><span className="status-more"><span className="visually-hidden">What is still open ({limits.length})</span><ChevronDown size={14} aria-hidden="true" /></span></summary>
+      <div className="status-body"><strong>{label} · {limits.length} open checks</strong>{summary}<ul>{limits.map(limit => <Limit key={limit} text={limit} />)}</ul>{children}</div></details>
       : <div className="status-line">{icon}<span className="status-title"><span className="status-label">{label}</span>{title}</span>{summary}{children}</div>}
   </aside>
 }

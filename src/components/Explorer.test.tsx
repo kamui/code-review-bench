@@ -277,14 +277,17 @@ describe('overview', () => {
   const measureCards = overview.slice(overview.indexOf('</section>', overview.indexOf('id="measure-lead"')))
   const card = (index: number) => setups(measureCards).slice(index * selected.length, (index + 1) * selected.length)
 
-  test('is the default view and leads with serious problems found against cost, plotted against the measure every view shares', () => {
-    expect(shown).toContain('Serious problems found against cost and refuted or unproven claims')
-    expect(shown).toContain('Compare with Refuted or unproven Refuted claims per review Tokens Time')
+  test('leads with cost and shows refuted or unproven claims in the second chart', () => {
+    expect(shown).toContain('Serious problems found vs. cost')
+    expect(shown).toContain('Side by side')
+    expect(markup(fixture, 'scorecard')).toContain('value="Refuted or unproven"')
     expect(text(overview)).toContain('The 9 known problems weigh the same, so one problem caught in every review is 11.1 points.')
   })
 
   test('keeps cost first when the plotted measure is paired with it', () => {
-    expect(text(markup(fixture, 'scorecard', { axis: 'refuted' }))).toContain('Serious problems found against cost and refuted claims')
+    const linked = markup(fixture, 'scorecard', { axis: 'refuted' })
+    expect(linked).toMatch(/Serious problems found vs. cost.*value="Refuted claims per review"/s)
+    expect(linked).toContain('aria-label="Second chart measure"')
   })
 
   test('the lead chart lists each review method\'s top setup, from most found, with its found share and cost', () => {
@@ -406,7 +409,7 @@ describe('chart', () => {
 
   test('the scatter says its lines join each review method\'s setups and are not a trend', () => {
     expect(chart(fixture, { band: 'all', estimator: 'equalPr' }, 'tradeoff'))
-      .toContain('In each panel, a faint line joins one review method\'s setups across models, from left to right; the points between are not measured.')
+      .toContain('Lines connect models reviewed with the same method. They show no measurements between points.')
   })
 })
 

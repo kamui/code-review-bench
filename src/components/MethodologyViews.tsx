@@ -1,6 +1,6 @@
-import { useEffect, useRef, useState } from 'react'
+import { useState } from 'react'
 import type { ReactNode } from 'react'
-import { ArrowLeftRight } from 'lucide-react'
+import { ArrowLeftRight, ChartNoAxesCombined, CircleCheck, ScanSearch, SlidersHorizontal } from 'lucide-react'
 import { Group, Paper, Select, Stack, Switch, Table, Tabs, Text, Title } from '@mantine/core'
 import type { Configuration, Dataset } from '../lib/data'
 import { bandLabels, compact, conditionDifferences, detectionLabel, foundLabels, duration, estimatorLabels, lowerFirst, measured, percent, perReview, points, reading, scaled, share } from '../lib/metrics'
@@ -35,12 +35,6 @@ export function MethodologyViews({ fullTable, dataset, configurations, cards, se
   fullTable?: ReactNode; dataset: Dataset; configurations: Configuration[]; cards: Scorecard[]; selection: Selection; detection: DetectionView; now: Date
   onInspect: (inspection: Inspection, section?: Section) => void; tab: ScorecardTab; onTab: (tab: ScorecardTab) => void
 }) {
-  const tabList = useRef<HTMLDivElement>(null)
-  // A deep link to a later tab must not leave it scrolled out of the strip; scrolling the strip alone keeps the page still.
-  useEffect(() => {
-    const list = tabList.current, active = list?.querySelector<HTMLElement>('[data-active]')
-    if (list && active) list.scrollLeft = Math.max(0, active.offsetLeft - (list.clientWidth - active.offsetWidth) / 2)
-  }, [tab])
   const [left, setLeft] = useState<string | null>(null)
   const [right, setRight] = useState<string | null>(null)
   const [metric, setMetric] = useState<ConditionalMetric>('refuted')
@@ -86,11 +80,11 @@ export function MethodologyViews({ fullTable, dataset, configurations, cards, se
     { label: 'Sampled: unresolved', value: row => String(row.card.advice.unresolved) },
     { label: 'Reviews sampled / usable', value: row => `${row.card.advice.sampledReviews} / ${row.card.advice.admitted}` },
     { label: 'Generic advisory dossiers, benefit unmeasured', value: row => String(row.card.advice.generic) }]} />
-  const groups: { group: string; tabs: { value: ScorecardTab; label: string }[] }[] = [
-    { group: 'What it finds', tabs: [{ value: 'detection', label: 'Detection' }, { value: 'misses', label: 'Serious misses' }, { value: 'pre-existing', label: 'Pre-existing problems' }] },
-    { group: 'How right it is', tabs: [{ value: 'reliability', label: 'Claim reliability' }, { value: 'remedies', label: 'Remedies' }, { value: 'advice', label: 'Advice benefit' }, { value: 'controls', label: 'Controls' }] },
-    { group: 'What it takes', tabs: [{ value: 'delivery', label: 'Delivery' }, { value: 'usage', label: 'Cost and time' }] },
-    { group: 'Tools', tabs: [{ value: 'candidates', label: `Pending candidates (${novel.length + awaiting.length})` }, { value: 'comparison', label: 'Compare setups' }, { value: 'table', label: 'Full table' }] },
+  const groups: { group: string; icon: typeof ScanSearch; tabs: { value: ScorecardTab; label: string }[] }[] = [
+    { group: 'What it finds', icon: ScanSearch, tabs: [{ value: 'detection', label: 'Detection' }, { value: 'misses', label: 'Serious misses' }, { value: 'pre-existing', label: 'Pre-existing' }] },
+    { group: 'How right it is', icon: CircleCheck, tabs: [{ value: 'reliability', label: 'Reliability' }, { value: 'remedies', label: 'Remedies' }, { value: 'advice', label: 'Advice benefit' }, { value: 'controls', label: 'Controls' }] },
+    { group: 'What it takes', icon: ChartNoAxesCombined, tabs: [{ value: 'delivery', label: 'Delivery' }, { value: 'usage', label: 'Cost and time' }] },
+    { group: 'Tools', icon: SlidersHorizontal, tabs: [{ value: 'candidates', label: `Pending candidates (${novel.length + awaiting.length})` }, { value: 'comparison', label: 'Compare setups' }, { value: 'table', label: 'Full table' }] },
   ]
   return <Paper withBorder radius="lg" className="methodology-panel" id="dimensions">
     <div className="dimension-head"><Title order={3}>Full numbers</Title>
@@ -98,9 +92,12 @@ export function MethodologyViews({ fullTable, dataset, configurations, cards, se
     <Tabs value={tab} onChange={value => { const next = scorecardTabs.find(item => item === value); if (next) onTab(next) }} className="dimension-tabs">
       <Select className="dimension-select" aria-label="Measure" size="sm" allowDeselect={false} value={tab} onChange={value => { const next = scorecardTabs.find(item => item === value); if (next) onTab(next) }}
         data={groups.map(group => ({ group: group.group, items: group.tabs }))} />
-      <Tabs.List ref={tabList}>
-        {groups.flatMap((group, groupIndex) => group.tabs.map((item, index) => <Tabs.Tab key={item.value} value={item.value} data-group={index === 0 ? group.group : undefined}
-          className={index > 0 || groupIndex === 0 ? undefined : group.group === 'Tools' ? 'tab-group-start tab-tools-start' : 'tab-group-start'}>{item.label}</Tabs.Tab>))}</Tabs.List>
+      <Tabs.List>
+        {groups.map(({ group, icon: Icon, tabs }) => <div key={group} className="dimension-group" role="presentation">
+          <span className="dimension-group-title" aria-hidden="true"><Icon size={15} />{group}</span>
+          {tabs.map(item => <Tabs.Tab key={item.value} value={item.value}>{item.label}</Tabs.Tab>)}
+        </div>)}
+      </Tabs.List>
 
       <Tabs.Panel value="table">{fullTable}</Tabs.Panel>
       <Tabs.Panel value="detection" ><Stack>

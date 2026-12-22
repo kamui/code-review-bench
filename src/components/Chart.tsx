@@ -8,7 +8,7 @@ import { compact, detectionLabel, foundLabels, duration, lowerFirst, money, perc
 import type { Axis, DetectionView, Summary } from '../lib/metrics'
 import type { Configuration } from '../lib/data'
 import { skillReleaseLabel } from '../lib/data'
-import { ChartGuide, costNote, costStarred, Glossed, GuideItem } from './Reading'
+import { ChartGuide, costNote, costStarred, Disclosure, Glossed, GuideItem } from './Reading'
 import { VendorMark } from './VendorMark'
 
 export type ChartView = 'skills' | 'setups' | 'models' | 'tradeoff'
@@ -36,7 +36,6 @@ export function SetupName({ configuration, mark = true }: { configuration: Confi
       {effort && <><span className="setup-sep setup-dot"> / </span>{effort}</>}</span></>}</span></span>
 }
 
-/** The second Overview panel: the refuted or unproven share, or cost when the first panel already measures refuted claims. */
 const frontierWords: Record<Axis, string> = { cost: 'Nothing cheaper finds more', time: 'Nothing faster finds more', tokens: 'Nothing with fewer tokens finds more', doubt: 'Nothing with less doubt finds more', refuted: 'Nothing with fewer refuted claims finds more' }
 const lowValueHeads: Record<Axis, string> = { cost: 'Cost', doubt: 'Share', refuted: 'Refuted', tokens: 'Tokens', time: 'Time' }
 const shortAxis: Record<Axis, string> = { cost: 'Cost per trial', doubt: 'Refuted or unproven', refuted: 'Refuted claims per review', tokens: 'Output tokens', time: 'Median time' }
@@ -77,14 +76,14 @@ const scaleFor = (axis: Axis, values: number[]): Scale => axis === 'refuted' || 
 const fraction = (scale: Scale, value: number) => position(scale, value, 0, 100)
 const scoreTicks = [0, 25, 50, 75, 100]
 
-export function Chart({ summaries, detection, matching, axis, beside, view, onSelect, guide, height, linked }: {
+export function Chart({ summaries, detection, matching, axis, beside, view, onSelect, guide, height, linked, comparison }: {
   summaries: Summary[]; detection: DetectionView; matching: { included: number; excluded: number }; axis: Axis; beside?: Axis; view: ChartView; onSelect: (id: string) => void
-  guide?: ReactNode; height?: number; linked?: { id: string | null; point: (id: string | null) => void; pin: (id: string) => void }
+  comparison?: ReactNode; guide?: ReactNode; height?: number; linked?: { id: string | null; point: (id: string | null) => void; pin: (id: string) => void }
 }) {
   const measure = detectionLabel(detection), dimensions = `${lowerFirst(measure)} against ${lowerFirst(axisLabels[axis])}`
   const [hovered, setHovered] = useState<({ id: string } & TipPlace) | null>(null)
   const [spotlight, setSpotlight] = useState<{ method: string; pinned: boolean } | null>(null)
-  const preview = (method: string | null) => () => setSpotlight(current => current?.pinned ? current : method === null ? null : { method, pinned: false })
+  const preview = (method: string | null) => setSpotlight(current => current?.pinned ? current : method === null ? null : { method, pinned: false })
   const shown = summaries.map(summary => summary.configuration)
   const points: Point[] = summaries.filter(summary => summary.detection !== null).map(summary => ({
     summary, range: summary.range, metric: metricOf(summary, axis), bounded: boundedOn(summary, axis), starred: costStarred(summary.configuration, shown),
@@ -100,7 +99,7 @@ export function Chart({ summaries, detection, matching, axis, beside, view, onSe
     const shell = element.closest('.plot-shell')?.getBoundingClientRect()
     const box = element.getBoundingClientRect()
     const frame = element.closest('.leaderboard-paper, .measure-card')?.getBoundingClientRect()
-    if (shell) setHovered({ id, ...view === 'tradeoff' ? sideTip(shell, box, window.innerHeight, 175, element.closest('.twin')?.getBoundingClientRect().top) : tipPlace(shell, box, 160, 320, window.innerHeight, frame?.top ?? shell.top) })
+    if (shell) setHovered({ id, ...view === 'tradeoff' && shell.width >= 720 ? sideTip(shell, box, window.innerHeight, 175, element.closest('.tradeoff')?.getBoundingClientRect().top) : tipPlace(shell, box, 160, 320, window.innerHeight, frame?.top ?? shell.top) })
     linked?.point(id)
   }
   const unhover = () => { setHovered(null); linked?.point(null) }
@@ -126,7 +125,6 @@ export function Chart({ summaries, detection, matching, axis, beside, view, onSe
   const methodLows = lowest(point => point.x)
   const lowsAreTops = [...methodTops].every(([method, top]) => methodLows.get(method)?.summary.configuration.id === top.summary.configuration.id)
   const topIds = new Set([...methodTops.values()].map(point => point.summary.configuration.id))
-  const named = new Set([...methodTops.values(), ...lowest(point => metricOf(point.summary, 'cost')).values()].map(point => point.summary.configuration.id))
   const pair = beside ?? 'doubt', shownAxes = [axis, pair]
   const plotted = (on: Axis): Plotted[] => points.flatMap(point => {
     const metric = metricOf(point.summary, on)
@@ -135,6 +133,15 @@ export function Chart({ summaries, detection, matching, axis, beside, view, onSe
   const panels = view === 'tradeoff' ? shownAxes.map(on => { const panel = plotted(on); return { on, points: panel, scale: scaleFor(on, panel.map(point => point.x)) } }) : []
   const bounded = (view === 'tradeoff' ? panels.flatMap(panel => panel.points) : measured).some(point => point.bounded)
   const boundedAxis = view === 'tradeoff' && !measured.some(point => point.bounded) ? pair : axis
+  const methodEvents = (method: string, id: string) => {
+    const enter = () => { preview(method); if (!spotlight?.pinned) linked?.point(id) }
+    const leave = () => { preview(null); linked?.point(null) }
+    return {
+      'aria-pressed': spotlight?.method === method && spotlight.pinned,
+      onMouseEnter: enter, onMouseLeave: leave, onFocus: enter, onBlur: leave,
+      onClick: () => setSpotlight(current => current?.pinned && current.method === method ? null : { method, pinned: true }),
+    }
+  }
   const pinAndSelect = (id: string) => { linked?.pin(id); onSelect(id) }
   return <div className="plot-shell" onMouseLeave={() => setHovered(null)}>
     {!points.length ? <div className="plot-empty" role="status"><strong>{measure} is unavailable</strong>
@@ -142,24 +149,41 @@ export function Chart({ summaries, detection, matching, axis, beside, view, onSe
         : <span>Select at least one review method and model.</span>}
       <span>No other impact band or average is substituted. Choose them above.</span></div>
       : view === 'setups' ? <SetupRows points={points} measure={measure} axis={axis} scale={scale} frontier={frontier} undecided={undecided} onSelect={onSelect} interactions={interactions} />
-        : view === 'tradeoff' ? <div className="twin">{panels.map(panel => <Scatter key={panel.on} points={panel.points} dimensions={`${lowerFirst(measure)} against ${lowerFirst(axisLabels[panel.on])}`}
-          axis={panel.on} scale={panel.scale} spotlight={spotlight?.method ?? null} marked={hovered?.id ?? linked?.id ?? null} named={panel.on === 'cost' ? named : topIds} tops={topIds} onSelect={pinAndSelect} interactions={interactions} yTitle={foundLabels[detection.band]} height={height} />)}</div>
+        : view === 'tradeoff' ? <div className="twin">{panels.map((panel, index) => <div className="scatter-panel" key={panel.on}>
+          {index === 1 && comparison}
+          <div className="chart-comparison">
+          <Scatter points={panel.points} dimensions={`${lowerFirst(measure)} against ${lowerFirst(axisLabels[panel.on])}`}
+          axis={panel.on} scale={panel.scale} spotlight={spotlight?.method ?? null} marked={hovered?.id ?? linked?.id ?? null} tops={topIds} onSelect={pinAndSelect} interactions={interactions} yTitle={foundLabels[detection.band]} height={height} />
+          {methodTops.size > 0 && <aside className="method-key" aria-label="Top setup by method">
+            <div className="key-heading"><span>Top setup per method</span><span>Found</span><span>{lowValueHeads[panel.on]}</span></div>
+            {[...methodTops].map(([method, top]) => {
+              const { configuration } = top.summary
+              const { model, effort } = setupParts(configuration)
+              return <button type="button" key={method} {...methodEvents(method, configuration.id)}>
+                <span className="key-method"><Mark configuration={configuration} size={10} />{method}{configuration.experimental && <span className="row-tag">Experiment</span>}</span>
+                <span className="key-model"><VendorMark configuration={configuration} />{model}{effort && ` · ${effort}`}</span>
+                <b><Score summary={top.summary} /></b>
+                <span className="key-cost">{formatMetric(panel.on, metricOf(top.summary, panel.on), top.starred, boundedOn(top.summary, panel.on), 0)}</span>
+              </button>
+            })}
+          </aside>}
+          </div>
+        </div>)}</div>
         : view === 'skills' ? <MethodPanels points={measured} axis={axis} scale={scale} yTitle={foundLabels[detection.band]} onSelect={onSelect} interactions={interactions} />
           : <Models points={points} measure={measure} onSelect={onSelect} interactions={interactions} />}
     {hoveredPoint && hovered && <Tooltip point={hoveredPoint} measure={view === 'tradeoff' ? 'Found' : measure} axes={view === 'models' ? [] : view === 'tradeoff' ? shownAxes : [axis]} place={hovered} />}
-    {view === 'tradeoff' && methodTops.size > 0 && <div className={lowsAreTops ? 'method-strip lows-are-tops' : 'method-strip'}>
-      <div className="strip-row strip-head"><span>Review method</span><span>Top setup (most found)</span><span>Found</span>{shownAxes.map(on => <span key={on}><Glossed text={shortAxis[on]} /></span>)}<span className="strip-low strip-low-head"><span className="strip-low-title">Lowest {lowerFirst(shortAxis[axis])} in the method</span>
+    {view === 'tradeoff' && methodTops.size > 0 && <Disclosure title="Compare top and lowest-cost setups"><div className={lowsAreTops ? 'method-strip lows-are-tops' : 'method-strip'}>
+      <p className="dots-key-item"><span className="dots-key" aria-hidden="true"><span /><span /><span /></span>Found by each model · large dot marks the top setup</p>
+      <div className="strip-row strip-head"><span>Review method</span><span>Top setup (most found)</span>
+        <span className="strip-found"><span className="strip-scale" aria-label="Found by each model">{[0, 50, 100].map(tick => <span key={tick}>{tick}%</span>)}</span>Found</span>{shownAxes.map(on => <span key={on}><Glossed text={shortAxis[on]} /></span>)}<span className="strip-low strip-low-head"><span className="strip-low-title">Lowest {lowerFirst(shortAxis[axis])} in the method</span>
         <span className="strip-low-model">Model</span><span className="strip-low-value">{lowValueHeads[axis]}</span><span className="strip-low-found">Found</span></span></div>
       <ul aria-label="Each review method's top setup, from the method that finds the most">{[...methodTops].map(([method, top]) => {
         const { configuration } = top.summary, { model, effort } = setupParts(configuration)
         const values = shownAxes.map(on => ({ on, text: formatMetric(on, metricOf(top.summary, on), top.starred, boundedOn(top.summary, on), 0) }))
         const low = methodLows.get(method), lowText = low ? formatMetric(axis, low.x, low.starred, low.bounded, 0) : null
         const lowModel = low ? setupParts(low.summary.configuration).model : null
-        return <li key={method}><button type="button" className="strip-row" aria-pressed={spotlight?.method === method && spotlight.pinned}
-          aria-label={`${method}: top setup ${model}${effort ? ` ${effort}` : ''}, ${percent(top.y, 0)} found, ${values.map(value => `${axisLabels[value.on]} ${value.text}`).join(', ')}${low ? `, lowest ${lowerFirst(axisLabels[axis])} ${lowText} with ${lowModel}, ${percent(low.y, 0)} found` : ''}. Select to keep this method picked out`}
-          onMouseEnter={() => { preview(method)(); linked?.point(configuration.id) }} onMouseLeave={() => { preview(null)(); linked?.point(null) }}
-          onFocus={() => { preview(method)(); linked?.point(configuration.id) }} onBlur={() => { preview(null)(); linked?.point(null) }}
-          onClick={() => setSpotlight(current => current?.pinned && current.method === method ? null : { method, pinned: true })}>
+        return <li key={method}><button type="button" className="strip-row" {...methodEvents(method, configuration.id)}
+          aria-label={`${method}: top setup ${model}${effort ? ` ${effort}` : ''}, ${percent(top.y, 0)} found, ${values.map(value => `${axisLabels[value.on]} ${value.text}`).join(', ')}${low ? `, lowest ${lowerFirst(axisLabels[axis])} ${lowText} with ${lowModel}, ${percent(low.y, 0)} found` : ''}. Select to keep this method picked out`}>
           <span className="strip-method"><Mark configuration={configuration} size={11} />{method}{configuration.experimental && <span className="row-tag" title={`Edition ${configuration.reviewEdition}`}>Experiment</span>}</span>
           <span className="strip-model"><VendorMark configuration={configuration} />{model}{effort && <span className="measure-effort"> · {effort}</span>}</span>
           <span className="strip-value strip-found" data-label="Found"><span className="strip-dots" aria-hidden="true" style={{ '--mark-color': reviewColor(configuration) } as CSSProperties}>
@@ -167,14 +191,11 @@ export function Chart({ summaries, detection, matching, axis, beside, view, onSe
             {measured.filter(point => setupParts(point.summary.configuration).method === method).map(point =>
               <span key={point.summary.configuration.id} className={point === top ? 'strip-dot top' : 'strip-dot'} title={`${setupParts(point.summary.configuration).model}: ${percent(point.y, 0)}`} style={{ left: `${point.y}%` }} />)}</span><Score summary={top.summary} /></span>{values.map(value => <span key={value.on} className={stripValue(value.text)} data-label={shortAxis[value.on]}>{value.text}</span>)}
           <span className="strip-low" data-label={axis === 'cost' ? 'Lowest cost' : `Lowest ${lowerFirst(shortAxis[axis])}`}>{low && low.summary.configuration.id === configuration.id ? !lowsAreTops && <span className="strip-low-same">Same as the top setup</span> : low && <><span className="strip-low-model">{lowModel}</span><span className="strip-low-value">{lowText}</span><span className="strip-low-found">{percent(low.y, 0)}<span className="found-word"> found</span></span></>}</span></button></li>
-      })}</ul>{lowsAreTops && <p className="strip-note">Each top setup also has its method's lowest {lowerFirst(shortAxis[axis])}.</p>}</div>}
+      })}</ul>{lowsAreTops && <p className="strip-note">Each top setup also has its method's lowest {lowerFirst(shortAxis[axis])}.</p>}</div></Disclosure>}
     {view === 'tradeoff' && points.length > 0 && <ul className="chart-keys twin-key" aria-label="Chart key">
-      <li><Mark configuration={{ method: '', reviewEdition: '', builtin: true }} size={10} />Built-in reviewer</li>
+      <li><Mark configuration={{ method: '', reviewEdition: '', builtin: true }} size={10} />Built-in</li>
       <li><Mark configuration={{ method: '', reviewEdition: '', builtin: false }} size={10} />Skill</li>
-      {bounded && <li><svg className="bound-key" width="16" height="16" aria-hidden="true"><circle cx="8" cy="8" r="6.5" /></svg>Lower bound, ≥ in the table</li>}
-      <li><span className="line-key" aria-hidden="true" />One method across models</li>
-      <li className="dots-key-item"><span className="dots-key" aria-hidden="true"><span /><span /><span /></span>Found by each model, 0% to 100%; large dot is the top setup</li>
-      {summaries.some(summary => summary.configuration.experimental) && <li><span className="line-key dashed" aria-hidden="true" />Skill experiment</li>}
+      {bounded && <li><svg className="bound-key" width="16" height="16" aria-hidden="true"><circle cx="8" cy="8" r="6.5" /></svg>Lower bound (≥)</li>}
     </ul>}
     {points.length > 0 && view !== 'models' && view !== 'tradeoff' && <ul className="chart-keys" aria-label="Chart key">
       {view === 'setups' && <li><span className="whisker-key" aria-hidden="true" />Range with any one PR left out</li>}
@@ -186,9 +207,9 @@ export function Chart({ summaries, detection, matching, axis, beside, view, onSe
     {points.length > 0 && <ChartGuide title={guide ? 'How to read these charts' : undefined}><div className="plot-caption">
       {view === 'setups' && <span><span className="whisker-key" aria-hidden="true" />Rows are ordered by {lowerFirst(measure)}. The whisker spans this average with any one whole PR left out: sensitivity to these PRs, not a confidence interval.</span>}
       {view === 'skills' && <span>Each panel shows one review method on every model it ran on, with detection against {lowerFirst(axisLabels[axis])} on shared axes. Gray dots are the other selected setups, for context.</span>}
-      {view === 'tradeoff' && <GuideItem label="Table">Each review method's setup that finds the most. Point at a method to pick out its setups; select it to keep them picked out.</GuideItem>}
-      {view === 'tradeoff' && <GuideItem label="Panels">The same setups at the same height in both. Point at or select a setup to name it in both and in every chart below.</GuideItem>}
-      {view === 'tradeoff' && <GuideItem label="Lines">In each panel, a faint line joins one review method's setups across models, from left to right; the points between are not measured.{summaries.some(summary => summary.configuration.experimental) && ' A dashed line joins a skill experiment.'}</GuideItem>}
+      {view === 'tradeoff' && <GuideItem label="Table">Each method shows its setup with the highest detection. Select a method to isolate its models, then select it again to clear.</GuideItem>}
+      {view === 'tradeoff' && <GuideItem label="Panels">Both charts use the same detection scale. Point at a setup to ring that model across methods. Select it to inspect the evidence.</GuideItem>}
+      {view === 'tradeoff' && <GuideItem label="Lines">Lines connect models reviewed with the same method. They show no measurements between points. The claims chart draws them only when a method is highlighted.{summaries.some(summary => summary.configuration.experimental) && ' A dashed line joins a skill experiment.'}</GuideItem>}
       {(view === 'tradeoff' || axis === 'doubt') && <GuideItem label="Unproven">An unproven claim is not shown to be false.</GuideItem>}
       {view === 'models' && <span>Each row is one model; rows start with the model whose setup finds the most. Marks show {lowerFirst(measure)} for each review method that ran on it, listed from most found to least.</span>}
       {withheld.length > 0 && <span>Not plotted, {lowerFirst(measure)} unavailable: {withheld.map(row => `${row.reason} (${setups(row.count)})`).join(' ')}</span>}
@@ -234,11 +255,11 @@ function SetupRows({ points, measure, axis, scale, frontier, undecided, onSelect
           <span className="rank-cell"><span className="rank-value"><Score summary={summary} /></span>
             <span className="rank-track">{scoreTicks.map(tick => <span key={tick} className="rank-grid" style={{ left: `${tick}%` }} />)}
               {range && <span className="rank-whisker" style={{ left: `${range.low}%`, width: `${range.high - range.low}%` }} />}
-              <span className="rank-dot" style={{ left: `${score}%` }}><Mark configuration={configuration} /></span></span></span>
+              <span className="rank-dot" style={{ left: `${score}%` }}><Mark configuration={configuration} size={9} /></span></span></span>
           <span className="rank-cell"><span className="rank-value">{formatMetric(axis, metric, starred, bounded)}</span>
             <span className="rank-track">{metricTicks.map(tick => <span key={tick} className="rank-grid" style={{ left: `${fraction(scale, tick)}%` }} />)}
               {metric === null ? <span className="rank-missing">unavailable</span>
-                : <span className="rank-dot" style={{ left: `${fraction(scale, metric)}%` }}><Mark configuration={configuration} hollow={bounded} size={bounded ? 14 : undefined} /></span>}</span></span>
+                : <span className="rank-dot" style={{ left: `${fraction(scale, metric)}%` }}><Mark configuration={configuration} hollow={bounded} size={bounded ? 10 : 9} /></span>}</span></span>
         </button>
       </div>
     })}
@@ -270,25 +291,33 @@ const labelOf = (points: Point[], withMethod = false) => {
 
 type Plotted = Point & { x: number; y: number }
 
-function Scatter({ points, dimensions, axis, scale, spotlight, marked, named, tops, onSelect, interactions, yTitle, height = 400 }: {
-  dimensions: string; points: Plotted[]; axis: Axis; scale: Scale; spotlight: string | null; marked: string | null; named?: Set<string>; tops?: Set<string>; onSelect: (id: string) => void; interactions: Interactions; yTitle: string; height?: number
+function Scatter({ points, dimensions, axis, scale, spotlight, marked, tops, onSelect, interactions, yTitle, height = 400 }: {
+  dimensions: string; points: Plotted[]; axis: Axis; scale: Scale; spotlight: string | null; marked: string | null; tops: Set<string>; onSelect: (id: string) => void; interactions: Interactions; yTitle: string; height?: number
 }) {
   const { ref, width } = useElementSize()
   const corner = useId()
   const margin = { top: 18, right: 22, bottom: 50, left: 62 }
   const plot = { left: margin.left, right: Math.max(margin.left + 1, width - margin.right), top: margin.top, bottom: height - margin.bottom }
-  const px = (value: number) => position(scale, value, plot.left + (scale.kind === 'log' ? 0 : 14), plot.right)
+  const zeros = points.filter(point => point.x === 0).length
+  const zeroBand = scale.kind === 'sqrt' && zeros > 2 ? Math.min(80, width * .16) : 0
+  const px = (value: number) => value === 0 && zeroBand ? plot.left + zeroBand / 2 : position(scale, value, plot.left + zeroBand, plot.right)
   const py = (value: number) => plot.bottom - value / 100 * (plot.bottom - plot.top)
-  const modelLabel = labelOf(points), fullLabel = labelOf(points, true)
-  const restingText = (configuration: Configuration) => width >= 600 && tops?.has(configuration.id) ? fullLabel(configuration) : modelLabel(configuration)
-  const labelText = (configuration: Configuration) => configuration.id === marked ? fullLabel(configuration) : restingText(configuration)
+  const restingText = labelOf(points), fullLabel = labelOf(points, true)
   const ordered = [...points].sort((left, right) => right.y - left.y)
   const nudge = new Map<string, number>()
   const drawn: { x: number; y: number }[] = []
   for (const point of ordered) {
     const y = py(point.y)
     let x = px(point.x)
-    while (drawn.some(other => Math.hypot(other.x - x, other.y - y) < 8)) x += 9
+    if (zeroBand && point.x === 0) {
+      const slots = Math.max(1, Math.floor(zeroBand / 12))
+      const positions = Array.from({ length: slots }, (_, i) => plot.left + zeroBand * (i + 0.5) / slots)
+      const distance = (at: number) => Math.min(Infinity, ...drawn.map(other => Math.hypot(other.x - at, other.y - y)))
+      x = positions.sort((a, b) => Math.min(12, distance(b)) - Math.min(12, distance(a)) || Math.abs(a - x) - Math.abs(b - x))[0]!
+    } else {
+      const step = x > (plot.left + plot.right) / 2 ? -9 : 9
+      while (drawn.some(other => Math.hypot(other.x - x, other.y - y) < 8)) x += step
+    }
     drawn.push({ x, y })
     nudge.set(point.summary.configuration.id, x - px(point.x))
   }
@@ -296,7 +325,10 @@ function Scatter({ points, dimensions, axis, scale, spotlight, marked, named, to
   const outside = (point: Point) => spotlight !== null && setupParts(point.summary.configuration).method !== spotlight
   const markedPoint = points.find(point => point.summary.configuration.id === marked)
   const active = spotlight ?? (markedPoint ? setupParts(markedPoint.summary.configuration).method : null)
-  const lines = groupPaths(points, point => methodKey(point.summary.configuration)).filter(group => group.points.length > 1)
+  const model = !spotlight && markedPoint?.summary.configuration.models[0]
+  const sameModel = (point: Point) => model && point.summary.configuration.models[0] === model
+  const lines = groupPaths(points, point => methodKey(point.summary.configuration)).filter(group => group.points.length > 1 &&
+    (scale.kind !== 'sqrt' || setupParts(group.points[0]!.summary.configuration).method === active))
   const along = (from: Plotted, to: Plotted) => {
     const steps = Math.ceil(Math.hypot(sx(to) - sx(from), py(to.y) - py(from.y)) / 6)
     return Array.from({ length: steps }, (_, index) => {
@@ -304,51 +336,50 @@ function Scatter({ points, dimensions, axis, scale, spotlight, marked, named, to
       return { left: x - 2, top: y - 2, right: x + 2, bottom: y + 2 }
     })
   }
-  const hint = `Higher detection, ${axis === 'doubt' ? 'fewer' : 'lower'} ${lowerFirst((width < 600 ? shortAxis : axisLabels)[axis])}`
+  const hint = axis === 'cost' ? 'More found for less' : 'Higher detection, lower ' + (axis === 'doubt' ? 'share' : axis === 'refuted' ? 'rate' : axis === 'tokens' ? 'token use' : 'time')
   const marks = [
     ...ordered.map(point => ({ left: sx(point) - 10, top: py(point.y) - 10, right: sx(point) + 10, bottom: py(point.y) + 10 })),
-    ...(width ? [{ left: plot.left, top: plot.top, right: plot.left + 30 + textWidth(hint), bottom: plot.top + 30 }] : []),
+    ...(width ? [{ left: plot.left, top: plot.top, right: plot.left + zeroBand + 30 + textWidth(hint), bottom: plot.top + 30 }] : []),
   ]
   const obstacles = [...marks, ...lines.flatMap(group => group.points.slice(1).flatMap((point, index) => along(group.points[index]!, point)))]
   const request = (point: Plotted) => ({ id: point.summary.configuration.id, x: sx(point), y: py(point.y), width: textWidth(restingText(point.summary.configuration)), height: 16 })
   const bounds = { left: plot.left + 2, right: plot.right, top: 2, bottom: plot.bottom - 2 }
-  const first = (point: Plotted) => spotlight !== null || !named || named.has(point.summary.configuration.id)
+  const first = (point: Plotted) => spotlight !== null || tops.has(point.summary.configuration.id)
   const shown = ordered.filter(point => !outside(point))
-  const clear = width ? placeLabels([...shown.filter(first).sort((left, right) => Number(tops?.has(right.summary.configuration.id) ?? false) - Number(tops?.has(left.summary.configuration.id) ?? false))].map(request), obstacles, bounds, width < 600 ? [12, 22] : [12, 24, 36, 48, 60]) : []
+  const clear = width ? placeLabels([...shown.filter(first).sort((left, right) => Number(tops.has(right.summary.configuration.id)) - Number(tops.has(left.summary.configuration.id)))].map(request), obstacles, bounds, width < 600 ? [12, 22] : [12, 24, 36, 48, 60]) : []
   // A method's top setup is always named, over a line if nothing else is free.
-  const forced = width >= 600 ? placeLabels(shown.filter(point => tops?.has(point.summary.configuration.id) && !clear.some(label => label.id === point.summary.configuration.id)).map(request), [...marks, ...clear.map(label => label.box)], bounds, [12, 24, 36, 48, 60]) : []
-  const leading = [...clear, ...forced]
-  const alone = (point: Plotted) => ordered.every(other => other === point || Math.hypot(sx(other) - sx(point), py(other.y) - py(point.y)) > 24)
-  const placed = width ? [...leading, ...placeLabels(shown.filter(point => !first(point) && alone(point)).map(request), [...obstacles, ...leading.map(label => label.box)], bounds, width < 600 ? [12, 20] : [12, 22, 34, 46])] : []
+  const forced = width ? placeLabels(shown.filter(point => tops.has(point.summary.configuration.id) && !clear.some(label => label.id === point.summary.configuration.id)).map(request), [...marks, ...clear.map(label => label.box)], bounds, [12, 24, 36, 48, 60]) : []
+  const placed = [...clear, ...forced]
   const markedRequest = markedPoint && { ...request(markedPoint), width: textWidth(fullLabel(markedPoint.summary.configuration)) }
-  const lifted = markedPoint && markedRequest && width && !(placed.some(label => label.id === marked) && restingText(markedPoint.summary.configuration) === fullLabel(markedPoint.summary.configuration))
+  const lifted = markedPoint && markedRequest && width && !spotlight
     ? placeLabels([markedRequest], marks, bounds, [12, 24])[0] ?? placeLabels([markedRequest], [], bounds, [12])[0] : undefined
   const labels = lifted ? [lifted, ...placed.filter(label => label.id !== marked && !overlaps(label.box, lifted.box))] : placed
-  const xTicks = ticks(scale, width > 700)
-  const zeros = points.filter(point => point.x === 0).length
+  const xTicks = ticks(scale)
   return <div ref={ref} className="tradeoff">
     {width > 0 && <svg width={width} height={height} role="group" aria-label={`Plot of ${dimensions}. A line joins the setups of each review method.`}>
       <defs><linearGradient id={corner} x1="0" y1="0" x2="1" y2="1">
         <stop offset="0" stopColor="var(--brand-accent)" stopOpacity="0.09" /><stop offset="0.45" stopColor="var(--brand-accent)" stopOpacity="0" />
       </linearGradient></defs>
       <rect x={plot.left} y={plot.top} width={plot.right - plot.left} height={plot.bottom - plot.top} fill={`url(#${corner})`} />
+      {zeroBand > 0 && <rect className="zero-band" x={plot.left} y={plot.top} width={zeroBand} height={plot.bottom - plot.top} rx={6} />}
       <Axes plot={plot} axis={axis} scale={scale} xTicks={xTicks} px={px} py={py} height={height} yTitle={yTitle} scaleNote={width > 480} />
-      {scale.kind !== 'log' && zeros > 2 && width > 480 && <text x={px(0)} y={plot.bottom + 33} className="tick-label zero-count" textAnchor="middle">{setups(zeros)} at 0%</text>}
+      {zeroBand > 0 && <text x={px(0)} y={plot.bottom + 33} className="tick-label zero-count" textAnchor="middle">{setups(zeros)}</text>}
       {lines.map(group => <polyline key={group.key} points={group.points.map(point => `${sx(point)},${py(point.y)}`).join(' ')}
         className={[outside(group.points[0]!) ? 'method-line muted' : setupParts(group.points[0]!.summary.configuration).method === active ? 'method-line active' : 'method-line', group.points[0]!.summary.configuration.experimental ? 'experiment' : ''].join(' ').trim()} style={{ stroke: reviewColor(group.points[0]!.summary.configuration) }} />)}
       {labels.filter(label => label.leader).map(label => {
         const point = points.find(item => item.summary.configuration.id === label.id)
         return point && <line key={`leader-${label.id}`} x1={sx(point)} y1={py(point.y)} x2={label.anchor === 'middle' ? label.x : label.x + (label.anchor === 'start' ? -3 : 3)} y2={label.y} className="leader-line" style={{ stroke: reviewColor(point.summary.configuration) }} />
       })}
-      {markedPoint && <circle cx={sx(markedPoint)} cy={py(markedPoint.y)} r={12} className="mark-ring" style={{ stroke: reviewColor(markedPoint.summary.configuration) }} />}
+      {ordered.filter(point => point !== markedPoint && sameModel(point)).map(point => <circle key={point.summary.configuration.id} cx={sx(point)} cy={py(point.y)} r={8} className="mark-ring peer-ring" />)}
+      {markedPoint && <circle cx={sx(markedPoint)} cy={py(markedPoint.y)} r={9} className="mark-ring" style={{ stroke: reviewColor(markedPoint.summary.configuration) }} />}
       {ordered.map(point => <ChartPoint key={point.summary.configuration.id} point={point} axis={axis} x={sx(point)} y={py(point.y)} muted={outside(point)} onSelect={onSelect} interactions={interactions} />)}
       {labels.map(label => {
         const point = points.find(item => item.summary.configuration.id === label.id)
         return point && <text key={`label-${label.id}`} x={label.x} y={label.y} textAnchor={label.anchor} dominantBaseline="middle"
-          className={label.id === marked ? 'point-label marked' : marked ? 'point-label dimmed' : 'point-label'} style={{ fill: `color-mix(in srgb, ${reviewColor(point.summary.configuration)} 45%, var(--ink))` }}>{labelText(point.summary.configuration)}</text>
+          className={label.id === marked ? 'point-label marked' : marked && !spotlight ? 'point-label dimmed' : 'point-label'} style={{ fill: `color-mix(in srgb, ${reviewColor(point.summary.configuration)} 45%, var(--ink))` }}>{label === lifted ? fullLabel(point.summary.configuration) : restingText(point.summary.configuration)}</text>
       })}
     </svg>}
-    <span className="better-hint" style={{ left: plot.left + 10, top: plot.top + 8 }}><ArrowUpLeft size={13} aria-hidden="true" />{hint}</span>
+    <span className="better-hint" style={{ left: plot.left + zeroBand + 10, top: plot.top + 8 }}><ArrowUpLeft size={13} aria-hidden="true" />{hint}</span>
   </div>
 }
 
@@ -363,7 +394,7 @@ function Axes({ plot, axis, scale, xTicks, px, py, height, compact = false, yTit
     {xTicks.map(tick => <g key={tick}><line x1={px(tick)} x2={px(tick)} y1={plot.top} y2={plot.bottom} className="grid-line" />
       <text x={px(tick)} y={plot.bottom + 17} className="tick-label" textAnchor="middle">{tickLabel(axis, tick)}</text></g>)}
     <text x={14} y={(plot.top + plot.bottom) / 2} className="axis-title" textAnchor="middle" transform={`rotate(-90 14 ${(plot.top + plot.bottom) / 2})`}>{yTitle}</text>
-    <text x={(plot.left + plot.right) / 2} y={height - 8} className="axis-title" textAnchor="middle">{axisLabels[axis]}{scale.kind === 'linear' || !scaleNote ? '' : ` (${scaleNames[scale.kind]})`}</text>
+    <text x={(plot.left + plot.right) / 2} y={height - 8} className="axis-title" textAnchor="middle">{scaleNote ? axisLabels[axis] : shortAxis[axis]}{scale.kind === 'linear' || !scaleNote ? '' : ` (${scaleNames[scale.kind]})`}</text>
   </>
 }
 
@@ -410,7 +441,7 @@ function MethodPanel({ members, context, axis, scale, yTitle, labelText, onSelec
       <span className="panel-meta">{members.length} {members.length === 1 ? 'model' : 'models'}</span></div>
     <div ref={ref} className="panel-plot">{width > 0 && <svg width={width} height={height} role="group" aria-label={`${setupParts(first).method}: ${members.map(point => `${labelText(point.summary.configuration)} ${percent(point.y)}`).join(', ')}`}>
       <Axes plot={plot} axis={axis} scale={scale} xTicks={ticks(scale)} px={px} py={py} height={height} compact yTitle={yTitle} />
-      {context.map(point => <circle key={point.summary.configuration.id} cx={px(point.x)} cy={py(point.y)} r={3.5} className="context-dot" />)}
+      {context.map(point => <circle key={point.summary.configuration.id} cx={px(point.x)} cy={py(point.y)} r={2.5} className="context-dot" />)}
       {labels.filter(label => label.leader).map(label => {
         const point = members.find(item => item.summary.configuration.id === label.id)
         return point && <line key={`leader-${label.id}`} x1={px(point.x)} y1={py(point.y)} x2={label.anchor === 'middle' ? label.x : label.x + (label.anchor === 'start' ? -3 : 3)} y2={label.y} className="leader-line" />
@@ -428,8 +459,8 @@ function PointMark({ configuration, x, y, hollow }: { configuration: Configurati
   const color = reviewColor(configuration)
   const props = { fill: color, className: hollow ? 'point-mark hollow' : 'point-mark', style: { '--mark-color': color } as CSSProperties }
   return configuration.builtin
-    ? <circle cx={x} cy={y} r={6.5} {...props} />
-    : <path d={`M${x},${y - 8}L${x + 8},${y}L${x},${y + 8}L${x - 8},${y}Z`} {...props} />
+    ? <circle cx={x} cy={y} r={4.5} {...props} />
+    : <path transform={`translate(${x} ${y})`} d="M0 -5.5 5.5 0 0 5.5 -5.5 0Z" {...props} />
 }
 
 /** Neighbours closer than `near` points, chained, so each mark belongs to one group. */
@@ -470,7 +501,7 @@ function Models({ points, measure, onSelect, interactions }: { points: Point[]; 
             const cluster = clusters(members, near).find(group => group.includes(point))!
             const offset = (cluster.indexOf(point) - (cluster.length - 1) / 2) * 14
             return <span key={point.summary.configuration.id} className="rank-dot" style={{ left: `${score}%`, marginTop: offset }}>
-              <Mark configuration={point.summary.configuration} size={13} /></span>
+              <Mark configuration={point.summary.configuration} size={9} /></span>
           })}</span>
         <span className="model-entries">{[...members].sort((left, right) => (right.summary.detection ?? -1) - (left.summary.detection ?? -1) || left.summary.configuration.short.localeCompare(right.summary.configuration.short)).map(point => {
           const { configuration } = point.summary
