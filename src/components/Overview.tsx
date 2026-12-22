@@ -153,12 +153,11 @@ export function Overview({ summaries, detection, axis, matching, basis, onSelect
     <div className="measure-grid">
       <section className="measure-card lead-card" data-paired={sideBySide || undefined} data-lead aria-labelledby="measure-lead">
         <header className="measure-head"><div><h3 id="measure-lead">Cost{sideBySide && ` and ${lowerFirst(secondLabel)}`} vs {foundLabels[detection.band]}</h3>
-          <p className="lead-about"><span className="lead-scope">{[`Comparing ${basis.prs} shared PRs`,
-            detection.band === 'all' ? `${basis.known} known problems` : `${basis.problems} of ${basis.known} problems are ${lowerFirst(bandLabels[detection.band])}`,
-            basis.awaiting > 0 && `${basis.awaiting} pending candidate${basis.awaiting === 1 ? '' : 's'}`, estimatorLabels[detection.estimator]].filter(Boolean).join(' · ')}</span></p></div>{sideBySide && comparison}</header>
+          <p className="lead-about"><span className="lead-scope">{basis.prs} shared PR{basis.prs !== 1 && 's'} · {basis.problems} {detection.band === 'all' ? 'known' : lowerFirst(bandLabels[detection.band])} problem{basis.problems !== 1 && 's'}{detection.estimator === 'equalProblem' ? ' weighted equally' : ' · PRs weighted equally'}</span></p></div>{sideBySide && comparison}</header>
         <Chart key={grouping} grouping={grouping} sharedKey={wide === false || sideBySide} summaries={summaries} detection={detection} matching={matching} axis="cost" beside={second} paired={sideBySide} view="tradeoff"
           comparison={!sideBySide && <header className="comparison-head"><h3>{secondLabel} vs {foundLabels[detection.band]}</h3>{comparison}</header>} height={phone ? 374 : sideBySide ? 380 : 480} onSelect={onSelect} linked={{ id: active, point: setFocus, pin }}
           guide={<><GuideItem label="Terms"><KeyTerms terms={['Review setup', 'Known problem', 'Impact band', 'Problems or PRs weighted equally', 'Refuted or unproven', 'Admitted review']} /></GuideItem>
+            <GuideItem label="Comparison">{basis.known} known problems across the shared PRs.{basis.awaiting > 0 && ` ${basis.awaiting} pending candidate${basis.awaiting === 1 ? '' : 's'}.`}</GuideItem>
             {weight(detection, basis) && <GuideItem label="Weight">{weight(detection, basis)}</GuideItem>}
             <GuideItem label="Charts below">Each ranks the setups by one measure, on its own scale; a setup without a value comes last. No single number ranks the setups. Select a setup to open its evidence.</GuideItem></>} />
       </section>
