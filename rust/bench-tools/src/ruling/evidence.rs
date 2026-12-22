@@ -107,12 +107,7 @@ pub(crate) fn requirements(record: &Value, grader_refuted: bool) -> Result<(), S
         let outcome = field(answer, "outcome").and_then(Value::as_str);
         if matches!(outcome, Some("duplicate" | "same-family")) {
             let name = text(answer, "same_fault_as")?;
-            if !pairs
-                .iter()
-                .any(|pair| field(pair, "other_finding").and_then(Value::as_str) == Some(name))
-            {
-                return Err(format!("missing comparison with {name}"));
-            }
+            require_target(pairs, name)?;
         }
         if outcome == Some("refuted")
             && field(answer, "by").and_then(Value::as_str) == Some("recommender")
@@ -128,6 +123,17 @@ pub(crate) fn requirements(record: &Value, grader_refuted: bool) -> Result<(), S
         return Err("missing refutation evidence".into());
     }
     Ok(())
+}
+
+fn require_target(pairs: &[Value], family: &str) -> Result<(), String> {
+    if pairs
+        .iter()
+        .any(|pair| field(pair, "other_finding").and_then(Value::as_str) == Some(family))
+    {
+        Ok(())
+    } else {
+        Err(format!("missing comparison with {family}"))
+    }
 }
 
 fn contradiction(record: &Value) -> Result<(), String> {
@@ -157,27 +163,12 @@ fn audit_requirements(record: &Value, row: &Value, subject: &str) -> Result<(), 
             Err(format!("missing comparison of {claim} with {family}"))
         }
     };
-    let mut refuted = false;
     for party in ["first", "second"] {
         let answer = field(row, party).ok_or_else(|| format!("missing {party} grader"))?;
         if kind == "claim" {
             if let Some(families) = field(answer, "says_what").and_then(Value::as_object) {
                 for (family, _) in families.iter() {
                     require_pair(subject, family)?;
-                }
-            }
-            if text(answer, "result")? == "refuted" {
-                refuted = true;
-                if party == "first"
-                    && field(record, "answers")
-                        .and_then(Value::as_array)
-                        .is_some_and(|a| {
-                            a.iter().any(|v| {
-                                field(v, "outcome").and_then(Value::as_str) == Some("first-correct")
-                            })
-                        })
-                {
-                    contradiction(record)?;
                 }
             }
         } else if matches!(kind, "family-review" | "pre-existing-review") {
@@ -189,7 +180,26 @@ fn audit_requirements(record: &Value, row: &Value, subject: &str) -> Result<(), 
             }
         }
     }
-    requirements(record, refuted)
+    if kind == "claim" {
+        let result = |party| text(field(row, party).ok_or("missing grader")?, "result");
+        return grader_refutation(record, result("first")?, result("second")?);
+    }
+    Ok(())
+}
+
+fn grader_refutation(record: &Value, first: &str, second: &str) -> Result<(), String> {
+    if first == "refuted"
+        && field(record, "answers")
+            .and_then(Value::as_array)
+            .is_some_and(|answers| {
+                answers
+                    .iter()
+                    .any(|v| field(v, "outcome").and_then(Value::as_str) == Some("first-correct"))
+            })
+    {
+        contradiction(record)?;
+    }
+    requirements(record, first == "refuted" || second == "refuted")
 }
 
 pub(crate) fn check_requirements(repo: &Repo, record: &Value) -> Result<(), String> {
@@ -203,11 +213,22 @@ pub(crate) fn check_requirements(repo: &Repo, record: &Value) -> Result<(), Stri
         && let Some(group) = field(record, "group")
     {
         let entries = super::dossier::entries(repo, &repo.path(path).map_err(|e| e.describe())?);
-        if entries.items.iter().any(|e| {
-            field(e, "group").is_some_and(|g| g.py_eq(group))
-                && field(e, "recommendation").and_then(Value::as_str) == Some("refuted")
-        }) {
-            contradiction(record)?;
+        for entry in entries
+            .items
+            .iter()
+            .filter(|entry| field(entry, "group").is_some_and(|g| g.py_eq(group)))
+        {
+            match field(entry, "recommendation").and_then(Value::as_str) {
+                Some("refuted") => contradiction(record)?,
+                Some("duplicate") => {
+                    let pairs = field(record, "decision_evidence")
+                        .and_then(|e| field(e, "comparisons"))
+                        .and_then(Value::as_array)
+                        .unwrap_or_default();
+                    require_target(pairs, text(entry, "family_id")?)?;
+                }
+                _ => {}
+            }
         }
     }
     if field(record, "decision_type").and_then(Value::as_str) != Some("reconciliation") {
@@ -229,7 +250,31 @@ pub(crate) fn check_requirements(repo: &Repo, record: &Value) -> Result<(), Stri
             })
             .ok_or_else(|| format!("missing reconciliation unit {id}"))
     }
-    let row = unit(&doc, id)?;
+    let row = match unit(&doc, id) {
+        Ok(row) => row,
+        Err(missing) => {
+            let row = field(record, "ruling")
+                .and_then(Value::as_str)
+                .and_then(|name| name.strip_prefix("reconciliation-"))
+                .and_then(|index| index.parse::<usize>().ok())
+                .and_then(|index| field(&doc, "units")?.as_array()?.get(index))
+                .ok_or(missing)?;
+            let suffix = format!("/{}#{}", text(row, "attempt")?, text(row, "subject")?);
+            if field(row, "id").is_some()
+                || !matches!(field(row, "canonical"), Some(Value::Bool(false)))
+                || !id.ends_with(&suffix)
+            {
+                return Err(format!("wrong supplemental reconciliation unit {id}"));
+            }
+            let first = text(row, "first")?;
+            let second = text(row, "second")?;
+            return if text(row, "unit")? == "claim" {
+                grader_refutation(record, first, second)
+            } else {
+                Ok(())
+            };
+        }
+    };
     if text(row, "unit")? == "control-review" {
         return Ok(());
     }
@@ -488,6 +533,60 @@ mod tests {
                 r#"{{"decision_type":"reconciliation","filing":{{"comparison":{compared},"unit":"{unit}"}},"answers":[],"decision_evidence":{{"comparisons":[{comparison}]}}}}"#
             ));
             assert_eq!(check_requirements(&repo, &record).is_ok(), valid, "{name}");
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn dossier_duplicate_requires_its_own_target() {
+        use std::fs;
+        let dir = std::env::temp_dir().join(crate::clean_context::uuid4().unwrap());
+        fs::create_dir(&dir).unwrap();
+        fs::write(dir.join("summary.json"), r#"[{"kind":"candidate","group":"N1","recommendation":"duplicate","family_id":"GT-1"}]"#).unwrap();
+        let repo = Repo::new(dir.as_os_str().as_encoded_bytes());
+        for (fields, valid) in [
+            (r#""no_pair":"Unproven.""#.to_owned(), false),
+            (format!(r#""comparisons":[{}]"#, pair("GT-2")), false),
+            (format!(r#""comparisons":[{}]"#, pair("GT-1")), true),
+        ] {
+            let record = json(&format!(
+                r#"{{"decision_type":"candidate","group":"N1","dossier":".","answers":[{{"outcome":"unproven"}}],"decision_evidence":{{{fields}}}}}"#
+            ));
+            assert_eq!(check_requirements(&repo, &record).is_ok(), valid);
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn supplemental_claim_uses_the_bound_row_and_scalar_outcomes() {
+        use std::fs;
+        let dir = std::env::temp_dir().join(crate::clean_context::uuid4().unwrap());
+        fs::create_dir(&dir).unwrap();
+        let doc = r#"{"units":[{"attempt":"att-1","subject":"c1","unit":"claim","canonical":false,"first":"unproven","second":"refuted"}]}"#;
+        fs::write(dir.join("comparison.json"), doc).unwrap();
+        let digest = crate::sha256::hex_digest(doc.as_bytes());
+        let repo = Repo::new(dir.as_os_str().as_encoded_bytes());
+        let check = |index, id, extra| {
+            check_requirements(
+                &repo,
+                &json(&format!(
+                    r#"{{"decision_type":"reconciliation","ruling":"reconciliation-{index:05}","filing":{{"unit":"{id}","comparison":{{"path":"comparison.json","sha256":"{digest}"}}}},"decision_evidence":{{"no_pair":"One claim."{extra}}}}}"#
+                )),
+            )
+        };
+        let evidence = r#","refutation":{"unknown":"No log"}"#;
+        assert!(
+            check(0, "run/att-1#c1", "")
+                .unwrap_err()
+                .contains("missing refutation")
+        );
+        assert!(check(0, "run/att-1#c1", evidence).is_ok());
+        for (index, id) in [
+            (0, "run/att-2#c1"),
+            (0, "run/att-1#c2"),
+            (1, "run/att-1#c1"),
+        ] {
+            assert!(check(index, id, evidence).is_err());
         }
         fs::remove_dir_all(dir).unwrap();
     }

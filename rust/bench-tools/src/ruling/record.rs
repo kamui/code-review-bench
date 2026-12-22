@@ -748,16 +748,19 @@ pub fn faults(repo: &Repo, record: &Value, path: &PyPath) -> Py<Vec<String>> {
     Ok(found)
 }
 
-pub(crate) fn evidence_faults(repo: &Repo, record: &Value, path: &PyPath) -> Py<Vec<String>> {
+pub(crate) fn requires_decision_evidence(repo: &Repo, path: &PyPath) -> bool {
     let sheet =
         repo.load(&PyPath::new(super::summary::parent_bytes(path.as_bytes())).join(b"round.json"));
-    let legacy = sheet
+    !sheet
         .as_ref()
         .ok()
         .and_then(|s| super::evidence::field(s, "opened"))
         .and_then(Value::as_str)
-        .is_some_and(|date| pyvalue::is_date(date) && date < "2026-12-22");
-    if !legacy || has(record, "decision_evidence")? {
+        .is_some_and(|date| pyvalue::is_date(date) && date < "2026-12-22")
+}
+
+pub(crate) fn evidence_faults(repo: &Repo, record: &Value, path: &PyPath) -> Py<Vec<String>> {
+    if requires_decision_evidence(repo, path) || has(record, "decision_evidence")? {
         super::evidence::faults(repo, record)
     } else {
         Ok(Vec::new())

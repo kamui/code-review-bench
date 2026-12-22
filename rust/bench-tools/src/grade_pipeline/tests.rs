@@ -9,6 +9,10 @@ fn json(raw: &str) -> Value {
     crate::pyjson::loads(raw, crate::pyjson::Duplicates::Refuse).unwrap()
 }
 fn fixture() -> R<Value> {
+    fixture_opened("2026-12-12")
+}
+
+fn fixture_opened(opened: &str) -> R<Value> {
     save(
         Path::new("docs/decision-evidence.md"),
         "evidence instructions",
@@ -169,7 +173,7 @@ echo '{"spentUpperUsd":0.25,"complete":true,"result":'"$result"'}'"#,
     )?;
     save(
         Path::new("docs/research/fixture/rulings/round.json"),
-        r#"{"opened":"2026-12-12"}"#,
+        &indented(&obj([("opened", s(opened))])),
     )?;
     Ok(auth)
 }
@@ -228,7 +232,7 @@ fn unattended_pipeline() -> R<()> {
     if !isolated("unattended_pipeline")? {
         return Ok(());
     }
-    let auth = fixture()?;
+    let auth = fixture_opened("2026-12-22")?;
     let dir = PathBuf::from(".local/test");
     let authorization = PathBuf::from("approved.json");
     save(&authorization, &indented(&auth))?;
@@ -1122,7 +1126,7 @@ fn resume_with_evidence_for_a_blind_duplicate() -> R<()> {
     if !isolated("resume_with_evidence_for_a_blind_duplicate")? {
         return Ok(());
     }
-    let mut auth = fixture()?;
+    let mut auth = fixture_opened("2026-12-22")?;
     script(
         "adapter",
         r#"case "$1" in
@@ -1182,6 +1186,74 @@ echo '{"complete":true,"spentUpperUsd":0.25,"result":'"$reply"'}'"#,
         read(&checked(Path::new("."), owner_case)?)?.contains("Compare Dropped retry with GT-1")
     );
     assert_eq!(text(&list(&before, "answers")?[1], "outcome")?, "duplicate");
+    assert_eq!(Usd::of(field(&pipeline.state, "spentUpperUsd")?)?, Usd::ONE);
+    Ok(())
+}
+
+#[test]
+fn pre_cutover_round_reuses_saved_requests_and_receipts() -> R<()> {
+    if !isolated("pre_cutover_round_reuses_saved_requests_and_receipts")? {
+        return Ok(());
+    }
+    let auth = fixture_opened("2026-12-21")?;
+    let mut pipeline = Pipeline {
+        dir: ".local/test".into(),
+        executable: io(Path::new("tools").canonicalize())?,
+        auth,
+        state: json(r#"{"spentUpperUsd":0,"batches":0}"#),
+    };
+    for role in ["research", "recommender", "inspector", "assessor"] {
+        let folder = pipeline.dir.join("sessions/retry").join(role);
+        let request = folder.join("request.txt");
+        let (input, result) = if role == "research" {
+            (
+                indented(&json(
+                    r#"{"target":"task","decision_type":"candidate","facts":"Dropped update"}"#,
+                )),
+                json(
+                    r#"{"case":"Dropped update","summary":{"kind":"candidate","group":"N1","recommendation":"unproven"},"dossier":"Read the counter."}"#,
+                ),
+            )
+        } else {
+            (
+                "instructions\n\ninstructions\n\nearlier rulings\n\n\nDropped update".into(),
+                json(r#"{"outcome":"unproven"}"#),
+            )
+        };
+        save(&request, &input)?;
+        let party = field(field(&pipeline.auth, "parties")?, role)?;
+        save(
+            &folder.join("reservation.json"),
+            &indented(&obj([
+                ("request", pin(&request)?),
+                ("party", party.clone()),
+            ])),
+        )?;
+        save(
+            &folder.join("response.json"),
+            &indented(&obj([
+                ("result", result),
+                ("complete", Value::Bool(true)),
+                ("spentUpperUsd", json("0.25")),
+            ])),
+        )?;
+    }
+    let before = pipeline.prepare_case(
+        adjudicate::Case {
+            name: "retry".into(),
+            kind: "candidate",
+            target: "task",
+            facts: s("Dropped update"),
+            filing: obj([("subject", s("retry"))]),
+        },
+        &BTreeSet::new(),
+    )?;
+    let record = read_json(&before)?;
+    assert!(optional(&record, "decision_evidence").is_none());
+    assert_eq!(
+        read(&checked(Path::new("."), field(&record, "case")?)?)?,
+        "Dropped update"
+    );
     assert_eq!(Usd::of(field(&pipeline.state, "spentUpperUsd")?)?, Usd::ONE);
     Ok(())
 }
