@@ -155,4 +155,23 @@ The claim requires that no call can reach the guard with a cancelled context, fr
 | --- | --- | --- | --- |
 | 15 · gRPC guard called unreachable | 41 | A | Keep refuted. The hedged claim in the other review stays a suggestion. |
 
-Thirty-two of the 34 disputed judgments have owner decisions. One is a confirmed first-grader error. The comparison and the grades remain frozen.
+## Question 16 · A wrapper function named _rg
+
+The question text has SHA-256 `5158c245b5b2d58336e4d99c30c0b4fee422d1d9b346c0a01827b40be8e1bef9`. The findings compared were the failure this claim states and GT-n4 and GT-n5.
+
+- Causal identity. Yes. All three rest on the guard's test of the first function-stack entry against `_rg`.
+- Invariant identity. Partial. The stated failure and GT-n4 share the requirement that sourcing outside completion registers the completion, and for a wrapper function it holds. GT-n5 requires the first Tab to complete.
+- Independent fixability. No. A guard that detects a real completion call fixes GT-n4 and GT-n5. The wrapper failure does not occur.
+- What checked fact rules out this exact claim in the situation the reviewer describes? The claim requires that a function named `_rg` sourcing the script outside completion leaves `_rg` in the first function-stack entry. A run with zsh 5.9 showed the script's path there and the registration branch taken, by path and through process substitution. So `_rg` cannot be invoked in that situation. The same run reproduced GT-n4 for a file sourced by its bare name, a situation the reviewer does not name.
+
+The owner asked for the refutation question again, because the first showing answered it under another heading.
+
+### Owner answer
+
+> keep refuted, next question
+
+| Question | Comparison indices | Choice | Judgment |
+| --- | --- | --- | --- |
+| 16 · ripgrep wrapper function named _rg | 82 | A | Keep refuted. |
+
+Thirty-three of the 34 disputed judgments have owner decisions. One is a confirmed first-grader error. The comparison and the grades remain frozen.
