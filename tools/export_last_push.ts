@@ -22,16 +22,29 @@ export function destination(path: string) {
   return null
 }
 
+// Both editions pin some decision records at one validation path with different bytes.
+// The edition's receipts name its own copy, so that copy wins in the isolated view.
+export function overlay(paths: string[]) {
+  const sources = new Map<string, string>()
+  for (const path of paths) {
+    const relative = destination(path)
+    if (!relative) continue
+    const held = sources.get(relative)
+    if (held !== undefined && held.startsWith(edition) === path.startsWith(edition)) {
+      throw new Error(`${held} and ${path} both map to ${relative}`)
+    }
+    if (held === undefined || path.startsWith(edition)) sources.set(relative, path)
+  }
+  return sources
+}
+
 function prepare(root: string) {
   const runs = registry.sources.map(source => 'bench/' + source.run)
   const files = execFileSync('git', ['ls-files', '-z', '--', 'docs', 'bench', ':(exclude)bench/runs/**',
     ':(exclude)bench/regrading/**', ':(exclude)bench/grading/current/**'], { encoding: 'utf8', maxBuffer: 16 << 20 })
   const reviews = execFileSync('git', ['ls-files', '-z', '--', ...new Set(runs)], { encoding: 'utf8', maxBuffer: 16 << 20 })
   const directories = new Set<string>()
-  for (const path of (files + reviews).split('\0')) {
-    if (!path) continue
-    const relative = destination(path)
-    if (!relative) continue
+  for (const [relative, path] of overlay((files + reviews).split('\0').filter(Boolean))) {
     if (!lstatSync(path).isFile()) throw new Error(`Expected a regular file at ${path}`)
     const target = join(root, relative)
     const parent = dirname(target)
