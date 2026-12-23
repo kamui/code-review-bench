@@ -120,14 +120,15 @@ export function peerLabel(configurations: Configuration[]): string | null {
   return values.size ? `Cross-model peer ${Array.from(values).join(', ')}` : null
 }
 
+export const plural = (count: number, word: string): string => `${count} ${word}${count === 1 ? '' : 's'}`
 export const percent = (value: number | null, digits = 1): string => value === null ? '—' : `${value.toFixed(digits)}%`
 export const money = (value: number | null): string => {
   if (value === null) return '—'
   const amount = value > 0 && Number(value.toPrecision(2)) < 1 ? value.toPrecision(2) : value.toFixed(2)
   return `$${amount}`
 }
-export const compact = (value: number | null): string => value === null ? '—'
-  : new Intl.NumberFormat('en-US', { notation: 'compact', maximumFractionDigits: 1 }).format(value)
+export const compact = (value: number | null): string => value === null ? '—' : value < 999.5 ? String(Math.round(value))
+  : new Intl.NumberFormat('en-US', { notation: 'compact', minimumFractionDigits: 1, maximumFractionDigits: 1 }).format(value)
 
 export const duration = (seconds: number): string => seconds < 60 ? `${Math.round(seconds)} s` : `${(seconds / 60).toFixed(1)} min`
 const unitScale: Record<string, number> = { K: 1e3, M: 1e6, s: 1, min: 60 }

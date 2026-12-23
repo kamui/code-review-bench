@@ -186,14 +186,16 @@ export function StickyTable({ children, className }: { children: ReactNode; clas
   return <div ref={ref} className={className} data-fits={fits || undefined}>{children}</div>
 }
 
-export function DataTable<Row>({ label, rows: given, columns, rowKey, minWidth, empty = 'No selected setup.', foldShared = true, tint }: {
-  label: string; rows: Row[]; columns: Column<Row>[]; rowKey: (row: Row) => string; minWidth: number; empty?: string; foldShared?: boolean; tint?: (row: Row) => string
+export function DataTable<Row>({ label, rows: given, columns, rowKey, minWidth, empty = 'No selected setup.', foldShared = true, sortedBy, tint }: {
+  label: string; rows: Row[]; columns: Column<Row>[]; rowKey: (row: Row) => string; minWidth: number; empty?: string; foldShared?: boolean; sortedBy?: string; tint?: (row: Row) => string
 }) {
-  const [sort, setSort] = useState<{ label: string; direction: 'ascending' | 'descending' } | null>(null)
+  const [chosen, setSort] = useState<{ label: string; direction: 'ascending' | 'descending' } | null>(null)
+  // The rows can arrive already ordered by one column, which its heading then shows.
+  const sort = chosen ?? (sortedBy ? { label: sortedBy, direction: 'descending' as const } : null)
   const sorted = columns.find(item => item.label === sort?.label)
-  const rows = !sort || !sorted ? given : given.map(row => ({ row, order: cellOrder(sorted.value(row)) })).sort((left, right) => {
+  const rows = !chosen || !sorted ? given : given.map(row => ({ row, order: cellOrder(sorted.value(row)) })).sort((left, right) => {
     if (left.order === null || right.order === null) return Number(left.order === null) - Number(right.order === null)
-    return (left.order - right.order) * (sort.direction === 'ascending' ? 1 : -1)
+    return (left.order - right.order) * (chosen.direction === 'ascending' ? 1 : -1)
   }).map(({ row }) => row)
   const cells = rows.map(row => columns.map(column => column.value(row)))
   const notes = notesFor(cells.flat())

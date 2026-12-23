@@ -106,8 +106,9 @@ export function EmptySelection({ onRestore }: { onRestore?: () => void }) {
   </div>
 }
 
-export function Chart({ chosen = [], onPick, onCompare, highlight = null, publishedCount, onRestore, summaries, detection, matching, axis, beside, view, onSelect, guide, height, linked, comparison, paired, grouping = 'model', sharedKey = paired }: {
+export function Chart({ chosen = [], onPick, onCompare, onShowAll, highlight = null, publishedCount, onRestore, summaries, detection, matching, axis, beside, view, onSelect, guide, height, linked, comparison, paired, grouping = 'model', sharedKey = paired }: {
   chosen?: Configuration[]; onPick?: (ids: string[]) => void
+  onShowAll?: () => void
   onCompare?: (first?: string, second?: string) => void
   highlight?: Highlight | null; publishedCount?: number; grouping?: Grouping; sharedKey?: boolean; onRestore?: () => void
   summaries: Summary[]; detection: DetectionView; matching: { included: number; excluded: number }; axis: Axis; beside?: Axis; view: ChartView; onSelect: (id: string) => void
@@ -130,8 +131,12 @@ export function Chart({ chosen = [], onPick, onCompare, highlight = null, publis
   }))
   const measured = points.flatMap(point => point.metric === null ? [] : [{ ...point, x: point.metric, y: point.summary.detection ?? 0 }])
   const exact = measured.filter(point => !point.bounded)
-  const frontier = new Set(paretoFrontier(exact).map(point => point.summary.configuration.id))
-  const undecided = new Set(measured.filter(point => point.bounded && paretoFrontier([...exact, point]).includes(point)).map(point => point.summary.configuration.id))
+  // A setup known only by its minimum could cost less than an exact one and find more, so it leaves that setup's place open.
+  const rivals = new Map(paretoFrontier(exact).map(point => [point.summary.configuration.id, measured.filter(other => other.bounded
+    && other.x <= point.x && other.y >= point.y && (other.x < point.x || other.y > point.y))]))
+  const frontier = new Set([...rivals].filter(([, others]) => !others.length).map(([id]) => id))
+  const undecided = new Set([...[...rivals].filter(([, others]) => others.length).map(([id]) => id),
+    ...measured.filter(point => point.bounded && paretoFrontier([...exact, point]).includes(point)).map(point => point.summary.configuration.id)])
   const scale = scaleFor(axis, measured.map(point => point.x))
   const withheld = reasonCounts(summaries.map(summary => summary.reasons.detection))
   const hoveredPoint = points.find(point => point.summary.configuration.id === hovered?.id)
@@ -148,7 +153,9 @@ export function Chart({ chosen = [], onPick, onCompare, highlight = null, publis
   })
   const unplotted = points.filter(point => point.metric === null)
   const tops = new Map<string, (typeof measured)[number]>()
-  for (const point of [...measured].sort((left, right) => right.y - left.y)) {
+  // Setups that find the same share are listed by the one that costs least.
+  const costOf = (point: Point) => metricOf(point.summary, 'cost') ?? Infinity
+  for (const point of [...measured].sort((left, right) => right.y - left.y || costOf(left) - costOf(right) || 0)) {
     const group = groupOf(point)
     if (!tops.has(group)) tops.set(group, point)
   }
@@ -280,7 +287,7 @@ export function Chart({ chosen = [], onPick, onCompare, highlight = null, publis
       {valuesFor(point).map(({ on, text, reason, bounded }) => <span key={on} className="key-value" title={reason}>{bounded && <span className="minimum">{minimum('')}</span>}{text}</span>)}
     </>
     const groupLabel = <>{groupCount}{total && ` of ${total}`} {grouping}{(total ?? groupCount) !== 1 && 's'}{tops.size > groupCount ? ` · ${tops.size} editions` : ' plotted'}</>
-    const rowGuide = `Values are for each ${grouping}’s highest-detection setup.`
+    const rowGuide = <>Values are for each {grouping}’s highest-detection setup.{onShowAll && measured.length > tops.size && <> <button type="button" className="text-button key-all" onClick={onShowAll}>All {summaries.length} setups</button></>}</>
     const affected = 'This is the share of admitted reviews with at least one refuted or unproven claim. Unproven does not mean false.'
     const costKey = axes.includes('cost')
     const costDetails = costKey && !sharedKey
@@ -398,11 +405,11 @@ export function Chart({ chosen = [], onPick, onCompare, highlight = null, publis
         : <div className="twin">{panels.map((panel, index) => <div className="scatter-panel" key={panel.on} data-highlight={panel.on === 'cost' && highlight || undefined}>
           {index === 1 && comparison}
           <div className="chart-comparison">
-            <Scatter pick={onPick && canCompare ? { label: nextPick, add: addPick } : undefined} emphasis={panel.on === 'cost' && highlight ? { kind: highlight, ids: costLabels } : undefined} letters={highlight ? undefined : letters} paired={paired} grouping={grouping} points={panel.points} dimensions={`${lowerFirst(measure)} against ${lowerFirst(axisLabels[panel.on])}`}
+            <Scatter pick={onPick && canCompare ? { label: nextPick, add: addPick } : undefined} emphasis={panel.on === 'cost' && highlight ? { kind: highlight, ids: costLabels, open: undecided } : undefined} letters={highlight ? undefined : letters} paired={paired} grouping={grouping} points={panel.points} dimensions={`${lowerFirst(measure)} against ${lowerFirst(axisLabels[panel.on])}`}
               onClearGroup={pinned && !(highlight && panel.on === 'cost') ? () => setPinnedGroup(null) : undefined}
               found={measure} axis={panel.on} scale={panel.scale} spotlight={panel.on === 'cost' && highlight ? null : pinned ?? previewGroup} marked={hovered?.id ?? linked?.id ?? null} labelIds={panel.on === 'cost' ? costLabels : topIds} onSelect={pinAndSelect} interactions={interactions} height={height} />
             {panel.on === 'cost' && highlight && emphasized.length > 0
-              ? <HighlightedSetups kind={highlight} points={emphasized} grouping={grouping} onFocus={linked?.point} onSelect={pinAndSelect} />
+              ? <HighlightedSetups kind={highlight} open={undecided} rivals={rivals} points={emphasized} grouping={grouping} onFocus={linked?.point} onSelect={pinAndSelect} />
               : !sharedKey && keyFor(panel.on === 'cost' ? ['cost', 'doubt'] : [panel.on])}
             {index === 0 && phoneKey && !highlight && tops.size > 0 && <div className="key-jump">
               {pinnedSetup ? <button type="button" className="filter-chip" aria-label={`Clear ${pinnedName} highlight`} onClick={() => setPinnedGroup(null)}>
@@ -448,7 +455,7 @@ export function Chart({ chosen = [], onPick, onCompare, highlight = null, publis
     {points.length > 0 && view === 'setups' && <ul className="chart-keys" aria-label="Chart key">
       <li><span className="whisker-key" aria-hidden="true" />Range with any one PR left out</li>
       {frontier.size > 0 && <li><span className="frontier-tag">{frontierWords[axis]}</span>No other setup finds more at a lower {lowerFirst(axisLabels[axis])}</li>}
-      {undecided.size > 0 && <li><span className="frontier-tag unknown">{frontierWords[axis]}</span>Its {lowerFirst(axisLabels[axis])} is a lower bound that no other setup beats</li>}
+      {undecided.size > 0 && <li><span className="frontier-tag unknown">{frontierWords[axis]}</span>Depends on a {lowerFirst(axisLabels[axis])} known only as a minimum</li>}
       {bounded && <li>Min means actual {axis === 'cost' ? 'cost' : 'token use'} may be higher.</li>}
     </ul>}
     {points.length > 0 && <ChartGuide title={guide ? 'How to read these charts' : undefined}><div className="plot-caption">
@@ -486,8 +493,8 @@ const Marked = ({ text }: { text: string }) => isMinimum(text) ? <><span classNa
 const noted = (summary: Summary) => summary.detectionNote ? ` (${summary.detectionNote.replace(/\.$/, '')})` : ''
 const Score = ({ summary }: { summary: Summary }) => <span className={summary.detectionNote ? 'annotated' : undefined}>{percent(summary.detection)}</span>
 
-function HighlightedSetups({ kind, points, grouping, onFocus, onSelect }: {
-  kind: Highlight; points: Plotted[]; grouping: Grouping; onFocus?: (id: string | null) => void; onSelect: (id: string) => void
+function HighlightedSetups({ kind, open, rivals, points, grouping, onFocus, onSelect }: {
+  kind: Highlight; open: Set<string>; rivals: Map<string, Plotted[]>; points: Plotted[]; grouping: Grouping; onFocus?: (id: string | null) => void; onSelect: (id: string) => void
 }) {
   return <aside className="minimum-costs" aria-label={kind === 'minimums' ? 'Setups with minimum costs' : 'Setups where nothing cheaper finds more'}>
     <strong className="highlight-title">{kind === 'minimums' ? 'Minimum costs' : 'Nothing cheaper finds more'}</strong>
@@ -500,17 +507,20 @@ function HighlightedSetups({ kind, points, grouping, onFocus, onSelect }: {
       const focus = () => onFocus?.(configuration.id)
       const clear = () => onFocus?.(null)
       const price = formatMetric('cost', x, starred)
+      const others = kind === 'frontier' ? rivals.get(configuration.id) ?? [] : []
+      const doubt = kind === 'minimums' ? summary.card.cost.perTrial.kind === 'atLeast' && `Full usage on ${summary.card.cost.measuredAttempts} of ${summary.card.cost.attempts} attempts`
+        : others.length === 1 ? `Only if ${compactSetupLabel(others[0]!.summary.configuration)} costs over ${price}` : others.length > 1 && `Only if ${others.length} Min setups cost over ${price}`
       return <button type="button" className="minimum-row" key={configuration.id}
-        aria-description={`${setupLabel(configuration)}, ${percent(summary.detection)} found${noted(summary)}, ${bounded ? 'at least ' : ''}${price} per trial. Inspect evidence`}
+        aria-description={`${setupLabel(configuration)}, ${percent(summary.detection)} found${noted(summary)}, ${bounded ? 'at least ' : ''}${price} per trial. ${doubt ? doubt.replace(/\.?$/, '. ') : ''}Inspect evidence`}
         onMouseEnter={focus} onMouseLeave={clear} onFocus={focus} onBlur={clear} onClick={() => onSelect(configuration.id)}>
         <span><Mark configuration={configuration} color={seriesColor(configuration, grouping)} />
-          <span>{byModel ? model : name}<span className="minimum-detail">{byModel ? name : model}{effort && ` · ${effort}`}</span></span>
+          <span>{byModel ? model : name}<span className="minimum-detail">{byModel ? name : model}{effort && ` · ${effort}`}</span>{doubt && <span className="minimum-detail">{doubt}</span>}</span>
         </span>
         <Score summary={summary} /><span>{kind === 'frontier' && bounded ? <Marked text={minimum(price)} /> : price}</span><ChevronRight size={14} aria-hidden="true" />
       </button>
     })}
     <p>{kind === 'minimums' ? 'Partial usage records give a minimum cost per trial. Actual costs may be higher.'
-      : <>Each found more problems than every cheaper setup.{points.some(point => point.bounded) && ' A dashed ring rests on a minimum cost, so the actual cost may be higher.'} This looks only at cost and detection, not wrong claims or time.</>}</p>
+      : <>{open.size ? 'A solid ring marks a setup that found more problems than every cheaper one. A dashed ring depends on a cost known only as a minimum.' : 'Each found more problems than every cheaper setup.'} This looks only at cost and detection, not wrong claims or time.</>}</p>
   </aside>
 }
 
@@ -554,7 +564,7 @@ function SetupRows({ grouping, points, measure, axis, scale, frontier, undecided
           <span className="rank-name"><Mark configuration={configuration} color={color} />
             <span><strong>{method}</strong><span className="rank-model"><VendorMark configuration={configuration} />{model}{effort && ` · ${effort}`}
               {frontier.has(configuration.id) ? <span className="frontier-tag" title={`No other setup finds more at a lower ${lowerFirst(axisLabels[axis])}`}>{frontierWords[axis]}</span>
-                : undecided.has(configuration.id) && <span className="frontier-tag unknown" title={`Its ${lowerFirst(axisLabels[axis])} is a lower bound that no other setup beats`}>{frontierWords[axis]}</span>}</span></span></span>
+                : undecided.has(configuration.id) && <span className="frontier-tag unknown" title={`Depends on a ${lowerFirst(axisLabels[axis])} known only as a minimum`}>{frontierWords[axis]}</span>}</span></span></span>
           <span className="rank-cell"><span className="rank-value"><Score summary={summary} /></span>
             <span className="rank-track">{scoreTicks.map(tick => <span key={tick} className="rank-grid" style={{ left: `${tick}%` }} />)}
               {range && <span className="rank-whisker" style={{ left: `${range.low}%`, width: `${range.high - range.low}%` }} />}
@@ -606,7 +616,7 @@ const pointRadius = 4.5
 type Plotted = Point & { x: number; y: number }
 
 function Scatter({ emphasis, pick, letters, paired, onClearGroup, grouping, points, found, dimensions, axis, scale, spotlight, marked, labelIds, onSelect, interactions, height = 400 }: {
-  emphasis?: { kind: Highlight; ids: Set<string> }; pick?: { label: string; add: (id: string) => void }; letters?: Map<string, string>; paired?: boolean; onClearGroup?: () => void; grouping: Grouping; found: string; dimensions: string; points: Plotted[]; axis: Axis; scale: Scale; spotlight: string | null; marked: string | null; labelIds: Set<string>; onSelect: (id: string) => void; interactions: Interactions; height?: number
+  emphasis?: { kind: Highlight; ids: Set<string>; open?: Set<string> }; pick?: { label: string; add: (id: string) => void }; letters?: Map<string, string>; paired?: boolean; onClearGroup?: () => void; grouping: Grouping; found: string; dimensions: string; points: Plotted[]; axis: Axis; scale: Scale; spotlight: string | null; marked: string | null; labelIds: Set<string>; onSelect: (id: string) => void; interactions: Interactions; height?: number
 }) {
   const { ref, width } = useElementSize()
   const corner = useId()
@@ -718,7 +728,7 @@ function Scatter({ emphasis, pick, letters, paired, onClearGroup, grouping, poin
     ? placeLabels([markedRequest], marks, bounds, distances)[0] : undefined
   const labels = lifted ? [lifted, ...placed.filter(label => label.id !== markedId && !overlaps(label.box, lifted.box))] : placed
   const xTicks = width ? spacedTicks(ticks(scale), px, tick => textWidth(tickLabel(axis, tick), labelSize)) : []
-  return <div ref={ref} className="tradeoff" data-group={grouping}>
+  return <div ref={ref} className="tradeoff" data-group={grouping} style={{ minHeight: height }}>
     {width > 0 && <svg ref={svg} width={width} height={height} role="group" aria-label={`Plot of ${dimensions}. Lines connect tested setups for each ${grouping}${isolate ? ' on highlight' : ''}.`}>
       <defs><linearGradient id={corner} x1="0" y1="0" x2="1" y2="1">
         <stop offset="0" stopColor="var(--brand-accent)" stopOpacity="0.09" /><stop offset="0.45" stopColor="var(--brand-accent)" stopOpacity="0" />
@@ -742,7 +752,7 @@ function Scatter({ emphasis, pick, letters, paired, onClearGroup, grouping, poin
       {ordered.filter(point => letter(point) && point !== markedPoint).map(point =>
         <circle key={point.summary.configuration.id} cx={sx(point)} cy={py(point.y)} r={8} className="mark-ring" style={{ stroke: color(point) }} />)}
       {emphasis?.kind === 'frontier' && ordered.filter(point => emphasis.ids.has(point.summary.configuration.id) && point !== markedPoint).map(point =>
-        <circle key={point.summary.configuration.id} cx={sx(point)} cy={py(point.y)} r={8} className="mark-ring frontier-ring" data-bounded={point.bounded || undefined} />)}
+        <circle key={point.summary.configuration.id} cx={sx(point)} cy={py(point.y)} r={8} className="mark-ring frontier-ring" data-bounded={emphasis.open?.has(point.summary.configuration.id) || undefined} />)}
       {markedPoint && <circle cx={sx(markedPoint)} cy={py(markedPoint.y)} r={9} className="mark-ring" style={{ stroke: color(markedPoint) }} />}
       <ChartPoints emphasized={emphasis?.ids} letters={letters} onClearGroup={selected ? onClearGroup : undefined} found={found} onOverlap={openChoices} color={color} points={ordered} axis={axis} x={sx} y={py} muted={outside} onSelect={onSelect} interactions={interactions} />
       {labels.map(label => {

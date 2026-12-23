@@ -8,7 +8,7 @@ import { ArrowDown, ArrowDownToLine, ArrowUp, ArrowUpDown, ArrowUpRight, Check, 
   EyeOff, FileCheck2, Grid3x3, Hourglass, LayoutGrid, RotateCcw, Scale, Search, ShieldCheck, SlidersHorizontal, X } from 'lucide-react'
 import { datasetUrl, fetchDataset, impactBands, skillReleaseLabel } from '../lib/data'
 import type { Configuration, Dataset, Task } from '../lib/data'
-import { bandLabels, compact, conditionDifferences, datasetStatus, estimatorLabels, foundLabels, heroCounts, lowerBound, lowerFirst, measured, percent, reading, reasonCounts, share, summarize, upperFirst } from '../lib/metrics'
+import { bandLabels, compact, conditionDifferences, datasetStatus, estimatorLabels, foundLabels, heroCounts, lowerBound, lowerFirst, measured, percent, plural, reading, reasonCounts, share, summarize, upperFirst } from '../lib/metrics'
 import type { Axis, Reading } from '../lib/metrics'
 import { estimators, leaderboard, matched, meanTaskRecall, overviewOrder, pendingCandidates, referenceCoverage } from '../lib/scoring'
 import { axes, clearedSearch, comparisonPair, historyStep, inspectionOf, inspectionParams, listParam, listValue, unlessDefault } from '../lib/view'
@@ -365,11 +365,11 @@ export function Dashboard({ dataset: recorded, page, search, onSearch, now = new
           aria-expanded={filtersOpen} onClick={() => setFiltersOpen(open => !open)}>Filters{activeTaskFilters > 0 && ` · ${activeTaskFilters} active`}</Button>
         <Paper withBorder radius="lg" p="lg" className="filter-panel" data-open={filtersOpen || undefined}>
           <div className="task-filters"><TextInput label="Search" aria-label="Search tasks" placeholder="Search repository, PR, or behavior" value={query} onChange={event => setQuery(event.currentTarget.value)} leftSection={<Search size={16} />} />
-            <FilterSelect label="Code area" aria-label="Code area" all="All code areas" data={labels('areas')} value={area} onChange={filterBy('area')} />
-            <FilterSelect label="Change kind" aria-label="Change kind" all="All change kinds" data={labels('changeKinds')} value={change} onChange={filterBy('change')} />
-            <FilterSelect label="Technology" aria-label="Technology" all="All technologies" data={labels('technologies')} value={technology} onChange={filterBy('technology')} />
-            <FilterSelect label="Tasks tagged" aria-label="Task review concern" all="Any task tag" data={labels('concerns')} value={concern} onChange={filterBy('concern')} />
-            <FilterSelect label="Count problems tagged" aria-label="Finding concern" all="Any problem tag" data={findingConcerns} value={findingConcern} onChange={filterBy('problem')} />
+            <FilterSelect label="Code area" all="All code areas" data={labels('areas')} value={area} onChange={filterBy('area')} />
+            <FilterSelect label="Change kind" all="All change kinds" data={labels('changeKinds')} value={change} onChange={filterBy('change')} />
+            <FilterSelect label="Technology" all="All technologies" data={labels('technologies')} value={technology} onChange={filterBy('technology')} />
+            <FilterSelect label="Tasks tagged" all="Any task tag" data={labels('concerns')} value={concern} onChange={filterBy('concern')} />
+            <FilterSelect label="Count problems tagged" all="Any problem tag" data={findingConcerns} value={findingConcern} onChange={filterBy('problem')} />
           </div>
           <div className="task-filters-foot">
             <Text size="xs" c="dimmed">{findingConcern ? `Detection counts only the ${plural(concernReferences, `${findingConcern.toLowerCase()} reference`)} on these PRs.` : 'Detection counts every approved reference.'} Filters also narrow the <Link className="filter-link" to="/" hash="scorecard">scorecard</Link> comparison.</Text>
@@ -453,6 +453,7 @@ function StatusNotice({ label, limits, unresolved, children }: { label: string; 
   const outside = useClickOutside<HTMLDetailsElement>(() => setOpen(false))
   return <aside className="status-notice" aria-label="Result status">
     {limits.length ? <details ref={outside} className="status-details" open={open} onToggle={event => setOpen(event.currentTarget.open)}
+      onBlur={event => { if (event.relatedTarget && !event.currentTarget.contains(event.relatedTarget)) setOpen(false) }}
       onKeyDown={event => { if (event.key === 'Escape') setOpen(false) }}><summary>{icon}<span className="status-title">{title}</span><span className="status-more"><span className="visually-hidden">What is still open ({limits.length})</span><ChevronDown size={14} aria-hidden="true" /></span></summary>
       <div className="status-body"><strong>{label} · {plural(limits.length, 'open check')}</strong><ul>{limits.map(limit => <Limit key={limit} text={limit} />)}</ul>{children}{summary}</div></details>
       : <div className="status-line">{icon}<span className="status-title"><span className="status-label">{label}</span>{title}</span>{summary}{children}</div>}
@@ -476,12 +477,11 @@ const concerns = ['Security', 'Performance', 'Scalability', 'Architecture', 'Rel
 const anyValue = '*'
 
 // The "All …" choice stands for no filter, so the list always shows which choice is current.
-function FilterSelect({ all, data, value, onChange, ...props }: { label: string; 'aria-label': string; all: string; data: (string | { value: string; label: string })[]; value: string | null; onChange: (value: string | null) => void }) {
+function FilterSelect({ all, data, value, onChange, ...props }: { label: string; all: string; data: (string | { value: string; label: string })[]; value: string | null; onChange: (value: string | null) => void }) {
   return <Select {...props} allowDeselect={false} data={[{ value: anyValue, label: all }, ...data.map(item => typeof item === 'string' ? { value: item, label: item } : item)]} value={value ?? anyValue}
     onChange={next => onChange(next === anyValue ? null : next)} />
 }
 
-const plural = (count: number, word: string) => `${count} ${word}${count === 1 ? '' : 's'}`
 
 export function CoverageMatrix({ tasks }: { tasks: Task[] }) {
   const labels = Array.from(new Set([...concerns, ...tasks.flatMap(task => [...task.profile.concerns, ...task.families.flatMap(family => family.concerns)])]))
