@@ -1,7 +1,7 @@
-import { useContext, useEffect, useState } from 'react'
+import { useContext, useEffect, useRef, useState } from 'react'
 import type { CSSProperties } from 'react'
 import { Accordion, Alert, Badge, Button, Code, CopyButton, Drawer, Group, Loader, Paper, Select, Stack, Tabs, Text, Title } from '@mantine/core'
-import { Download, ExternalLink, FileCheck2, FileClock, FileCode, FileJson, FileSearch, FileText } from 'lucide-react'
+import { ArrowLeftRight, Download, ExternalLink, FileCheck2, FileClock, FileCode, FileJson, FileSearch, FileText } from 'lucide-react'
 import { seriesColor, SeriesGrouping, SetupName, setupLabel } from './Chart'
 import { costText, Disclosure, firstLine, humanize, Markdown, Referenced, Rich, Tag, Value } from './Reading'
 import { fetchDetail, skillReleaseLabel } from '../lib/data'
@@ -30,20 +30,30 @@ const controlText: Record<Task['control'], string> = {
 
 export type SetupResult = { configuration: Configuration; card: Scorecard }
 
-export function EvidenceDrawer({ dataset, results, band, estimator, inspection, now, onChange }: {
+export function EvidenceDrawer({ dataset, results, band, estimator, inspection, now, onChange, onCompare }: {
+  onCompare?: () => void
   dataset: Dataset; results: SetupResult[]; band: Band; estimator: Estimator; inspection: Inspection | null; now: Date; onChange: (inspection: Inspection | null) => void
 }) {
+  const comparing = useRef(false)
   const configuration = inspection?.kind === 'configuration' ? dataset.configurations.find(item => item.id === inspection.id) : undefined
   const task = inspection?.kind === 'task' ? dataset.tasks.find(item => item.id === inspection.id) : undefined
   return <Drawer opened={inspection !== null} onClose={() => onChange(null)} position="right" size="xl"
     title={task ? <span className="setup-name"><span className="setup-name-text"><span className="setup-method">{task.repo} #{task.pr}</span><span className="setup-model">{upperFirst(task.shape)}</span></span></span> : configuration ? <SetupName configuration={configuration} /> : 'Evidence'}
-    classNames={{ title: 'drawer-title' }}>
+    onExitTransitionEnd={() => {
+      if (!comparing.current) return
+      comparing.current = false
+      const pickers = document.getElementById('comparison-pickers')
+      pickers?.focus({ preventScroll: true })
+      pickers?.scrollIntoView({ block: 'start', behavior: 'instant' })
+    }} classNames={{ title: 'drawer-title' }}>
     {inspection && <InspectionBody key={`${inspection.kind}:${inspection.id}`} dataset={dataset} results={results} band={band} estimator={estimator}
+      onCompare={onCompare && (() => { comparing.current = true; onCompare() })}
       configuration={configuration} task={task} inspection={inspection} onChange={onChange} now={now} />}
   </Drawer>
 }
 
-function InspectionBody({ dataset, results, band, estimator, configuration, task, inspection, onChange, now }: {
+function InspectionBody({ dataset, results, band, estimator, configuration, task, inspection, onChange, now, onCompare }: {
+  onCompare?: () => void
   dataset: Dataset; results: SetupResult[]; band: Band; estimator: Estimator; configuration?: Configuration; task?: Task; inspection: Inspection; onChange: (inspection: Inspection) => void; now: Date
 }) {
   const outcomes = dataset.outcomes.filter(outcome => configuration ? outcome.configurationId === configuration.id : outcome.taskId === task?.id)
@@ -87,6 +97,9 @@ function InspectionBody({ dataset, results, band, estimator, configuration, task
   const novel = currentTask ? pendingCandidates(dataset, [currentTask.id], now) : []
   return <Stack gap="lg">
     {configuration && <><SetupResults result={results.find(item => item.configuration.id === configuration.id)} band={band} estimator={estimator} />
+      {onCompare && <button type="button" className="text-button compare-setup" onClick={onCompare}>
+        <ArrowLeftRight size={16} aria-hidden="true" />Compare this setup
+      </button>}
       <Stack gap={4}>{!configuration.builtin && <Group gap="xs"><Tag>{skillReleaseLabel([configuration])}</Tag></Group>}<Disclosure title="Run notes"><div className="disclosure-body">
         <Text size="sm">{configuration.note}</Text>
         <ul className="source-links">

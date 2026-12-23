@@ -42,7 +42,7 @@ function panels(dataset: Dataset, taskIds = dataset.tasks.map(item => item.id)) 
   const selected = dataset.configurations.filter(configuration => !configuration.experimental)
   const board = leaderboard(dataset, { selected: selected.map(configuration => configuration.id), candidateTaskIds: taskIds, concern: null })
   return scorecardTabs.map(tab => text(renderToStaticMarkup(<MantineProvider><MethodologyViews dataset={dataset} configurations={selected} cards={board.cards}
-    selection={board.selection} detection={{ band: 'serious', estimator: 'equalProblem' }} now={now} onInspect={() => {}} tab={tab} onTab={() => {}} /></MantineProvider>))).join(' ')
+    selection={board.selection} detection={{ band: 'serious', estimator: 'equalProblem' }} now={now} onInspect={() => {}} tab={tab} onTab={() => {}} onCompare={() => {}} /></MantineProvider>))).join(' ')
 }
 
 describe('scorecard page on the fixture', () => {
@@ -64,6 +64,18 @@ describe('scorecard page on the fixture', () => {
     expect(text(summary)).toContain('Reviews affected Refuted or unproven claims')
     expect(summary.match(/<td\b/g)).toHaveLength(6)
     expect(text(comparison)).toContain('Detection gap')
+  })
+
+  test('preserves the pair in a shared comparison and replaces unavailable or duplicate setups', () => {
+    const setupNames = (compareA: string, compareB: string) => {
+      const html = markup(fixture, 'scorecard', { dimension: 'comparison', setups: 'steady,risky', compareA, compareB })
+      return text(html.split('aria-label="Setup comparison"')[1]?.split('</thead>')[0] ?? '')
+    }
+    const first = setupNames('steady', 'risky')
+    const second = setupNames('risky', 'steady')
+    expect(first).not.toBe(second)
+    expect(setupNames('risky', 'risky')).toBe(second)
+    expect(setupNames('steady', 'waiting')).toBe(first)
   })
 
   test('shows both averages for every band, serious-caught rates and repeated serious misses without a blended score', () => {

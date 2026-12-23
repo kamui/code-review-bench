@@ -322,7 +322,9 @@ export function Dashboard({ dataset: recorded, page, search, onSearch, now = new
               {differing.length > 0 && <li>Setups also differ in {differing.join(', ')}, so a gap between two setups includes those. Compare setups, below, lists the values.</li>}</ul></Disclosure></div>
           </div>
         </Paper>
-        <MethodologyViews fullTable={<div id="review-setups" className="full-table">
+        <MethodologyViews compareA={search.compareA} compareB={search.compareB}
+          onCompare={(compareA, compareB) => onSearch({ compareA, compareB }, 'dimensions')}
+          fullTable={<div id="review-setups" className="full-table">
         <details className="chart-guide setup-comparison" open={legacySetups || undefined}>
           <summary><ChevronRight className="chevron" size={14} aria-hidden="true" />Plot selected setups</summary>
           <Select label="Compare detection with" size="sm" allowDeselect={false} value={setupAxis} data={axisChoices}
@@ -427,7 +429,14 @@ export function Dashboard({ dataset: recorded, page, search, onSearch, now = new
       <footer className="site-footer"><span>code<span className="brand-review">review</span>bench.</span><nav className="footer-links" aria-label="Footer"><Link to="/tasks">Tasks</Link><Link to="/methodology">Methodology</Link><a href="https://github.com/kamui/code-review-bench" target="_blank" rel="noreferrer">GitHub</a>
         <Text size="xs" c="dimmed">© <Anchor href="https://jackchu.com/" target="_blank" rel="noreferrer" c="dimmed" inherit>Jack Chu</Anchor></Text></nav></footer>
     </Container>
-    <EvidenceDrawer dataset={dataset} results={summaries} band={band} estimator={estimator} inspection={inspection} now={now} onChange={inspect()} />
+    <EvidenceDrawer dataset={dataset} results={summaries} band={band} estimator={estimator} inspection={inspection} now={now} onChange={inspect()}
+      onCompare={page === 'scorecard' && summaries.length > 1 && inspection?.kind === 'configuration' && activeIds.includes(inspection.id)
+        ? () => {
+          const others = summaries.filter(row => row.configuration.id !== inspection.id)
+          const second = others.find(row => row.configuration.id === search.compareB) ?? others[0]
+          onSearch({ ...inspectionParams(null), chart: legacySetups ? undefined : search.chart, dimension: 'comparison',
+            compareA: inspection.id, compareB: second?.configuration.id }, 'dimensions')
+        } : undefined} />
   </SeriesGrouping.Provider>
 }
 

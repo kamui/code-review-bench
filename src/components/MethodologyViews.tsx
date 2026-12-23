@@ -31,12 +31,11 @@ function harm(card: Scorecard): Reading {
   return { text: 'Unavailable', reason: bound.kind === 'observed' ? `${unsafe} unsafe among ${safe + unsafe} assessed remedies so far. ${bound.reason}` : bound.reason }
 }
 
-export function MethodologyViews({ fullTable, dataset, configurations, cards, selection, detection, now, onInspect, tab, onTab }: {
+export function MethodologyViews({ fullTable, dataset, configurations, cards, selection, detection, now, onInspect, tab, onTab, compareA, compareB, onCompare }: {
+  compareA?: string; compareB?: string; onCompare: (a: string, b: string) => void
   fullTable?: ReactNode; dataset: Dataset; configurations: Configuration[]; cards: Scorecard[]; selection: Selection; detection: DetectionView; now: Date
   onInspect: (inspection: Inspection, section?: Section) => void; tab: ScorecardTab; onTab: (tab: ScorecardTab) => void
 }) {
-  const [left, setLeft] = useState<string | null>(null)
-  const [right, setRight] = useState<string | null>(null)
   const [metric, setMetric] = useState<ConditionalMetric>('refuted')
   const [showTables, setShowTables] = useState(false)
   const { band, estimator } = detection
@@ -67,8 +66,8 @@ export function MethodologyViews({ fullTable, dataset, configurations, cards, se
     .flatMap(item => pendingFamilies(item, selection.concern).map(family => ({ taskId: item.id, family })))
   const samples = rows.flatMap(row => row.card.advice.dossiers).flatMap(dossier => dossier.sample ?? [])
     .filter((sample, index, all) => all.findIndex(other => JSON.stringify(other) === JSON.stringify(sample)) === index)
-  const a = rows.find(row => row.configuration.id === left) ?? rows[0]
-  const b = rows.find(row => row.configuration.id === right && row.configuration.id !== a?.configuration.id) ?? rows.find(row => row.configuration.id !== a?.configuration.id)
+  const a = rows.find(row => row.configuration.id === compareA) ?? rows[0]
+  const b = rows.find(row => row.configuration.id === compareB && row.configuration.id !== a?.configuration.id) ?? rows.find(row => row.configuration.id !== a?.configuration.id)
   const comparison = a && b ? pairwise(a.card, b.card, band) : null
   const omissionRange = comparison ? measured(comparison.omissionRange[estimator]) : null
   const differences = a && b ? conditionDifferences([a.configuration, b.configuration]) : []
@@ -101,7 +100,7 @@ export function MethodologyViews({ fullTable, dataset, configurations, cards, se
   }
   return <Paper withBorder radius="lg" className="methodology-panel" id="dimensions">
     <div className="dimension-head"><Title order={3}>Full numbers</Title>
-      <Text className="subsection-lede">Rows start with the setup that found the most known problems. Numbered notes appear below each table.</Text></div>
+      {tab !== 'comparison' && <Text className="subsection-lede">Rows start with the setup that found the most known problems. Numbered notes appear below each table.</Text>}</div>
     <Tabs value={tab} onChange={changeTab} className="dimension-tabs">
       <Select className="dimension-select" aria-label="Measure" size="sm" maxDropdownHeight={316} allowDeselect={false} value={tab} onChange={changeTab}
         data={[{ group: 'Overview', items: primary.map(({ value, label }) => ({ value, label })) }, { group: 'More measures', items: more }]} />
@@ -276,9 +275,13 @@ export function MethodologyViews({ fullTable, dataset, configurations, cards, se
       </Stack></Tabs.Panel>
 
       <Tabs.Panel value="comparison" ><Stack>
-        <div className="comparison-pickers">
-          <Select label="Setup A" searchable allowDeselect={false} value={a?.configuration.id ?? null} data={byName.map(({ configuration }) => ({ value: configuration.id, label: setupLabel(configuration) }))} onChange={setLeft} />
-          <Select label="Setup B" searchable allowDeselect={false} value={b?.configuration.id ?? null} data={byName.filter(row => row.configuration.id !== a?.configuration.id).map(({ configuration }) => ({ value: configuration.id, label: setupLabel(configuration) }))} onChange={setRight} />
+        <div className="comparison-pickers" id="comparison-pickers" tabIndex={-1} role="group" aria-label="Compare setups">
+          <Select label="Setup A" searchable spellCheck={false} allowDeselect={false} value={a?.configuration.id ?? null}
+            data={byName.map(({ configuration }) => ({ value: configuration.id, label: setupLabel(configuration) }))}
+            onChange={id => { if (id && a && b) onCompare(id, id === key(b) ? key(a) : key(b)) }} />
+          <Select id="comparison-b" label="Setup B" searchable spellCheck={false} allowDeselect={false} value={b?.configuration.id ?? null}
+            data={byName.filter(row => key(row) !== a?.configuration.id).map(({ configuration }) => ({ value: configuration.id, label: setupLabel(configuration) }))}
+            onChange={id => { if (id && a) onCompare(key(a), id) }} />
         </div>
         {!comparison || !a || !b ? <Text>Select at least two setups.</Text> : <>
           <Table className="comparison-summary" aria-label="Setup comparison">
