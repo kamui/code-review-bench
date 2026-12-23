@@ -158,14 +158,15 @@ export function Dashboard({ dataset: recorded, page, search, onSearch, now = new
   })
   const summaries = overviewOrder(comparisonSummaries.filter(row => activeIds.includes(row.configuration.id)),
     row => ({ name: row.configuration.short, card: row.card }), { column: 'detection', direction: 'descending' }, band, estimator)
-  const openComparison = async (first = search.compareA, second = search.compareB) => {
-    const { a, b } = comparisonPair(summaries, first, second)
-    if (!a || !b) return
+  const openComparison = async (first?: string, second?: string) => {
+    const { a, b } = comparisonPair(summaries, first ?? search.compareA, first ? second : search.compareB)
     await onSearch({ ...inspectionParams(null), chart: legacySetups ? undefined : search.chart, dimension: 'comparison',
-      compareA: a.configuration.id, compareB: b.configuration.id }, 'dimensions')
+      compareA: a.id, compareB: b.id }, 'dimensions')
     if (!inspection) requestAnimationFrame(() => {
       document.getElementById('dimensions')?.scrollIntoView()
-      document.getElementById('comparison-pickers')?.focus({ preventScroll: true })
+      const pickers = document.getElementById('comparison-pickers')
+      const empty = pickers?.querySelector<HTMLElement>('.setup-picker[data-empty]')
+      ;(empty ?? pickers)?.focus({ preventScroll: true })
     })
   }
   const plottedModels = new Set(summaries.flatMap(row => row.detection !== null && row.cost !== null ? row.configuration.models : []))

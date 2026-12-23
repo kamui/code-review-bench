@@ -2,7 +2,7 @@ import { createContext, Fragment, useContext, useId, useLayoutEffect, useRef, us
 import type { CSSProperties, DOMAttributes, FocusEvent, MouseEvent, ReactNode } from 'react'
 import { Button, Menu, Modal, Popover } from '@mantine/core'
 import { useElementSize } from '@mantine/hooks'
-import { ArrowDown, ArrowLeftRight, ArrowUp, ArrowUpDown, ArrowUpLeft, ChevronDown, ChevronRight, Info, X } from 'lucide-react'
+import { ArrowDown, ArrowLeftRight, ArrowUp, ArrowUpDown, ArrowUpLeft, ChevronDown, ChevronRight, Info, Search, X } from 'lucide-react'
 import { groupPaths, joinedLabel, nearbyMarks, spacedTicks, logScale, overlaps, paretoFrontier, placeLabels, position, plotTip, sqrtScale, ticks, tipPlace } from '../lib/chart'
 import type { Scale } from '../lib/chart'
 import { compact, detectionLabel, duration, lowerFirst, money, percent, reasonCounts, share } from '../lib/metrics'
@@ -114,6 +114,7 @@ export function Chart({ chosen = [], onPick, onCompare, highlightMinimums, publi
 }) {
   const measure = detectionLabel(detection)
   const keyRef = useRef<HTMLElement>(null)
+  const menuRef = useRef<HTMLButtonElement>(null)
   const [keySort, setKeySort] = useState<OverviewSort>({ column: 'detection', direction: 'descending' })
   const [inlineKey, setInlineKey] = useState<'all' | 'selected' | null>(null)
   const byModel = grouping === 'model'
@@ -209,18 +210,20 @@ export function Chart({ chosen = [], onPick, onCompare, highlightMinimums, publi
   const canCompare = onCompare && summaries.length > 1
   const nextPick = chosen.length === 0 ? 'Pick A' : 'Pick B'
   const removePick = (id: string) => onPick?.(chosen.filter(setup => setup.id !== id).map(setup => setup.id))
-  const compare = canCompare && <button type="button" className="text-button chart-compare" aria-label={chosen.length === 2 ? 'Compare A/B' : 'Compare setups'}
-    disabled={chosen.length === 1} onClick={() => {
-      if (chosen.length === 2) {
-        onCompare(chosen[0]!.id, chosen[1]!.id)
+  const compareLabel = ['Compare setups', 'Find setup B', 'Compare A/B'][chosen.length]
+  const CompareIcon = chosen.length === 1 ? Search : ArrowLeftRight
+  const compare = canCompare && <button type="button" className="text-button chart-compare" aria-label={compareLabel}
+    onClick={() => {
+      if (chosen.length) {
+        onCompare(chosen[0]!.id, chosen[1]?.id)
         onPick?.([])
       } else onCompare(pinnedSetup?.id, pinned ? alternatives.get(pinned)?.[0]?.summary.configuration.id : undefined)
     }}>
-    <ArrowLeftRight size={14} aria-hidden="true" />{chosen.length === 2 ? 'Compare A/B' : phoneKey ? 'Compare' : 'Compare setups'}
+    <CompareIcon size={14} aria-hidden="true" />{phoneKey ? ['Compare', 'Find B', 'Compare A/B'][chosen.length] : compareLabel}
   </button>
   const menuLabel = pinned ? `Pick B from another ${grouping}` : `Find ${grouping}`
-  const groupMenu = phoneKey && <Menu position="top-start" width="min(358px, 100vw - 24px)" returnFocus>
-    <Menu.Target><button type="button" className="find-group" aria-label={menuLabel}>
+  const groupMenu = phoneKey && <Menu position="top-start" width="min(358px, 100vw - 24px)" returnFocus={false} onClose={() => menuRef.current?.focus({ preventScroll: true })}>
+    <Menu.Target><button ref={menuRef} type="button" className="find-group" aria-label={menuLabel}>
       {!pinned && lineKey}{menuLabel}<ChevronDown size={14} aria-hidden="true" />
     </button></Menu.Target>
     <Menu.Dropdown className="group-list">
@@ -234,9 +237,11 @@ export function Chart({ chosen = [], onPick, onCompare, highlightMinimums, publi
           onClick={() => {
             setPinnedGroup(group)
             setInlineKey('selected')
-            const heading = document.getElementById('measure-lead')
-            heading?.focus({ preventScroll: true })
-            heading?.scrollIntoView({ block: 'start' })
+            requestAnimationFrame(() => {
+              document.getElementById('measure-lead')?.scrollIntoView({ block: 'start' })
+              keyRef.current?.focus({ preventScroll: true })
+              keyRef.current?.querySelector('.key-entry')?.scrollIntoView({ block: 'nearest' })
+            })
           }}>
           <span className="group-option"><span>{groupName(configuration)}</span><b>{percent(top.y)}</b>
             <span>{top.bounded && <small>Min </small>}{price}</span>
@@ -639,7 +644,7 @@ function Scatter({ letters, paired, onClearGroup, grouping, points, found, dimen
       const other = points.find(peer => peer !== point && letter(peer))?.summary.configuration
       const sameModel = other && seriesId(other, 'model') === seriesId(configuration, 'model')
       const variant = other?.method === configuration.method && effort ? effort : shortMethods[configuration.method] ?? method
-      const full = [choice, model, shortMethods[configuration.method] ?? method, effort].filter(Boolean).join(' · ')
+      const full = `${choice} · ${compactSetupLabel(configuration)}`
       if (!shortLabelIds.has(configuration.id) && textWidth(full, labelSize) <= width * .68) return full
       const name = sameModel ? variant : model
       return name && textWidth(name, labelSize) < width * .4 ? `${choice} · ${name}` : choice
