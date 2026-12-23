@@ -111,7 +111,7 @@ export function Chart({ highlightMinimums, publishedCount, onRestore, summaries,
 }) {
   const measure = detectionLabel(detection)
   const keyRef = useRef<HTMLElement>(null)
-  const [inlineKey, setInlineKey] = useState(false)
+  const [inlineKey, setInlineKey] = useState<'all' | 'selected' | null>(null)
   const byModel = grouping === 'model'
   const other = byModel ? 'method' : 'model'
   const groupOf = (point: Point) => seriesId(point.summary.configuration, grouping)
@@ -184,12 +184,18 @@ export function Chart({ highlightMinimums, publishedCount, onRestore, summaries,
     return {
       'aria-pressed': pinned === group,
       onMouseEnter: enter, onMouseLeave: leave, onFocus: enter, onBlur: leave,
-      onClick: () => { leave(); setPinnedGroup(pinned === group ? null : group) },
+      onClick: () => {
+        leave()
+        if (inlineKey === 'selected') setInlineKey(null)
+        setPinnedGroup(pinned === group ? null : group)
+      },
     }
   }
   const pinAndSelect = (id: string) => { linked?.pin(id); onSelect(id) }
   const phoneKey = sharedKey && !paired
-  const belowCost = phoneKey && inlineKey && !highlightMinimums
+  const selectedOnly = phoneKey && inlineKey === 'selected' && !!pinned && !highlightMinimums
+  const showAll = phoneKey && inlineKey === 'all' && !highlightMinimums
+  const belowCost = showAll || selectedOnly
   const lineKey = measured.length > tops.size && <span className="line-key" role="img" aria-label={`Lines connect ${other}s tested with the same ${grouping}`}>
     <svg width="26" height="10" aria-hidden="true">
       <line x1="4" y1="5" x2="22" y2="5" stroke="currentColor" strokeWidth="1.5" opacity=".6" />
@@ -199,32 +205,36 @@ export function Chart({ highlightMinimums, publishedCount, onRestore, summaries,
   </span>
   const keyFor = (axes: Axis[]) => {
     if (!tops.size) return null
-    const bounds = panels.filter(panel => axes.includes(panel.on) && panel.points.some(point => point.bounded))
+    const bounds = panels.filter(panel => axes.includes(panel.on) && panel.points.some(point => point.bounded && (!selectedOnly || groupOf(point) === pinned)))
     const boundNote = bounds.length > 0 && <p className="bound-note">Min means actual {bounds.map(({ on }) => on === 'cost' ? 'cost' : 'token use').join(' or ')} may be higher.</p>
+    const digits = selectedOnly ? 1 : 0
     const valuesFor = (point: Point) => axes.map(on => {
       const metric = metricOf(point.summary, on)
       const reason = metric === null ? point.summary.reasons[on] ?? undefined : undefined
-      return { on, reason, minimum: metric !== null && boundedOn(point.summary, on), text: formatMetric(on, metric, point.starred, false, 0) }
+      return { on, reason, minimum: metric !== null && boundedOn(point.summary, on), text: formatMetric(on, metric, point.starred, false, digits) }
     })
     const valuesLabel = (point: Point) => valuesFor(point).map(({ on, text, reason, minimum }) => `${axisLabels[on]} ${minimum ? 'at least ' : ''}${text}${reason ? ' ' + reason : ''}`).join(', ')
     const cells = (point: Point) => <>
-      <b><Score summary={point.summary} /></b>
+      <b><Score summary={point.summary} digits={digits} /></b>
       {valuesFor(point).map(({ on, text, reason, minimum }) => <span key={on} className="key-value" title={reason}>{minimum && <span className="minimum">Min </span>}{text}</span>)}
     </>
-    return <aside ref={sharedKey ? keyRef : undefined} tabIndex={sharedKey ? -1 : undefined} className="method-key" data-group={grouping} data-shared={sharedKey || undefined} aria-label={`Most problems found by ${grouping}`}>
-      <div className="key-intro">
+    const groupLabel = <>{groupCount}{total && ` of ${total}`} {grouping}{(total ?? groupCount) !== 1 && 's'}{tops.size > groupCount ? ` · ${tops.size} editions` : ' plotted'}</>
+    const affected = phoneKey && pair === 'doubt' && <span className="key-exclusion">Affected reviews contain a refuted or unproven claim.</span>
+    return <aside ref={sharedKey ? keyRef : undefined} tabIndex={sharedKey ? -1 : undefined} className="method-key" data-group={grouping} data-shared={sharedKey || undefined}
+      data-selection={selectedOnly || undefined} aria-label={selectedOnly ? `Setups for ${pinnedName}` : `Most problems found by ${grouping}`}>
+      {!selectedOnly && <div className="key-intro">
         <div>
           {!phoneKey && axes.includes('cost') && lineKey}
           <span>{!phoneKey && 'One dot per setup. '}Each {grouping} starts with its highest detection rate.</span>
-          {phoneKey && pair === 'doubt' && <span className="key-exclusion">Affected reviews contain a refuted or unproven claim.</span>}
-          {tops.size > groupCount && <span className="key-exclusion">{tops.size} method editions shown separately.</span>}
+          {affected}
         </div>
         {phoneKey && <a href="#measure-lead" aria-label="Back to cost chart">Cost chart<ArrowUp size={14} aria-hidden="true" /></a>}
-      </div>
-      {sharedKey && boundNote}
-      <div className="key-heading"><span>{groupCount}{total && ` of ${total}`} {grouping}{(total ?? groupCount) !== 1 && 's'} plotted</span>{sharedKey && <span className="key-secondary">{byModel ? 'Method' : 'Model'}</span>}<span>Found</span>
+      </div>}
+      {sharedKey && !selectedOnly && boundNote}
+      <div className="key-heading"><span>{selectedOnly ? setups(1 + (alternatives.get(pinned)?.length ?? 0)) : groupLabel}</span>{sharedKey && <span className="key-secondary">{byModel ? 'Method' : 'Model'}</span>}<span>Found</span>
         {axes.map(on => <span key={on} title={axisLabels[on]}>{on === 'doubt' ? 'Reviews affected' : paired || (!phoneKey && on === 'refuted') ? shortAxis[on] : lowValueHeads[on]}</span>)}</div>
       {[...tops].map(([group, top]) => {
+        if (selectedOnly && group !== pinned) return null
         const { configuration } = top.summary
         const { method, model, effort } = setupParts(configuration)
         const methodName = <span>{method}{configuration.experimental && <span className="row-tag">Experiment</span>}</span>
@@ -232,7 +242,7 @@ export function Chart({ highlightMinimums, publishedCount, onRestore, summaries,
         const others = alternatives.get(group)
         const action = expanded ? 'Clear highlight' : others ? `Compare ${setups(others.length + 1)}` : `Highlight ${grouping}`
         return <Fragment key={group}>
-          <button type="button" {...groupEvents(group, configuration.id)} aria-expanded={expanded}
+          {!selectedOnly && <button type="button" {...groupEvents(group, configuration.id)} aria-expanded={expanded}
             aria-label={`${setupLabel(configuration)}, ${percent(top.y, 0)} found, ${valuesLabel(top)}. ${action}`}>
             <span className="key-identity">
               <span className="key-method"><Mark configuration={configuration} color={seriesColor(configuration, grouping)} />{byModel ? model || configuration.short : methodName}
@@ -240,7 +250,7 @@ export function Chart({ highlightMinimums, publishedCount, onRestore, summaries,
               {!expanded && <span className="key-model">{byModel ? methodName : <><VendorMark configuration={configuration} />{model}</>}{effort && ` · ${effort}`}</span>}
             </span>
             {!expanded && cells(top)}
-          </button>
+          </button>}
           {expanded && [top, ...(others ?? [])].map(point => {
             const setup = point.summary.configuration
             const parts = setupParts(setup)
@@ -249,13 +259,14 @@ export function Chart({ highlightMinimums, publishedCount, onRestore, summaries,
             return <button key={setup.id} type="button" className="key-alternative"
               onMouseEnter={highlight} onMouseLeave={clear} onFocus={highlight} onBlur={clear}
               onClick={() => pinAndSelect(setup.id)}
-              aria-label={`${setupLabel(setup)}, ${percent(point.summary.detection, 0)} found, ${valuesLabel(point)}. Inspect evidence`}>
+              aria-label={`${setupLabel(setup)}, ${percent(point.summary.detection, digits)} found, ${valuesLabel(point)}. Inspect evidence`}>
               <span className="key-alternative-name">{parts[other]}{parts.effort && ` · ${parts.effort}`}<ChevronRight size={13} aria-hidden="true" /></span>
               {cells(point)}
             </button>
           })}
         </Fragment>
       })}
+      {selectedOnly && (boundNote || affected) && <div className="selection-notes">{boundNote}{affected}</div>}
       {!sharedKey && boundNote}
     </aside>
   }
@@ -286,6 +297,7 @@ export function Chart({ highlightMinimums, publishedCount, onRestore, summaries,
                     return <Menu.Item key={group} leftSection={<Mark configuration={configuration} color={seriesColor(configuration, grouping)} />}
                       onClick={() => {
                         setPinnedGroup(group)
+                        setInlineKey('selected')
                         const heading = document.getElementById('measure-lead')
                         heading?.focus({ preventScroll: true })
                         heading?.scrollIntoView({ block: 'start' })
@@ -293,13 +305,13 @@ export function Chart({ highlightMinimums, publishedCount, onRestore, summaries,
                   })}
                 </Menu.Dropdown>
               </Menu>}
-              <button className="text-button" type="button" aria-expanded={belowCost} onClick={() => {
-                setInlineKey(!belowCost)
-                if (!belowCost) requestAnimationFrame(() => {
+              <button className="text-button" type="button" aria-expanded={showAll} onClick={() => {
+                setInlineKey(showAll ? null : 'all')
+                if (!showAll) requestAnimationFrame(() => {
                   keyRef.current?.focus({ preventScroll: true })
                   keyRef.current?.scrollIntoView({ block: 'start' })
                 })
-              }}>{belowCost ? 'Hide values' : byModel ? 'Model values' : 'Method values'}<ChevronDown size={14} aria-hidden="true" /></button>
+              }}>{showAll ? 'Hide values' : selectedOnly ? 'All values' : byModel ? 'Model values' : 'Method values'}<ChevronDown size={14} aria-hidden="true" /></button>
               {!pinnedSetup && <span className="phone-label-note">One dot per setup. Labels appear where they fit.{lineKey && <> Lines connect the same {grouping}.</>}</span>}
             </div>}
             {index === 0 && belowCost && keyFor(shownAxes)}
@@ -354,7 +366,7 @@ export function Chart({ highlightMinimums, publishedCount, onRestore, summaries,
 }
 
 const noted = (summary: Summary) => summary.detectionNote ? ` (${summary.detectionNote.replace(/\.$/, '')})` : ''
-const Score = ({ summary }: { summary: Summary }) => <span className={summary.detectionNote ? 'annotated' : undefined}>{percent(summary.detection, 0)}</span>
+const Score = ({ summary, digits = 0 }: { summary: Summary; digits?: number }) => <span className={summary.detectionNote ? 'annotated' : undefined}>{percent(summary.detection, digits)}</span>
 
 function MinimumCosts({ points, grouping, onFocus, onSelect }: {
   points: Plotted[]; grouping: Grouping; onFocus?: (id: string | null) => void; onSelect: (id: string) => void

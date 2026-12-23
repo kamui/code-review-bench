@@ -376,8 +376,7 @@ describe('overview', () => {
     expect(standard).toContain('1 of 2 methods plotted')
     expect(standard).toContain('Only skill experiments include /demo.')
     const all = text(markup(dataset, 'scorecard', { chart: 'skills', experiments: true }))
-    expect(all).toContain('3 method editions shown separately.')
-    expect(all).toContain('2 methods plotted')
+    expect(all).toContain('2 methods · 3 editions')
     expect(all).not.toContain('Only skill experiments include /demo.')
   })
 
