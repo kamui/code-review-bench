@@ -278,7 +278,12 @@ fn open_round(root: &Root, directory: &str, name: &str, policy: &str, closed: &[
             dumps(&root.pin(policy))
         ),
     );
-    let pinned = root.pin(&opening);
+    pin_opening(root, directory);
+}
+
+/// Move every pin of the round in `directory` to its opening as saved.
+fn pin_opening(root: &Root, directory: &str) {
+    let pinned = root.pin(&format!("{directory}/opening.json"));
     let rulings = format!("{directory}/rulings");
     root.edit(&format!("{rulings}/round.json"), |object| {
         object.insert("opening".into(), pinned.clone());
@@ -1577,6 +1582,32 @@ fn ratification_checks_the_entire_digest_even_with_fresh_pins() {
         row.insert("ratification".into(), ratification_pin(&root));
     }
     assert_ne!(check(&decision), [] as [String; 0]);
+}
+
+#[test]
+fn a_v4_round_the_owner_answered_in_full_counts_without_a_ratification() {
+    let (root, _) = v4_filing("v4-owner-only", "candidate", "refuted", "unanimous");
+    let earned = EARNED.strip_suffix("/rulings").unwrap();
+    open_round(&root, earned, "earned", V4, &[]);
+    root.edit(&format!("{earned}/opening.json"), |opening| {
+        opening.insert("seed".into(), text("earned"));
+        let names = (1..=15).map(|n| text(&format!("case-{n}"))).collect();
+        opening.insert("rulings".into(), Value::Array(names));
+    });
+    pin_opening(&root, earned);
+    root.edit(&format!("{ROUND}/opening.json"), |opening| {
+        let closed = root.pin(&format!("{EARNED}/round.json"));
+        opening.insert("closed_rounds".into(), Value::Array(vec![closed]));
+    });
+    pin_opening(&root, ROUND);
+    let routed = root.route(BEFORE, &[]);
+    assert_eq!(routed, "SETTLE_EXCEPTION under policy v4, unanimous\n");
+    let summary = root.run(&["ruling", "summary"]);
+    assert!(
+        summary.status.success(),
+        "{}",
+        String::from_utf8_lossy(&summary.stderr)
+    );
 }
 
 #[test]

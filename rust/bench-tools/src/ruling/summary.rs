@@ -929,9 +929,10 @@ fn under_v3(repo: &Repo, pair: &Pair, known: &mut Vec<(Value, bool)>) -> Py<bool
 }
 
 /// The before-records of the owner's audit calls among the reconciliations at `selected`. A round under policy v3
-/// takes the five its audit's seed ranks first among the disputed units of the comparison its records pin. Other
-/// rounds keep the earlier rule: the five decided records at `decided` with the lowest before-record hashes. A record
-/// of a round under policy v3 whose call cannot be told is listed with the reason, never left out.
+/// takes the five its audit's seed ranks first among the disputed units of the comparison its records pin. A round
+/// under policy v4 takes the ones its opening's seed ranks first in the roster. Other rounds keep the earlier rule:
+/// the five decided records at `decided` with the lowest before-record hashes. A record of a round under policy v3 or
+/// v4 whose call cannot be told is listed with the reason, never left out.
 fn audit_calls(
     repo: &Repo,
     pairs: &[Pair],
@@ -940,8 +941,10 @@ fn audit_calls(
 ) -> Py<Vec<String>> {
     let mut known = Vec::new();
     let mut earlier = Vec::new();
+    let under_v4 =
+        |position: usize| delegation::under_v4(repo, &pairs[position].before).unwrap_or(false);
     for position in decided {
-        if !under_v3(repo, &pairs[*position], &mut known)? {
+        if !under_v3(repo, &pairs[*position], &mut known)? && !under_v4(*position) {
             earlier.push(*position);
         }
     }
@@ -955,6 +958,17 @@ fn audit_calls(
     let mut undetermined = Vec::new();
     for position in selected {
         if !under_v3(repo, &pairs[*position], &mut known)? {
+            if under_v4(*position) {
+                match delegation::live::reserved(repo, &pairs[*position].before) {
+                    Ok(true) => calls.push(pairs[*position].path.clone()),
+                    Ok(false) => {}
+                    Err(raised) => undetermined.push(format!(
+                        "{} (undetermined: {})",
+                        pairs[*position].path,
+                        raised.describe()
+                    )),
+                }
+            }
             continue;
         }
         match get(&pairs[*position].before, "filing")? {

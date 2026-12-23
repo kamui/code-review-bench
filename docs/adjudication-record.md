@@ -252,7 +252,7 @@ A count or level alone grants no authority. The adopted policy requires its full
 
 ### The digest
 
-Under policy v2 the summary lists every decision marked as settled by agents, with its ruling, group, outcome and record path. At a round opening level of 2, it orders these by their before-record hashes and marks every fifth entry, starting with the first, as the sample. A reconciliation summary similarly identifies up to five calls by hash for the audit round. Sampling is reproducible and adds no new assessment call. See the [v4 digest](#round-opening-and-policy-v4) for rounds pinned to that policy.
+Under policy v2 the summary lists every decision marked as settled by agents, with its ruling, group, outcome and record path. At a round opening level of 2, it orders these by their before-record hashes and marks every fifth entry, starting with the first, as the sample. A reconciliation summary similarly identifies up to five calls by hash for the audit round. Sampling is reproducible and adds no new assessment call. For a round pinned to policy v4 the summary lists the reconciliations its opening reserves as blind calls. See the [v4 digest](#round-opening-and-policy-v4) for that policy's reading.
 
 The historical figures in the [plan](https://github.com/kamui/code-review-bench/issues/59#issuecomment-6030247734) describe rulings 11 through 24, fourteen contract 1 records written before their questions. That cohort has 11 matching recommendations, six matching pairs of confident blind answers, and five where the recommender also matched. The full inventory has grown since that snapshot. The command reports the records it finds, rather than keeping those old totals as expectations for the full inventory.
 
@@ -409,7 +409,7 @@ Two parts of ADR-0008 are not enforced. Filing for pre-existing admissions stays
 
 The [v4 opening](current-grading.md#review-a-policy-v4-round) fixes the policy, history, seed and roster. Reserve the blind audit questions before showing any recommendations. Give the owner only the neutral cases for those questions. A candidate found after opening needs a later round.
 
-[ADR-0009](adr/0009-settle-adjudications-autonomously-with-post-hoc-veto.md#gates) sets separate thresholds for each type and tier. Count only decisions the owner decided or reviewed in the pinned history.
+[ADR-0009](adr/0009-settle-adjudications-autonomously-with-post-hoc-veto.md#gates) sets separate thresholds for each type and tier. Count only decisions the owner decided or reviewed in the pinned history. A closed round that the owner answered in full needs no ratification receipt. A closed round with an agent settlement does, and routing stops without it.
 
 | How the owner reads settlements | Minimum decisions | Minimum pull requests | Minimum share that stood |
 | --- | ---: | ---: | ---: |

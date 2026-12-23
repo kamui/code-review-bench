@@ -81,7 +81,20 @@ pub fn render_digest(
             );
         }
     }
-    if paused.is_empty() {
+    let mut held = BTreeMap::new();
+    for row in entries {
+        if text(row, "tier")? == "owner"
+            && let Some(why) = text(row, "reason")?
+                .split(", ")
+                .find(|reason| reason.ends_with(super::STILL_PAUSED))
+        {
+            held.insert(text(row, "type")?, inline(why));
+        }
+    }
+    for (kind, why) in &held {
+        let _ = writeln!(report, "- {kind} still paused: {why}.");
+    }
+    if paused.is_empty() && held.is_empty() {
         report += "\nNo types paused.\n"
     }
     let (mut queue, mut full, mut audit, mut sample) =

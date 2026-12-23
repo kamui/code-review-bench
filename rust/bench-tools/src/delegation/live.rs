@@ -74,6 +74,11 @@ fn blind(opening: &Value, before: &Value) -> Py<bool> {
     Ok(audit_calls(&item(opening, "seed")?.py_str(), &names).contains(name))
 }
 
+/// Whether the v4 round that `before` opened under reserves it as one of the owner's blind audit calls.
+pub fn reserved(repo: &Repo, before: &Value) -> Py<bool> {
+    blind(&load(repo, item(before, "round_opening")?)?, before)
+}
+
 fn array<'a>(value: &'a Value, key: &str) -> Py<&'a [Value]> {
     item(value, key)?
         .as_array()
@@ -222,6 +227,8 @@ fn valid_veto(veto: &Value, round: &Value, row: &Value) -> Py<bool> {
 
 pub(crate) const SAMPLE_INTERVAL: usize = 5;
 pub(crate) const VETO_LIMIT: usize = 2;
+/// Ends the route reason that keeps a type with the owner after an earlier round paused it.
+const STILL_PAUSED: &str = "paused this decision type pending owner reopening";
 
 fn full_read(before: &Value, tier: &str, first: bool) -> Py<bool> {
     if first || tier != "unanimous" {
@@ -521,8 +528,11 @@ fn history(
             {
                 let sheet =
                     repo.load(&repo.join(&format!("{}/round.json", summary::parent(&prior.path))))?;
-                let receipt = load(repo, item(&sheet, "ratification")?)?;
-                readings = reviewed(repo, &prior.opening, &receipt, pairs)?;
+                let ratification = get(&sheet, "ratification")?;
+                if ratification.truthy() {
+                    let receipt = load(repo, ratification)?;
+                    readings = reviewed(repo, &prior.opening, &receipt, pairs)?;
+                }
             }
             if let Some(round) = paused
                 && prior.opening.truthy()
@@ -593,10 +603,7 @@ fn history(
     if let Some(round) = paused
         && !reopened(repo, &load(repo, &pair.opening)?, kind, round)?
     {
-        reasons.push(format!(
-            "two vetoes in {} paused this decision type pending owner reopening",
-            round.py_str()
-        ));
+        reasons.push(format!("two vetoes in {} {STILL_PAUSED}", round.py_str()));
     }
     let current = setup(&pair.before)?;
     Ok(last.is_none_or(|prior| !same_setup(&prior, &current)))
@@ -1019,6 +1026,30 @@ mod tests {
         assert!(!full);
         assert_eq!(reasons.len(), 1);
         assert!(reasons[0].contains("two vetoes"));
+        let mut queued = json(&format!(
+            r#"{{"activity":{{"batches":0,"spentUpperUsd":0}},"entries":[{}],"vetoes":[]}}"#,
+            entries.last().unwrap()
+        ));
+        let (report, _) = render_digest(repo, "old", "next", &queued).unwrap();
+        assert!(report.contains("No types paused."), "{report}");
+        let Value::Object(obj) = &mut queued else {
+            unreachable!()
+        };
+        let Value::Array(rows) = obj.get_mut("entries").unwrap() else {
+            unreachable!()
+        };
+        field(&mut rows[0], "tier", pyvalue::text("owner"));
+        field(
+            &mut rows[0],
+            "reason",
+            pyvalue::text(&format!("entry bar not met, {}", reasons[0])),
+        );
+        let (report, _) = render_digest(repo, "old", "next", &queued).unwrap();
+        assert!(
+            report.contains("- candidate still paused: two vetoes in old"),
+            "{report}"
+        );
+        assert!(!report.contains("No types paused."), "{report}");
         let declined=f.save(
             "declined.json",
             r#"{"settled_by":"owner","decision_type":"candidate","round":"old","outcome":"keep-paused","answer":"no"}"#,
@@ -1064,5 +1095,29 @@ mod tests {
         };
         field(&mut answers[0], "model", pyvalue::text("a-2"));
         assert!(check(&cases).0);
+        let last = cases.len() - 1;
+        let unratified = f.save(
+            "next/opening-unratified.json",
+            &format!(
+                r#"{{"round":"next","source_commit":"{}","closed_rounds":[{}]}}"#,
+                "c".repeat(40),
+                f.save("old/rulings/round.json", r#"{"round":"old","closed":true}"#)
+            ),
+        );
+        cases[last].opening = json(&unratified);
+        field(&mut cases[last].before, "round_opening", json(&unratified));
+        let refused = history(
+            &Repo::new(repo.root.as_bytes()),
+            &policy,
+            &cases,
+            last,
+            gates,
+            "unanimous",
+            &mut Vec::new(),
+        );
+        assert_eq!(
+            refused.unwrap_err().describe(),
+            "value error: missing v4 ratification"
+        );
     }
 }
