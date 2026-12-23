@@ -7,7 +7,7 @@ import { assessment, build, claim, claims, family, preExistingScorecardFixture, 
 import { summarize } from '../lib/metrics'
 import type { DetectionView } from '../lib/metrics'
 import { leaderboard, matched, scorecard } from '../lib/scoring'
-import { Chart } from './Chart'
+import { Chart, setupParts } from './Chart'
 import { PreExistingCatalog } from './EvidenceDrawer'
 import { CoverageMatrix, Dashboard } from './Explorer'
 import type { Page } from './Explorer'
@@ -301,6 +301,8 @@ describe('overview', () => {
     expect(linked).toMatch(/Cost vs Serious problems found.*value="Refuted claims per review"/s)
     expect(linked).toContain('aria-label="Second chart measure"')
     expect(text(linked)).toContain('Model values')
+    expect(text(linked)).toContain('Found Cost Refuted/review')
+    expect(text(linked)).toContain('Refuted claims per review vs Serious problems found')
     for (const axis of ['time', 'tokens'] as const) {
       expect(text(markup(fixture, 'scorecard', { axis }))).toContain('Model values')
     }
@@ -321,6 +323,7 @@ describe('overview', () => {
     expect(main).toContain('checked="" value="model"')
     expect(main).toContain('aria-label="Lines connect methods tested with the same model"')
     expect(text(main)).toContain('most found first for each model.')
+    expect(text(main)).toContain('Affected reviews contain a refuted or unproven claim.')
     expect(text(main)).toMatch(/Models · (\d+) plotted .*?\1 of 4 models plotted/)
     expect(text(main)).not.toContain('By setup')
     expect(text(overview)).toContain('Lines connect tested methods for the same model')
@@ -347,6 +350,14 @@ describe('overview', () => {
       expect(rendered).toContain('Cost vs Serious problems found')
       expect(rendered).toContain('Reviews affected vs Serious problems found')
     }
+  })
+
+  test('keeps the short experiment revision once when removing a shared effort', () => {
+    const configuration = { ...fixture.configurations[0]!, experimental: true, method: 'review-code',
+      reviewEdition: 'v5b-30-x382', short: '/review-code v5b-30-x382 / Sonnet 5.5 / High' }
+    const { method, model } = setupParts(configuration)
+    expect(method).toBe('/review-code (v5b)')
+    expect(setupParts({ ...configuration, short: `${method} / ${model}` }).method).toBe(method)
   })
 
   test('counts one published method across separately plotted experiment revisions', () => {
@@ -472,7 +483,7 @@ describe('chart', () => {
     })
     const whole = page(dataset)
     expect(whole).toContain('1 of 2 costs may be higher.')
-    expect(whole).toContain('Show which')
+    expect(whole).toContain('Show minimums')
     expect(whole).toContain("≥ $0.75 : 1 attempt's usage was only partly recorded.")
     expect(whole).toContain('≥ marks a lower bound where usage was only partly recorded')
     const setups = chart(dataset, { band: 'all', estimator: 'equalProblem' })

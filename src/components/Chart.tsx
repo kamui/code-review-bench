@@ -56,7 +56,7 @@ export function SetupName({ configuration, mark = true }: { configuration: Confi
 }
 
 const frontierWords: Record<Axis, string> = { cost: 'Nothing cheaper finds more', time: 'Nothing faster finds more', tokens: 'Nothing with fewer tokens finds more', doubt: 'Nothing with less doubt finds more', refuted: 'Nothing with fewer refuted claims finds more' }
-const lowValueHeads: Record<Axis, string> = { cost: 'Cost', doubt: 'Share', refuted: 'Refuted', tokens: 'Tokens', time: 'Time' }
+const lowValueHeads: Record<Axis, string> = { cost: 'Cost', doubt: 'Share', refuted: 'Refuted/review', tokens: 'Tokens', time: 'Time' }
 const shortAxis: Record<Axis, string> = { cost: 'Cost per trial', doubt: 'Refuted or unproven', refuted: 'Refuted claims per review', tokens: 'Output tokens', time: 'Median time' }
 export const axisLabels: Record<Axis, string> = {
   cost: 'Cost per trial', tokens: 'Output tokens per trial', refuted: 'Refuted claims per review on matched PRs', doubt: 'Reviews with a refuted or unproven claim', time: 'Median time',
@@ -66,7 +66,9 @@ const setups = (count: number) => `${count} ${count === 1 ? 'setup' : 'setups'}`
 export const setupParts = (configuration: Configuration) => {
   const [named = configuration.short, model = '', effort = ''] = configuration.short.split(' / ')
   const edition = ` ${configuration.reviewEdition}`
-  return { method: configuration.experimental && named.endsWith(edition) ? named.slice(0, -edition.length) : named, model, effort }
+  const revision = configuration.reviewEdition === 'v5b-30-x382' ? ' (v5b)' : ''
+  const method = configuration.experimental && named.endsWith(edition) ? named.slice(0, -edition.length) + revision : named
+  return { method, model, effort }
 }
 
 export const setupLabel = (configuration: Configuration) => Object.values(setupParts(configuration)).filter(Boolean).join(' · ')
@@ -214,17 +216,18 @@ export function Chart({ highlightMinimums, publishedCount, onRestore, summaries,
         <div>
           {!phoneKey && axes.includes('cost') && lineKey}
           <span>{!phoneKey && 'One dot per setup. '}Rows show the most found first for each {grouping}.</span>
+          {phoneKey && pair === 'doubt' && <span className="key-exclusion">Affected reviews contain a refuted or unproven claim.</span>}
           {tops.size > groupCount && <span className="key-exclusion">{tops.size} method editions shown separately.</span>}
         </div>
         {phoneKey && <a href="#measure-lead" aria-label="Back to cost chart">Cost chart<ArrowUp size={14} aria-hidden="true" /></a>}
       </div>
       {sharedKey && boundNote}
       <div className="key-heading"><span>{groupCount}{total && ` of ${total}`} {grouping}{(total ?? groupCount) !== 1 && 's'} plotted</span>{sharedKey && <span className="key-secondary">{byModel ? 'Method' : 'Model'}</span>}<span>Found</span>
-        {axes.map(on => <span key={on} title={axisLabels[on]}>{on === 'doubt' ? 'Reviews affected' : paired ? shortAxis[on] : lowValueHeads[on]}</span>)}</div>
+        {axes.map(on => <span key={on} title={axisLabels[on]}>{on === 'doubt' ? 'Reviews affected' : paired || (!phoneKey && on === 'refuted') ? shortAxis[on] : lowValueHeads[on]}</span>)}</div>
       {[...tops].map(([group, top]) => {
         const { configuration } = top.summary
         const { method, model, effort } = setupParts(configuration)
-        const methodName = <>{method}{configuration.experimental && <span className="row-tag">Experiment</span>}</>
+        const methodName = <span>{method}{configuration.experimental && <span className="row-tag">Experiment</span>}</span>
         const expanded = pinned === group
         const others = alternatives.get(group)
         const action = expanded ? 'Clear highlight' : others ? `Compare ${setups(others.length + 1)}` : `Highlight ${grouping}`
@@ -321,7 +324,7 @@ export function Chart({ highlightMinimums, publishedCount, onRestore, summaries,
       {view === 'tradeoff' && <GuideItem label="Lines">Lines connect tested {other}s for the same {grouping}. Values between dots were not tested.{(pair === 'refuted' || pair === 'doubt') && ' The claims chart draws lines only on highlight. The shaded band spreads out setups with a value of zero.'}{!byModel && summaries.some(summary => summary.configuration.experimental) && ' A dashed line joins a skill experiment.'}</GuideItem>}
       {(view === 'tradeoff' || axis === 'doubt') && <GuideItem label="Unproven">An unproven claim is not shown to be false.</GuideItem>}
       {withheld.length > 0 && <span>Not plotted, {lowerFirst(measure)} unavailable: {withheld.map(row => `${row.reason} (${setups(row.count)})`).join(' ')}</span>}
-      {bounded && <GuideItem label="Lower bounds">Where only part of the usage was recorded, the chart plots the minimum known value. {view === 'setups' ? 'The numbers show ≥. These setups are left out of the frontier.' : 'The key marks these values with Min. When some costs are exact, “Show which” highlights the minimum prices.'}</GuideItem>}
+      {bounded && <GuideItem label="Lower bounds">Where only part of the usage was recorded, the chart plots the minimum known value. {view === 'setups' ? 'The numbers show ≥. These setups are left out of the frontier.' : 'The key marks these values with Min. When some costs are exact, “Show minimums” highlights the minimum prices.'}</GuideItem>}
       {view === 'tradeoff' && unplotted.map(point => <span key={point.summary.configuration.id}>{setupLabel(point.summary.configuration)} · {percent(point.summary.detection, 0)} found</span>)}
       {unplotted.length > 0 && <span>No {lowerFirst(axisLabels[axis])} for {unplotted.map(point => `${setupLabel(point.summary.configuration)} (${point.summary.reasons[axis]})`).join('; ')}.</span>}
       {(axis === 'refuted' || (view === 'tradeoff' && pair === 'refuted')) && <span>Refuted claims are compared on the {matching.included} of {matching.included + matching.excluded} selected PRs where every selected setup has admitted, assessed reviews, with PRs weighted equally. A setup that admitted only some trials of a matched PR is measured on the reviews it delivered; the tooltip gives its admitted trials.</span>}
@@ -478,7 +481,9 @@ function Scatter({ paired, grouping, points, found, dimensions, axis, scale, spo
   const outside = (point: Point) => spotlight !== null && groupOf(point) !== spotlight
   const markedPoint = points.find(point => point.summary.configuration.id === marked)
   const active = spotlight ?? (markedPoint ? groupOf(markedPoint) : null)
-  const lines = groupPaths(points, groupOf).filter(group => group.points.length > 1 && (scale.kind !== 'sqrt' || group.key === active))
+  const selected = spotlight && points.find(point => groupOf(point) === spotlight)
+  const isolate = scale.kind === 'sqrt' || (grouping === 'method' && selected && selected.summary.configuration.experimental)
+  const lines = groupPaths(points, groupOf).filter(group => group.points.length > 1 && (!isolate || group.key === active))
   const along = (from: Plotted, to: Plotted) => {
     const steps = Math.ceil(Math.hypot(sx(to) - sx(from), py(to.y) - py(from.y)) / 6)
     return Array.from({ length: steps }, (_, index) => {
@@ -486,7 +491,8 @@ function Scatter({ paired, grouping, points, found, dimensions, axis, scale, spo
       return { left: x - 2, top: y - 2, right: x + 2, bottom: y + 2 }
     })
   }
-  const hint = axis === 'doubt' ? 'Fewer reviews affected' : axis === 'refuted' ? 'Fewer refuted claims' : axis === 'time' ? 'More found faster' : 'More found for less'
+  const selectedName = selected && setupParts(selected.summary.configuration)[grouping]
+  const hint = selectedName || (axis === 'doubt' ? 'Fewer reviews affected' : axis === 'refuted' ? 'Fewer refuted claims' : axis === 'time' ? 'More found faster' : 'More found for less')
   const marks = [
     ...ordered.filter(point => !outside(point)).map(point => ({ left: sx(point) - 10, top: py(point.y) - 10, right: sx(point) + 10, bottom: py(point.y) + 10 })),
     ...(width ? [{ left: plot.left, top: plot.top, right: plot.left + zeroBand + 30 + textWidth(hint), bottom: plot.top + 30 }] : []),
@@ -549,7 +555,10 @@ function Scatter({ paired, grouping, points, found, dimensions, axis, scale, spo
         </button>
       })}
     </Modal>}
-    <span className="better-hint" style={{ left: plot.left + zeroBand + 10, top: plot.top + 8 }}><ArrowUpLeft size={13} aria-hidden="true" />{hint}</span>
+    <span className="better-hint" style={{ left: plot.left + zeroBand + 10, top: plot.top + 8 }}>
+      {selected && selectedName ? <Mark configuration={selected.summary.configuration} color={color(selected)} size={8} /> : <ArrowUpLeft size={13} aria-hidden="true" />}
+      {hint}
+    </span>
   </div>
 }
 

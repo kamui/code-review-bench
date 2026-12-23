@@ -76,7 +76,7 @@ export function Overview({ publishedCount, onRestore, summaries, detection, axis
   const sideBySide = paired && wide
   const chartHeight = phone ? 374 : sideBySide ? 380 : wide && tall ? 552 : 480
   const second = axis === 'cost' ? 'doubt' : axis
-  const secondLabel = { doubt: 'Reviews affected', refuted: 'Refuted claims', time: 'Time', tokens: 'Output tokens' }[second]
+  const secondLabel = { doubt: 'Reviews affected', refuted: 'Refuted claims per review', time: 'Time', tokens: 'Output tokens' }[second]
   const reviewShare = second === 'doubt' && <p>Share of admitted reviews with at least one refuted or unproven claim.</p>
   const limit = phone ? firstRows.phone : firstRows.wide
   const active = focus ?? pinned
@@ -94,7 +94,7 @@ export function Overview({ publishedCount, onRestore, summaries, detection, axis
   const costNote = minimums > 0 && <span className="cost-caveat">
     {plottedCosts.length === 1 ? 'Actual cost' : `${minimums} of ${plottedCosts.length} costs`} may be higher.{' '}
     {canHighlight && <button type="button" className="text-button" aria-pressed={showMinimums}
-      aria-label={showMinimums ? 'Clear highlight of minimum costs' : 'Show which costs are minimums'} onClick={() => setShowMinimums(!showMinimums)}>{showMinimums ? 'Clear highlight' : 'Show which'}</button>}
+      onClick={() => setShowMinimums(!showMinimums)}>{showMinimums ? 'Clear highlight' : 'Show minimums'}</button>}
   </span>
   const costScale = logScale(costs.length ? costs : [0.1, 1])
   const times = summaries.flatMap(summary => { const time = measured(summary.card.time.summary); return time ? [time.q1, time.q3] : [] })
