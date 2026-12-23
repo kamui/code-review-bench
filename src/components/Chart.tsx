@@ -409,7 +409,7 @@ export function Chart({ chosen = [], onPick, onCompare, highlightMinimums, publi
         </div>)}{sharedKey && !belowCost && keyFor(shownAxes)}</div>}
     {phoneKey && view === 'tradeoff' && chosen.length > 0 && <div className="compare-bar compare-tray">{choices}{compare}</div>}
     {hoveredPoint && hovered && <Tooltip pinned={!!pinned && !highlightMinimums} point={hoveredPoint} measure={view === 'tradeoff' ? 'Found' : measure} axes={view === 'tradeoff' ? shownAxes : [axis]} element={hovered.element} />}
-    {view === 'tradeoff' && tops.size > 0 && <Disclosure title={minimumOnly ? 'Compare detection and recorded costs' : 'Compare top and lowest-cost setups'}><div className={lowsAreTops ? 'method-strip lows-are-tops' : 'method-strip'}>
+    {view === 'tradeoff' && tops.size > 0 && <Disclosure title={`Most found and ${lowerFirst(lowest)} for each ${grouping}`}><div className={lowsAreTops ? 'method-strip lows-are-tops' : 'method-strip'}>
       {minimumOnly && <p className="strip-note">A cost marked Min is the minimum known. The actual cost may be higher than another setup’s in the same group.</p>}
       <p className="dots-key-item"><span className="dots-key" aria-hidden="true"><span /><span /><span /></span>Found by each {other} · large dot marks the top setup</p>
       <div className="strip-row strip-head"><span>{byModel ? 'Model' : 'Review method'}</span><span>Top setup (most found)</span>

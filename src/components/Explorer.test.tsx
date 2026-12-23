@@ -412,7 +412,7 @@ describe('overview', () => {
     expect(text(overview)).toMatch(/\d+ of \d+ costs may be higher/)
     expect(main.match(/Fixture D appears only in the full table/g)).toHaveLength(1)
     expect(main.match(/class="method-key".*?<\/aside>/)?.[0]).not.toContain('only in the full table')
-    expect(text(overview)).toContain('Compare detection and recorded costs')
+    expect(text(overview)).toContain('Most found and lowest recorded cost for each model')
     const methods = markup(fixture, 'scorecard', { chart: 'skills' })
     expect(methods).toContain('checked="" value="method"')
     expect(methods).toContain('aria-label="Lines connect models tested with the same method"')
