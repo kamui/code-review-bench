@@ -94,7 +94,8 @@ struct Fake {
     clock: Mutex<f64>,
     together: usize,
     preflight_together: usize,
-    preflights: Condvar,
+    prepare_together: usize,
+    step_started: Condvar,
     /// This target's preflight ends only once this many preflights have started.
     preflight_outlasts: Option<(&'static str, usize)>,
     running: Mutex<usize>,
@@ -302,6 +303,26 @@ impl Effects for Fake {
             let peak = peaks.entry(step.clone()).or_default();
             *peak = (*peak).max(*count);
         }
+        let together = match step.as_str() {
+            "preflight" => self.preflight_together,
+            "prepare" => self.prepare_together,
+            _ => 1,
+        };
+        if together > 1 {
+            self.step_started.notify_all();
+            let (_peaks, waited) = self
+                .step_started
+                .wait_timeout_while(
+                    self.peaks.lock().unwrap(),
+                    Duration::from_secs(5),
+                    |peaks| peaks[&step] < together,
+                )
+                .unwrap();
+            assert!(
+                !waited.timed_out(),
+                "expected {together} concurrent {step} steps"
+            );
+        }
         if args[1].starts_with("prepare") {
             let mut unmapped = self.unmapped.lock().unwrap();
             unmapped.0 += 1;
@@ -320,16 +341,6 @@ impl Effects for Fake {
         }
         let code = match args[1].as_str() {
             "preflight" => {
-                self.preflights.notify_all();
-                let (peaks, _) = self
-                    .preflights
-                    .wait_timeout_while(
-                        self.peaks.lock().unwrap(),
-                        Duration::from_secs(5),
-                        |peaks| peaks["preflight"] < self.preflight_together,
-                    )
-                    .unwrap();
-                drop(peaks);
                 if let Some((target, count)) = self.preflight_outlasts
                     && args.windows(2).any(|pair| pair == ["--target", target])
                 {
@@ -546,7 +557,8 @@ impl Bench {
                 clock: Mutex::new(1_000_000.0),
                 together: 1,
                 preflight_together: 1,
-                preflights: Condvar::new(),
+                prepare_together: 1,
+                step_started: Condvar::new(),
                 preflight_outlasts: None,
                 running: Mutex::new(0),
                 joined: Condvar::new(),
@@ -1878,6 +1890,7 @@ fn a_failed_empty_mapping_stops_the_queue() {
 fn four_workers_prepare_dispatch_and_archive_at_once_with_one_mapper() {
     let targets = ["t1", "t2", "t3", "t4", "t5", "t6", "t7", "t8"];
     let mut bench = Bench::new(&targets, CLAUDE);
+    bench.fake.prepare_together = 4;
     bench.fake.together = 4;
     bench.script().hold = Duration::from_millis(200);
     assert_eq!(bench.run_with(None, 4, None), Ok(0));
@@ -1889,7 +1902,7 @@ fn four_workers_prepare_dispatch_and_archive_at_once_with_one_mapper() {
     assert!(overlapped.contains(&("prepare".into(), "dispatch".into())));
     assert!(!overlapped.contains(&("map".into(), "map".into())));
     assert_eq!(bench.fake.peaks.lock().unwrap()["map"], 1);
-    assert!(bench.fake.peaks.lock().unwrap()["prepare"] <= BACKGROUND_STEPS);
+    assert_eq!(bench.fake.peaks.lock().unwrap()["prepare"], 4);
     assert_eq!(bench.fake.calls("prepare").len(), targets.len());
     assert_eq!(bench.fake.calls("map").len(), targets.len());
     for row in list(&status, "batches").unwrap() {

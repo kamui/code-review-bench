@@ -27,8 +27,8 @@ const BLOCKED_CHECK: &str = "blocked-check";
 const QUOTA_STOP_PERCENT: f64 = 95.0;
 const QUOTA_MAX_AGE_SECONDS: f64 = 300.0;
 const DEFAULT_TIMEOUT_SECONDS: u64 = 900;
-/// The `grade prepare` steps, and apart from them the archive steps, that run at once beside the paid sessions.
 const BACKGROUND_STEPS: usize = 2;
+const MAX_PREFLIGHT_WORKERS: usize = 4;
 const RETRIES_PER_BATCH: usize = 1;
 const MAX_RETRIES: usize = 8;
 const SIGN_IN_POLL_SECONDS: f64 = 300.0;
@@ -1887,7 +1887,7 @@ impl<'e> Controller<'e> {
         }
         // Each process loads the current inventory and may build a toolchain. Bound their
         // memory even when a larger host requests more concurrent grader sessions.
-        let width = workers.clamp(1, 4);
+        let width = workers.clamp(1, MAX_PREFLIGHT_WORKERS);
         let total = runs
             .iter()
             .map(|(_, _, targets)| targets.len())
@@ -2365,8 +2365,8 @@ impl<'e> Controller<'e> {
     }
 
     /// Stage the rows at the head of the queue, as many as `workers` and the limit allow, so each has a prepared
-    /// workspace waiting when a dispatch slot frees; the `grade prepare` steps to start, at most `BACKGROUND_STEPS` at
-    /// once. Batches waiting to be mapped still hold a workspace, so they leave less room ahead and at most twice
+    /// workspace waiting when a dispatch slot frees; idle grader slots may prepare their first workspaces together.
+    /// Batches waiting to be mapped still hold a workspace, so they leave less room ahead and at most twice
     /// `workers` exist.
     fn prefetch(&mut self, limit: Option<usize>, workers: usize) -> R<Vec<(usize, Job)>> {
         let unfinished = self.unfinished();
@@ -2374,11 +2374,15 @@ impl<'e> Controller<'e> {
             Some(limit) => limit.saturating_sub(self.completed + unfinished),
             None => usize::MAX,
         };
-        let room = room.min((2 * workers).saturating_sub(unfinished));
+        let idle = workers
+            .min(MAX_PREFLIGHT_WORKERS)
+            .saturating_sub(unfinished + self.prepared.len());
+        let prepare_width = BACKGROUND_STEPS.max(idle);
+        let room = room.min(workers.saturating_mul(2).saturating_sub(unfinished));
         let ahead: Vec<usize> = self.queue.iter().copied().take(workers.min(room)).collect();
         let mut jobs = Vec::new();
         for index in ahead {
-            if self.stopped.is_some() || self.preparing.len() >= BACKGROUND_STEPS {
+            if self.stopped.is_some() || self.preparing.len() >= prepare_width {
                 break;
             }
             if self.preparing.contains(&index) || self.prepared.contains(&index) {

@@ -126,7 +126,7 @@ The workspace and archive roots are relative to the repository. Optional `cacheR
 
 One coordinator process holds `controller.lock` in the queue directory. It alone writes `status.json`, reservations and current grades, and it runs every `bench-tools grade map` itself, one at a time. A worker only runs `bench-tools grade dispatch` for the one batch it was given. Background threads prepare and archive batches, so a free dispatch slot does not wait for either step:
 
-- They run `bench-tools grade prepare` for the batches at the head of the queue, at most `--workers` batches ahead and two at once. A batch is reserved only after its preparation finishes and its key passes the checks below. A failed preparation stops new launches.
+- They run `bench-tools grade prepare` for the batches at the head of the queue, at most `--workers` batches ahead. Up to four idle worker slots can prepare their first workspaces together. Once all slots have work, at most two preparations run beside them. A batch is reserved only after its preparation finishes and its key passes the checks below. A failed preparation stops new launches.
 - They archive each mapped or blocked-check attempt after `grade map` has finished with it, two at a time. The coordinator checks the hashes of each archive and its `evidence.json` before it records them. The run ends only after every archive is done, and a failed archive ends it as a failure with exit 2. A restart archives every mapped or blocked-check row that has no `evidence` field.
 
 A second controller on the same directory exits 2.
