@@ -26,7 +26,7 @@ const markup = (dataset: Dataset, view: Page, search: ExplorerSearch = {}) => re
   <Dashboard dataset={dataset} page={view} search={search} onSearch={() => {}} now={now} /></MantineProvider></RouterContextProvider>)
 const page = (dataset: Dataset) => text(`${markup(dataset, 'scorecard', { dimension: 'table' })} ${markup(dataset, 'tasks')}`)
 
-function chart(dataset: Dataset, detection: DetectionView, view: 'setups' | 'tradeoff' = 'setups', axis: 'cost' | 'refuted' = 'cost', omit: string[] = [], highlightMinimums = false) {
+function chart(dataset: Dataset, detection: DetectionView, view: 'setups' | 'tradeoff' = 'setups', axis: 'cost' | 'refuted' = 'cost', omit: string[] = [], highlight: 'minimums' | 'frontier' | null = null) {
   const selected = dataset.configurations.filter(configuration => !configuration.experimental && !omit.includes(configuration.id))
   const board = leaderboard(dataset, { selected: selected.map(configuration => configuration.id), candidateTaskIds: dataset.tasks.map(item => item.id), concern: null })
   const common = matched(dataset, selected.map(configuration => configuration.id), board.selection, 'refuted')
@@ -35,7 +35,7 @@ function chart(dataset: Dataset, detection: DetectionView, view: 'setups' | 'tra
     return card.configurationId === configuration.id && refuted ? [summarize(configuration, card, detection, refuted.equalPr)] : []
   }))
   return text(renderToStaticMarkup(<MantineProvider><Chart summaries={summaries} detection={detection} matching={{ included: common.included.length, excluded: common.excluded.length }}
-    axis={axis} view={view} highlightMinimums={highlightMinimums} onSelect={() => {}} /></MantineProvider>))
+    axis={axis} view={view} highlight={highlight} onSelect={() => {}} /></MantineProvider>))
 }
 
 function panels(dataset: Dataset, taskIds = dataset.tasks.map(item => item.id)) {
@@ -571,8 +571,11 @@ describe('chart', () => {
     expect(setups).toContain('a Nothing cheaper finds more 100.0% Min $0.75 b Nothing cheaper finds more 50.0% $1.00')
     expect(setups).toContain('Min means actual cost may be higher.')
     const overview = chart(dataset, { band: 'all', estimator: 'equalProblem' }, 'tradeoff')
-    const minimums = chart(dataset, { band: 'all', estimator: 'equalProblem' }, 'tradeoff', 'cost', [], true)
+    const minimums = chart(dataset, { band: 'all', estimator: 'equalProblem' }, 'tradeoff', 'cost', [], 'minimums')
     expect(minimums).toContain('Setup Found Min cost a 100.0% $0.75 Partial usage records')
+    const frontier = chart(dataset, { band: 'all', estimator: 'equalProblem' }, 'tradeoff', 'cost', [], 'frontier')
+    expect(frontier).toContain('Nothing cheaper finds more Setup Found Cost a 100.0% Min $0.75 b 50.0% $1.00 Each found more problems than every cheaper setup. A dashed ring rests on a minimum cost')
+    expect(whole).toContain('Nothing cheaper finds more')
     expect(overview).toContain('Min $0.75')
     expect(overview.match(/Min means actual cost may be higher/g)).toHaveLength(1)
     expect(setups).not.toContain('No cost per trial for a')

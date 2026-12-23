@@ -1,4 +1,4 @@
-import { useContext, useState } from 'react'
+import { useContext, useEffect, useState } from 'react'
 import type { ReactNode } from 'react'
 import { ArrowLeftRight, ArrowUp, ChartNoAxesCombined, ChevronDown, ChevronRight, CircleCheck, ScanSearch, TableProperties } from 'lucide-react'
 import { Combobox, Group, Menu, Paper, Select, Stack, Switch, Table, Tabs, Text, Title, VisuallyHidden, useCombobox } from '@mantine/core'
@@ -350,6 +350,8 @@ export function MethodologyViews({ fullTable, dataset, configurations, cards, se
             <span>A minus B</span>
             <b><Value cell={gap} /></b>
           </div>
+          {advice && <div className="compare-verdict"><Text size="sm" fw={700}>What the evidence supports</Text>{recommendation('Serious problems', advice.impact)}{recommendation('Claim reliability', advice.reliability)}
+            <Text size="xs" c="dimmed" className="footnote">A preference is limited to its own dimension. Nothing here names a best setup overall.</Text></div>}
           <DeltaPlot comparison={comparison} name={name} colorA={tint(a)} colorB={tint(b)} onInspect={id => onInspect({ kind: 'task', id })} />
           {comparison.pending > 0 && <Text size="sm">Pending comparisons on {comparison.pending} PRs.</Text>}
           {comparison.aggregationSensitive.kind === 'available' && comparison.aggregationSensitive.value && <Text size="sm">The two averages order these setups differently.</Text>}
@@ -358,8 +360,6 @@ export function MethodologyViews({ fullTable, dataset, configurations, cards, se
             {omissionRange && <Text size="sm" c="dimmed">Leaving one PR out at a time gives a range of {signed(omissionRange.low * 100)} to {signed(omissionRange.high * 100)}. This measures sensitivity to these PRs, not a confidence interval.</Text>}
           </Disclosure>
           {[a, b].map(side => side.card.detection[band].zeroCredit.reason && <Text size="sm" key={side.configuration.id}>{side.configuration.short}: {side.card.detection[band].zeroCredit.reason}</Text>)}
-          {advice && <div className="compare-block"><Text size="sm" fw={700}>What the evidence supports</Text>{recommendation('Serious problems', advice.impact)}{recommendation('Claim reliability', advice.reliability)}
-            <Text size="xs" c="dimmed" className="footnote">A preference is limited to its own dimension. Nothing here names a best setup overall.</Text></div>}
           <div className="compare-block"><Text size="sm" fw={700}>Comparison conditions</Text>
             {differences.length ? <ul className="reason-list">{differences.map(difference => <li key={difference.name}>{difference.name}: {difference.values.map(row => `${row.value} (${row.configuration.short})`).join(' against ')}</li>)}</ul>
               : <Text size="sm">The recorded client, effort, permissions and billing basis match.</Text>}
@@ -414,6 +414,7 @@ function SetupPicker({ side, current, other, options, onSelect }: {
       setSearch('')
     },
   })
+  useEffect(() => { if (search) picker.selectFirstOption() }, [search])
   const terms = search.trim().toLowerCase().split(/\s+/)
   const matches = options.filter(({ configuration }) => {
     const name = `${setupLabel(configuration)} ${compactSetupLabel(configuration)}`.toLowerCase()
@@ -428,7 +429,7 @@ function SetupPicker({ side, current, other, options, onSelect }: {
   }}>
     <Combobox.Target targetType="button" aria-expanded={picker.dropdownOpened}>
       <button type="button" className="setup-picker" data-empty={!current || undefined} onClick={() => picker.toggleDropdown()}>
-        <span className="picker-heading">{current && <Mark configuration={current} color={seriesColor(current, grouping)} size={8} />}Setup {side}<ChevronDown size={14} aria-hidden="true" /></span>
+        <span className="picker-heading">{current && <Mark configuration={current} color={seriesColor(current, grouping)} size={9} hollow={side === 'B'} />}Setup {side}<ChevronDown size={14} aria-hidden="true" /></span>
         {current ? <SetupName configuration={current} mark={false} /> : <span className="setup-name">Choose a setup</span>}
       </button>
     </Combobox.Target>

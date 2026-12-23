@@ -82,7 +82,9 @@ function InspectionBody({ dataset, results, band, estimator, configuration, task
   const attemptGroups = Array.from(groups, ([group, items]) => ({ group, items: items.sort((left, right) => left.label.localeCompare(right.label, 'en', { numeric: true })) }))
     .sort((left, right) => left.group.localeCompare(right.group))
   const opening = attemptGroups[0]?.items
+  const compared = task && pair ? outcomes.find(outcome => outcome.configurationId === pair[0])?.attemptIds : undefined
   const attemptId = attempts.find(item => item.id === inspection.attemptId)?.id
+    ?? attempts.find(item => item.complete && compared?.includes(item.id))?.id
     ?? opening?.find(item => attempts.find(entry => entry.id === item.value)?.complete)?.value ?? opening?.[0]?.value ?? null
   const currentGroup = attemptGroups.find(entry => entry.items.some(item => item.value === attemptId))?.group
   const [detail, setDetail] = useState<AttemptDetail | null>(null)
@@ -162,12 +164,14 @@ function InspectionBody({ dataset, results, band, estimator, configuration, task
                 {item.claims?.map(claim => <Paper withBorder p="sm" key={claim.id}><Stack gap="xs">
                   <Group gap={6}><Outcome assignment={claim.assignment} /></Group>
                   {claim.quote.trim() !== item.claim.trim() && <Text size="sm" component="div"><Markdown text={claim.quote} /></Text>}<Text size="sm" component="div"><Markdown text={claim.notes} /></Text>
+                  <Text size="xs">Fix sufficiency: {claim.fix_sufficiency}</Text>
+                  <Disclosure title="Grading record"><Stack gap="xs" className="disclosure-body">
                   {claim.knownProblems?.map(fact => <Text size="xs" key={fact.familyId}>{familyName(fact.familyId)}: says what goes wrong, {fact.saysWhat}; identifies the cause, {fact.identifiesCause}. {fact.reason}</Text>)}
                   {claim.preExistingProblems?.map(fact => <Text size="xs" key={fact.problemId}>Pre-existing problem {fact.problemId}: says what goes wrong, {fact.saysWhat}; identifies the cause, {fact.identifiesCause}. {fact.reason}</Text>)}
                   {claim.preExistingCandidateId && <Text size="xs">Pre-existing-problem candidate {claim.preExistingCandidateId} awaits admission and does not count as raised.</Text>}
                   {claim.canonical_claim_id && <Text size="xs" c="dimmed">Shared claim: {claim.canonical_claim_id}{claim.rulingUrl && <> · <a href={claim.rulingUrl} target="_blank" rel="noreferrer">Saved ruling</a></>}</Text>}
                   {claim.evidence.map((evidence, i) => <Text size="xs" key={i}>{evidence}</Text>)}
-                  <Text size="xs">Fix sufficiency: {claim.fix_sufficiency}</Text>
+                  </Stack></Disclosure>
                 </Stack></Paper>)}
                 <Text size="sm"><strong>Fix suggestion: </strong>{item.proposedFix ? <Rich text={item.proposedFix} /> : 'No separate suggestion captured. The assessment may discuss a remedy embedded in the finding.'}</Text>
                 <Badge variant="outline" color="gray" size="sm" radius="sm">Fix sufficiency: {humanize(item.fixSufficiency)}</Badge>
@@ -271,22 +275,24 @@ function SetupResults({ result, band, estimator }: { result?: SetupResult; band:
 function TaskResults({ task, results, band, onOpen, pair }: { pair?: [string, string]; task: Task; results: SetupResult[]; band: Band; onOpen: (attemptId: string) => void }) {
   const grouping = useContext(SeriesGrouping)
   const side = (id: string) => pair?.includes(id) ? pair.indexOf(id) : 2
+  const [showAll, setShowAll] = useState(!pair)
   const rows = results.flatMap(({ configuration, card }) => {
     const row = card.tasks.find(item => item.taskId === task.id)
     return row ? [{ configuration, row }] : []
   }).sort((left, right) => side(left.configuration.id) - side(right.configuration.id) || (measured(right.row.bands[band].recall) ?? -1) - (measured(left.row.bands[band].recall) ?? -1) || left.configuration.short.localeCompare(right.configuration.short))
   if (!rows.length) return null
   return <Paper withBorder radius="md" className="task-results">
-    <Text size="sm" fw={700}>{foundLabels[band]} on this PR</Text><Text size="xs" c="dimmed">{pair ? 'Your A/B pair, then the other selected setups by most found.' : 'Selected setups, most found first.'}</Text>
-    <ul>{rows.map(({ configuration, row }) => {
+    <Text size="sm" fw={700}>{foundLabels[band]} on this PR</Text><Text size="xs" c="dimmed">{pair ? showAll ? 'Your A/B pair, then the other selected setups by most found.' : 'Your A/B pair.' : 'Selected setups, most found first.'}</Text>
+    <ul>{rows.filter(({ configuration }) => showAll || side(configuration.id) < 2).map(({ configuration, row }) => {
       const first = row.trials.find(trial => trial.attemptId)?.attemptId
       const cell = share(row.bands[band].recall, row.bands[band].zeroCredit.reason)
       const letter = ['A', 'B'][side(configuration.id)]
       return <li key={configuration.id} data-side={letter}><span className="task-result-name">{letter && <b className="pair-letter">{letter}</b>}<SetupName configuration={configuration} /></span>
         <span className="task-result-value"><Value cell={cell} />{typeof cell !== 'string' && cell.fraction !== undefined && <span className="cell-bar" aria-hidden="true"><span style={{ width: `${cell.fraction * 100}%`, background: seriesColor(configuration, grouping) }} /></span>}</span>
         <span className="task-result-trials">{row.trials.filter(trial => trial.state === 'admitted').length} of {row.trials.length} trials admitted</span>
-        {first && <Button variant="subtle" size="compact-xs" onClick={() => onOpen(first)}>Reviews</Button>}</li>
+        {first && <Button variant="subtle" size="compact-xs" aria-label={`Reviews by ${setupLabel(configuration)}`} onClick={() => onOpen(first)}>Reviews</Button>}</li>
     })}</ul>
+    {pair && rows.length > 2 && <button type="button" className="text-button show-rows" aria-expanded={showAll} onClick={() => setShowAll(!showAll)}>{showAll ? 'Show only A and B' : `Show the other ${rows.length - 2} setups`}</button>}
   </Paper>
 }
 
