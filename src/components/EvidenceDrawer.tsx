@@ -118,7 +118,7 @@ function InspectionBody({ dataset, results, band, estimator, configuration, task
       <Text size="xs" c="dimmed">Revision {task.head.slice(0, 10)}. Each reference shows its own eligibility and impact state.</Text>
       <TaskResults task={task} results={results} band={band} pair={pair} onOpen={attemptId => onChange({ ...inspection, attemptId, tab: 'reviews' })} /></>}
     <Tabs className="drawer-tabs" value={tab} onChange={value => { const next = drawerTabs.find(item => item === value); if (next) onChange({ ...inspection, tab: next }) }}>
-      <Tabs.List><Tabs.Tab value="reviews">Reviews ({attempts.length})</Tabs.Tab><Tabs.Tab value="references">References<span className="wide-only"> and candidates</span></Tabs.Tab><Tabs.Tab value="coverage">Coverage<span className="wide-only"> and failures</span></Tabs.Tab></Tabs.List>
+      <Tabs.List><Tabs.Tab value="reviews">Attempts ({attempts.length})</Tabs.Tab><Tabs.Tab value="references">References<span className="wide-only"> and candidates</span></Tabs.Tab><Tabs.Tab value="coverage">Coverage<span className="wide-only"> and failures</span></Tabs.Tab></Tabs.List>
       <Tabs.Panel value="reviews" pt="lg">
         <Stack gap="md">
           <Select label="Review attempt" description={currentGroup} searchable value={attemptId} onChange={value => onChange({ ...inspection, attemptId: value ?? undefined })}
@@ -172,7 +172,7 @@ function InspectionBody({ dataset, results, band, estimator, configuration, task
           </>}
         </Stack>
       </Tabs.Panel>
-      <Tabs.Panel value="references" pt="lg">{currentTask && <Stack><Title order={4}>{currentTask.repo}</Title>
+      <Tabs.Panel value="references" pt="lg">{currentTask && <Stack><Title order={3} size="h4">{taskName(currentTask.id)}</Title>
         {!currentTask.families.length && <Alert color="gray">{controlText[currentTask.control]} {currentTask.controlReason}.
           {currentTask.controlRulingUrl && <> <a href={currentTask.controlRulingUrl} target="_blank" rel="noreferrer">Saved control ruling</a></>}</Alert>}
         <Accordion variant="separated">{currentTask.families.map(defect => <Accordion.Item key={defect.id} value={defect.id}>
@@ -184,7 +184,7 @@ function InspectionBody({ dataset, results, band, estimator, configuration, task
           </Stack></Accordion.Panel>
         </Accordion.Item>)}</Accordion>
         <PreExistingCatalog task={currentTask} />
-        {novel.length > 0 && <><Title order={5}>Candidates awaiting a ruling</Title>
+        {novel.length > 0 && <><Title order={4} size="h5">Candidates awaiting a ruling</Title>
           {novel.map(candidate => <Paper withBorder p="sm" key={candidate.id}><Text size="xs" c="dimmed">{candidate.id} · recorded {candidate.recordedAt.slice(0, 10)}, {candidate.ageDays} {candidate.ageDays === 1 ? 'day' : 'days'} ago</Text>
             <Text size="sm">{candidate.claim}</Text><Text size="sm"><strong>Evidence limits: </strong><Referenced text={candidate.limits} task={currentTask} /></Text><Text size="sm"><strong>Decision relevance: </strong><Referenced text={candidate.relevance} task={currentTask} /></Text></Paper>)}</>}
         <Group><Button component="a" href={currentTask.registerUrl} target="_blank" rel="noreferrer" variant="subtle" size="xs" leftSection={<ExternalLink size={14} />}>Open current reference records</Button></Group>
@@ -209,7 +209,7 @@ function InspectionBody({ dataset, results, band, estimator, configuration, task
 export function PreExistingCatalog({ task }: { task: Task }) {
   if (!task.preExistingProblems?.length) return null
   return <>
-    <Title order={5}>Approved pre-existing problems</Title>
+    <Title order={4} size="h5">Approved pre-existing problems</Title>
     <Text size="sm">These problems predate the change and are separate from the reference problems. Raising one is counted separately; silence creates no miss.</Text>
     <Accordion variant="separated">{task.preExistingProblems.map(problem => <Accordion.Item key={problem.id} value={problem.id}>
       <Accordion.Control><Text size="xs" c="dimmed">{problem.id} / Impact {bandLabels[problem.impact]}</Text><Text size="sm" fw={560}>{problem.title}</Text></Accordion.Control>
@@ -235,10 +235,13 @@ function SetupResults({ result, band, estimator }: { result?: SetupResult; band:
     { label: cost.kind === 'atLeast' ? 'Minimum cost per trial' : 'Cost per trial',
       cell: cost.kind === 'atLeast' ? price(cost.value) : reading(cost, price) },
     { label: 'Median time', cell: reading(card.time.summary, value => duration(value.median)) },
+    { label: 'Usable reviews', cell: `${card.delivery.admitted} of ${card.delivery.scheduled}` },
   ]
+  const missing = items.flatMap(item => typeof item.cell !== 'string' && item.cell.text === 'Unavailable' && item.cell.reason ? [`${item.label} is unavailable: ${lowerFirst(item.cell.reason)}`] : [])
   return <><dl className="setup-results">{items.map(item => <div key={item.label}><dt>{item.label}</dt><dd><Value cell={item.cell} /></dd></div>)}</dl>
     <Text size="xs" c="dimmed">{foundLabels[band]} with {estimatorLabels[estimator]}. “Reviews affected” is the share of admitted reviews with a refuted or unproven claim.
-      {cost.kind === 'atLeast' && <> {cost.reason}</>}</Text></>
+      {card.delivery.admitted < card.delivery.scheduled && ' Trials without a usable review count as catching nothing.'}
+      {cost.kind === 'atLeast' && <> {cost.reason}</>}{missing.map(reason => ` ${reason}`)}</Text></>
 }
 
 function TaskResults({ task, results, band, onOpen, pair }: { pair?: [string, string]; task: Task; results: SetupResult[]; band: Band; onOpen: (attemptId: string) => void }) {

@@ -212,7 +212,7 @@ export function Chart({ chosen = [], onPick, onCompare, highlightMinimums, publi
   const removePick = (id: string) => onPick?.(chosen.filter(setup => setup.id !== id).map(setup => setup.id))
   const compareLabel = ['Compare setups', 'Find setup B', 'Compare A/B'][chosen.length]
   const CompareIcon = chosen.length === 1 ? Search : ArrowLeftRight
-  const compare = canCompare && <button type="button" className="text-button chart-compare" aria-label={compareLabel}
+  const compare = canCompare && <button type="button" className="text-button chart-compare" aria-label={phoneKey && chosen.length === 1 ? 'Find B in all setups' : compareLabel}
     onClick={() => {
       if (chosen.length) {
         onCompare(chosen[0]!.id, chosen[1]?.id)
@@ -222,7 +222,7 @@ export function Chart({ chosen = [], onPick, onCompare, highlightMinimums, publi
     <CompareIcon size={14} aria-hidden="true" />{phoneKey ? ['Compare', 'Find B', 'Compare A/B'][chosen.length] : compareLabel}
   </button>
   const menuLabel = pinned ? `Pick B from another ${grouping}` : `Find ${grouping}`
-  const groupMenu = phoneKey && <Menu position="top-start" width="min(358px, 100vw - 24px)" withInitialFocusPlaceholder={false} returnFocus={false} middlewares={{ flip: true, shift: true, size: { padding: 12, apply: ({ availableHeight, elements }) => {
+  const groupMenu = phoneKey && <Menu position="top-start" width="min(358px, 100vw - 24px)" portalProps={{ target: '.main-content' }} withInitialFocusPlaceholder={false} returnFocus={false} middlewares={{ flip: true, shift: true, size: { padding: 12, apply: ({ availableHeight, elements }) => {
     elements.floating.style.maxHeight = `${Math.min(availableHeight, 500)}px`
   } } }} onClose={() => menuRef.current?.focus({ preventScroll: true })}>
     <Menu.Target><button ref={menuRef} type="button" className="find-group" aria-label={menuLabel}>
@@ -315,8 +315,8 @@ export function Chart({ chosen = [], onPick, onCompare, highlightMinimums, publi
           <div className="key-links">
             {axes.length === 1 && (axes[0] === 'doubt' || axes[0] === 'refuted')
               ? <strong>Highlight a {grouping} to connect its setups</strong> : lineKey}
-            {jump && <a className="chart-jump" href={costKey ? '#measure-comparison' : '#measure-lead'} aria-label={costKey ? `${pair === 'doubt' ? 'Affected' : lowValueHeads[pair]}, go to the ${lowerFirst(shortAxis[pair])} chart` : undefined}>
-              {costKey ? <>{pair === 'doubt' ? 'Affected' : lowValueHeads[pair]}<ArrowDown size={14} aria-hidden="true" /></> : <>Cost chart<ArrowUp size={14} aria-hidden="true" /></>}
+            {jump && <a className="chart-jump" href={costKey ? '#measure-comparison' : '#measure-lead'} aria-label={costKey ? `Second chart, ${lowerFirst(shortAxis[pair])}` : undefined}>
+              {costKey ? <>Second chart<ArrowDown size={14} aria-hidden="true" /></> : <>Cost chart<ArrowUp size={14} aria-hidden="true" /></>}
             </a>}
             {costKey && !chosen.length && compare}
           </div>
@@ -469,7 +469,7 @@ function deliveryNote({ admitted, trials }: Summary) {
 
 function Undelivered({ summary }: { summary: Summary }) {
   const note = deliveryNote(summary)
-  return note && <span className="undelivered" title={note}> · {summary.admitted}/{summary.trials} reviews</span>
+  return note && <span className="undelivered" title={note}>{summary.admitted}/{summary.trials} reviews</span>
 }
 
 const Marked = ({ text }: { text: string }) => isMinimum(text) ? <><span className="minimum">{minimum('')}</span>{text.slice(minimum('').length)}</> : text

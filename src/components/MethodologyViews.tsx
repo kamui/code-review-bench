@@ -442,8 +442,8 @@ function SetupPicker({ side, current, other, options, onSelect }: {
             }
           }} />
         <p className="option-columns" aria-hidden="true"><span>Found</span><span>Cost</span></p>
-        <Combobox.Options aria-label={`Setup ${side}`}>
-          {matches.length ? groups.map(({ name, setups }) => <Combobox.Group key={name} label={name}>
+        {matches.length ? <Combobox.Options aria-label={`Setup ${side}`}>
+          {groups.map(({ name, setups }) => <Combobox.Group key={name} label={name}>
             {setups.map(({ configuration, found, cost, bounded }) => {
               const { method, model, effort } = setupParts(configuration)
               const taken = configuration.id === other
@@ -454,8 +454,8 @@ function SetupPicker({ side, current, other, options, onSelect }: {
                 {!taken && <span className="option-cost">{bounded && <small>{minimum('')}</small>}{cost}<VisuallyHidden> per trial</VisuallyHidden></span>}
               </Combobox.Option>
             })}
-          </Combobox.Group>) : <Combobox.Empty>No matching setup</Combobox.Empty>}
-        </Combobox.Options>
+          </Combobox.Group>)}
+        </Combobox.Options> : <Combobox.Empty role="status">No matching setup</Combobox.Empty>}
       </section>
     </Combobox.Dropdown>
   </Combobox>

@@ -181,7 +181,7 @@ export function Overview({ ref, onCompare, publishedCount, onRestore, summaries,
 
   return <div className="overview" data-focusing={active ? '' : undefined} onMouseLeave={() => { setTip(null); setFocus(null) }}>
     <div className="measure-grid">
-      <section className="measure-card lead-card" data-paired={sideBySide || undefined} data-lead aria-labelledby="measure-lead">
+      <section className="measure-card lead-card" data-paired={sideBySide || undefined} data-lead {...sideBySide ? { 'aria-label': `Cost and ${lowerFirst(secondLabel)} against ${lowerFirst(foundLabels[detection.band])}` } : { 'aria-labelledby': 'measure-lead' }}>
         <header className="measure-head">
           <div className="lead-title">
             <h3 id="measure-lead" tabIndex={-1}>{!sideBySide && 'Cost vs '}{foundLabels[detection.band]}</h3>
