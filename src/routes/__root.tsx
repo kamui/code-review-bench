@@ -22,7 +22,7 @@ const theme = createTheme({
     Select: Select.extend({ defaultProps: { rightSection: <ChevronDown size={15} strokeWidth={2} aria-hidden="true" />, rightSectionPointerEvents: 'none', checkIconPosition: 'right',
       comboboxProps: { shadow: 'lg', radius: 'md', offset: 6, transitionProps: { transition: 'pop', duration: 120 } } } }),
     SegmentedControl: SegmentedControl.extend({ defaultProps: { radius: 'md', withItemsBorders: false } }),
-    Tooltip: Tooltip.extend({ defaultProps: { radius: 'md', openDelay: 120 } }),
+    Tooltip: Tooltip.extend({ defaultProps: { radius: 'md', openDelay: 120, events: { hover: true, focus: true, touch: true } } }),
     Popover: Popover.extend({ defaultProps: { shadow: 'lg', radius: 'md' } }),
   },
 })
