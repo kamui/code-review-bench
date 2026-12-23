@@ -50,7 +50,7 @@ The reviews are spread over 2026-12-23, because plan limits paused the queue fiv
 | Launching | Queue | Why it stopped |
 | --- | --- | --- |
 | 05:54 to 06:23 | v1, 95% stop | The 5-hour limit refused a request of Sonnet `att-005` |
-| 09:27 to 09:31 | v1 | The weekly meter's 95% stop |
+| 09:23 to 09:31 | v1 | The weekly meter's 95% stop |
 | 09:37 to 10:55 | v2, 99% stop | The weekly meter's 99% stop; the owner then applied a plan reset |
 | 11:26 to 13:28 | v2 | The 5-hour meter's 99% stop |
 | 15:51 to 18:30 | v2 | The 5-hour meter's 99% stop |
