@@ -18,6 +18,7 @@ use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::time::Duration;
 
@@ -410,7 +411,7 @@ impl Effects for Host {
         let (selected, documents) =
             current_grading::load_current(&root, current, true).map_err(failed)?;
         current_grading::coverage_status(&selected, &documents).map_err(failed)?;
-        current_grading::fingerprints(&root, current).map_err(failed)
+        current_grading::fingerprint_rows(&root, &selected, &documents).map_err(failed)
     }
 
     fn meters(&self, clients: &[Pinned], path: &OsStr) -> Result<Value, Unreadable> {
@@ -1005,6 +1006,8 @@ struct Controller<'e> {
     preparing: BTreeSet<usize>,
     prepared: HashSet<usize>,
     deterministic: HashSet<usize>,
+    /// Settled sessions and prepared empty batches waiting for the coordinator to map them.
+    unmapped: VecDeque<(usize, PathBuf)>,
     /// Mapped or blocked attempts waiting for their archive, and the number being archived.
     unarchived: VecDeque<(usize, PathBuf)>,
     archiving: usize,
@@ -1247,6 +1250,7 @@ impl<'e> Controller<'e> {
             preparing: BTreeSet::new(),
             prepared: HashSet::new(),
             deterministic: HashSet::new(),
+            unmapped: VecDeque::new(),
             unarchived: VecDeque::new(),
             archiving: 0,
             retries_per_batch,
@@ -1507,7 +1511,7 @@ impl<'e> Controller<'e> {
             if remaining <= 0.0 {
                 break;
             }
-            if !self.active.is_empty() {
+            if !self.active.is_empty() || !self.unmapped.is_empty() {
                 return Ok(false);
             }
             if !announced {
@@ -1581,9 +1585,9 @@ impl<'e> Controller<'e> {
             })
     }
 
+    /// Settle an ended session from its receipt: a good one waits to be mapped, and any other is retried or stops the
+    /// queue.
     fn settle(&mut self, index: usize, attempt: &Path, code: i32) -> R<()> {
-        let (run, target) = self.batch(index);
-        let work = resolved(&attempt.join("work"))?;
         let receipt = attempt.join("work/dispatch.json");
         let workspace = self.relative(attempt)?;
         self.set(index, "workspace", string(workspace));
@@ -1633,6 +1637,31 @@ impl<'e> Controller<'e> {
                 );
             }
         }
+        self.unmapped.push_back((index, attempt.to_path_buf()));
+        Ok(())
+    }
+
+    /// Map the batch that has waited longest; false when none waits.
+    fn map_next(&mut self) -> R<bool> {
+        let Some((index, attempt)) = self.unmapped.pop_front() else {
+            return Ok(false);
+        };
+        let outcome = if self.deterministic.contains(&index) {
+            self.file_empty(index, &attempt)
+        } else {
+            self.file(index, &attempt)
+        };
+        let label = self.label(index);
+        self.guarded(&label, outcome)?;
+        Ok(true)
+    }
+
+    /// Map a settled session's verdicts.
+    fn file(&mut self, index: usize, attempt: &Path) -> R<()> {
+        let (run, target) = self.batch(index);
+        let work = resolved(&attempt.join("work"))?;
+        let receipt = attempt.join("work/dispatch.json");
+        let record = read_json(&receipt)?;
         let context = read_json(&work.join("clean-context.json"))?;
         let identity = [
             ("sessionId", field(&record, "session_id")?.clone()),
@@ -1653,6 +1682,7 @@ impl<'e> Controller<'e> {
                 ));
             }
         }
+        let (settled, outstanding) = self.ledger()?;
         let map_log = unused_log(&attempt.join("map.log"))?;
         let code = self.step(
             vec![
@@ -1877,34 +1907,48 @@ impl<'e> Controller<'e> {
         let logs = self.directory.join("preflight");
         std::fs::create_dir_all(&logs)
             .map_err(|error| format!("cannot create {}: {error}", shown(&logs)))?;
-        for wave in groups.chunks(width) {
-            let results = std::thread::scope(|scope| {
-                let controller = &*self;
-                let mut steps = Vec::new();
-                for (slot, (run, plain, targets)) in wave.iter().enumerate() {
+        let (next, failed) = (AtomicUsize::new(0), AtomicBool::new(false));
+        let mut outcomes = std::thread::scope(|scope| {
+            let controller = &*self;
+            let work = || {
+                let mut outcomes = Vec::new();
+                loop {
+                    let index = next.fetch_add(1, Ordering::SeqCst);
+                    let Some((run, plain, targets)) = groups.get(index) else {
+                        break;
+                    };
                     let name = if width == 1 {
                         format!("{}.log", run_name(run))
                     } else {
-                        format!("{slot}-{}.log", run_name(run))
+                        format!("{index}-{}.log", run_name(run))
                     };
-                    let log = unused_log(&logs.join(name))?;
-                    steps.push(
-                        scope.spawn(move || controller.preflight_step(run, *plain, targets, &log)),
-                    );
+                    let outcome = unused_log(&logs.join(name))
+                        .and_then(|log| controller.preflight_step(run, *plain, targets, &log));
+                    if !matches!(outcome, Ok(0)) {
+                        failed.store(true, Ordering::SeqCst);
+                    }
+                    outcomes.push((index, outcome));
+                    if failed.load(Ordering::SeqCst) {
+                        break;
+                    }
                 }
-                steps
-                    .into_iter()
-                    .map(|step| step.join().unwrap())
-                    .collect::<R<Vec<_>>>()
-            })?;
-            for ((run, _, _), code) in wave.iter().zip(results) {
-                if code != 0 {
-                    return self.block(
-                        "failed",
-                        format!("Queue preflight failed for {run}"),
-                        exit(code),
-                    );
-                }
+                outcomes
+            };
+            let slots: Vec<_> = (0..width).map(|_| scope.spawn(work)).collect();
+            slots
+                .into_iter()
+                .flat_map(|slot| slot.join().unwrap())
+                .collect::<Vec<_>>()
+        });
+        outcomes.sort_by_key(|(index, _)| *index);
+        for (index, outcome) in outcomes {
+            let code = outcome?;
+            if code != 0 {
+                return self.block(
+                    "failed",
+                    format!("Queue preflight failed for {}", groups[index].0),
+                    exit(code),
+                );
             }
         }
         Ok(())
@@ -2175,10 +2219,9 @@ impl<'e> Controller<'e> {
     }
 
     /// File a prepared empty batch's deterministic verdicts: no reservation, quota reading or session.
-    fn file_empty(&mut self, index: usize) -> R<()> {
+    fn file_empty(&mut self, index: usize, attempt: &Path) -> R<()> {
         let (run, target) = self.batch(index);
         self.check_inputs(index)?;
-        let attempt = self.latest_attempt(index)?;
         let work = resolved(&attempt.join("work"))?;
         let key = attempt.join("key.json");
         let fingerprint = self
@@ -2191,7 +2234,7 @@ impl<'e> Controller<'e> {
         {
             return Err(format!(
                 "prepared inputs differ from the authorized plan: {}",
-                shown(&attempt)
+                shown(attempt)
             ));
         }
         let map_log = unused_log(&attempt.join("map.log"))?;
@@ -2223,7 +2266,7 @@ impl<'e> Controller<'e> {
         self.set(index, "state", string("mapped"));
         self.set(index, "inputFingerprint", string(fingerprint));
         self.unset(index, "evidence");
-        self.unarchived.push_back((index, attempt));
+        self.unarchived.push_back((index, attempt.to_path_buf()));
         self.completed += 1;
         self.save_running()?;
         say(&format!(
@@ -2280,6 +2323,7 @@ impl<'e> Controller<'e> {
                 let outcome = self.settle(index, &attempt, 0);
                 let label = self.label(index);
                 self.guarded(&label, outcome)?;
+                self.map_next()?;
             }
         }
         if self.queue.is_empty() || self.stopped.is_some() || self.limited(limit, 0) {
@@ -2315,14 +2359,22 @@ impl<'e> Controller<'e> {
         Ok(())
     }
 
+    /// Batches whose session runs or that wait to be mapped.
+    fn unfinished(&self) -> usize {
+        self.active.len() + self.unmapped.len()
+    }
+
     /// Stage the rows at the head of the queue, as many as `workers` and the limit allow, so each has a prepared
     /// workspace waiting when a dispatch slot frees; the `grade prepare` steps to start, at most `BACKGROUND_STEPS` at
-    /// once.
+    /// once. Batches waiting to be mapped still hold a workspace, so they leave less room ahead and at most twice
+    /// `workers` exist.
     fn prefetch(&mut self, limit: Option<usize>, workers: usize) -> R<Vec<(usize, Job)>> {
+        let unfinished = self.unfinished();
         let room = match limit.filter(|limit| *limit > 0) {
-            Some(limit) => limit.saturating_sub(self.completed + self.active.len()),
+            Some(limit) => limit.saturating_sub(self.completed + unfinished),
             None => usize::MAX,
         };
+        let room = room.min((2 * workers).saturating_sub(unfinished));
         let ahead: Vec<usize> = self.queue.iter().copied().take(workers.min(room)).collect();
         let mut jobs = Vec::new();
         for index in ahead {
@@ -2342,12 +2394,14 @@ impl<'e> Controller<'e> {
         Ok(jobs)
     }
 
-    /// The dispatches to start for prepared rows at the head of the queue.
+    /// The dispatches to start for prepared rows at the head of the queue. They start before finished sessions are
+    /// mapped, so a slot does not stand idle through a `grade map`. One worker maps each batch before the next
+    /// launch.
     fn launches(&mut self, limit: Option<usize>, workers: usize) -> R<Vec<Job>> {
         let mut jobs = Vec::new();
         while let Some(&index) = self.queue.front() {
             if self.stopped.is_some()
-                || self.limited(limit, self.active.len())
+                || self.limited(limit, self.unfinished())
                 || !self.prepared.contains(&index)
             {
                 break;
@@ -2355,12 +2409,11 @@ impl<'e> Controller<'e> {
             if self.deterministic.contains(&index) {
                 self.queue.pop_front();
                 self.prepared.remove(&index);
-                let outcome = self.file_empty(index);
-                let label = self.label(index);
-                self.guarded(&label, outcome)?;
+                let attempt = self.latest_attempt(index)?;
+                self.unmapped.push_back((index, attempt));
                 continue;
             }
-            if self.active.len() >= workers {
+            if self.active.len() >= workers || workers == 1 && !self.unmapped.is_empty() {
                 break;
             }
             let outcome = self.launch(index);
@@ -2408,8 +2461,9 @@ impl<'e> Controller<'e> {
     }
 
     /// Run the queue: the coordinator alone reserves, maps and writes status, while background threads prepare the
-    /// next batches, run the reserved dispatches and archive mapped attempts. It returns once nothing is left in
-    /// flight, so every archive has been made and checked.
+    /// next batches, run the reserved dispatches and archive mapped attempts. It maps one batch at a time, and between
+    /// mappings it handles every finished step and refills the free slots. It returns once nothing is left in flight,
+    /// so every archive has been made and checked.
     fn run_steps(&mut self, limit: Option<usize>, workers: usize) -> R<()> {
         let effects = self.effects;
         let (sender, events) = mpsc::channel::<Event>();
@@ -2423,9 +2477,8 @@ impl<'e> Controller<'e> {
                             let _ = sender.send(Event::Prepared(index, code));
                         });
                     }
-                    let filed = self.completed;
                     let launched = self.launches(limit, workers)?;
-                    if launched.is_empty() && self.completed == filed {
+                    if launched.is_empty() {
                         break;
                     }
                     for job in launched {
@@ -2447,12 +2500,16 @@ impl<'e> Controller<'e> {
                         let _ = sender.send(Event::Archived(index, attempt, evidence));
                     });
                 }
-                if self.active.is_empty() && self.preparing.is_empty() && self.archiving == 0 {
-                    return Ok(());
+                let mut done: Vec<Event> = events.try_iter().collect();
+                if done.is_empty() {
+                    if self.map_next()? {
+                        continue;
+                    }
+                    if self.active.is_empty() && self.preparing.is_empty() && self.archiving == 0 {
+                        return Ok(());
+                    }
+                    done.push(events.recv().map_err(|error| error.to_string())?);
                 }
-                let first = events.recv().map_err(|error| error.to_string())?;
-                let mut done = vec![first];
-                done.extend(events.try_iter());
                 for event in done {
                     self.finish(event)?;
                 }
