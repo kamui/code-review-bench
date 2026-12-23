@@ -36,7 +36,7 @@ type Point = { summary: Summary; range: Range; metric: number | null; bounded: b
 
 const seriesKeys: Record<string, string> = {
   'claude-builtin': 'claude', codex: 'codex', 'ce-code-review': 'ce', 'thermo-nuclear-review': 'thermo-nuclear',
-  'review-code/v5b-30-x382': 'review-a', 'review-code/9aeab17': 'review-b', 'review-code/0d8dd70': 'review-c',
+  'review-code': 'review-code',
 }
 
 function reviewColor(configuration: Pick<Configuration, 'method' | 'reviewEdition'>) {
@@ -67,8 +67,7 @@ const setups = (count: number) => `${count} ${count === 1 ? 'setup' : 'setups'}`
 export const setupParts = (configuration: Configuration) => {
   const [named = configuration.short, model = '', effort = ''] = configuration.short.split(' / ')
   const edition = ` ${configuration.reviewEdition}`
-  const revision = configuration.reviewEdition === 'v5b-30-x382' ? ' (v5b)' : ''
-  const method = configuration.experimental && named.endsWith(edition) ? named.slice(0, -edition.length) + revision : named
+  const method = configuration.experimental && named.endsWith(edition) ? named.slice(0, -edition.length) : named
   return { method, model, effort }
 }
 
