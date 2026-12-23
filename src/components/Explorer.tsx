@@ -232,7 +232,7 @@ export function Dashboard({ dataset: recorded, page, search, onSearch, now = new
         <ActionIcon aria-label="Toggle color scheme" variant="subtle" color="gray" onClick={() => toggleColorScheme()}>{colorScheme === 'dark' ? <Sun size={19} /> : <Moon size={19} />}</ActionIcon>
       </div>
     </Container></header>
-    <Container size="xl" component="main" className="main-content" data-scorecard={page === 'scorecard' || undefined}>
+    <Container size="xl" component="main" className="main-content">
       {lastPush && <p className="edition-cutoff">These reviews used the information available at the last push. The same PRs had different context in the main benchmark, so we report these results separately. <Link to="/" search={clearedSearch}>Back to the main scorecard</Link></p>}
       {page === 'scorecard' && <>
         <div className="edition-bar">
@@ -332,6 +332,7 @@ export function Dashboard({ dataset: recorded, page, search, onSearch, now = new
             axis={setupAxis} grouping={grouping} view="setups" onSelect={id => inspect('review-setups')({ kind: 'configuration', id })} />
         </details>
         <Text className="subsection-lede">All {tableRows.length} setups{hasExperiments && ', including experiments,'} on the chart’s {shared.length} shared PRs. Initial sort by {lowerFirst(foundLabels[band])}, problems weighted equally. Select a heading to sort.</Text>
+        <p className="scroll-hint" aria-hidden="true">Swipe sideways for all {resultsColumns.length + 1} columns</p>
         <StickyTable className="table-frame"><Table.ScrollContainer minWidth={1050}><Table verticalSpacing={6} horizontalSpacing="xs" className="leaderboard-table" aria-label="All review setup results">
           <Table.Thead><Table.Tr>{resultsColumns.map(column => <Table.Th key={column.key} data-numeric={column.key !== 'setup' || undefined} aria-sort={sort.column === column.key ? sort.direction : 'none'}>
             <button className="text-button sort-heading" onClick={() => setSort(current => ({ column: column.key, direction: current.column === column.key && current.direction === 'ascending' ? 'descending' : 'ascending' }))}>

@@ -432,8 +432,8 @@ export function Chart({ chosen = [], onPick, onCompare, highlightMinimums, publi
           <span className="strip-value strip-found" data-label="Found"><span className="strip-dots" aria-hidden="true" style={{ '--mark-color': color } as CSSProperties}>
             {[0, 50, 100].map(tick => <span key={tick} className="strip-tick" style={{ left: `${tick}%` }} />)}
             {measured.filter(point => groupOf(point) === id).map(point =>
-              <span key={point.summary.configuration.id} className={point === top ? 'strip-dot top' : 'strip-dot'} title={`${setupParts(point.summary.configuration)[other]}: ${percent(point.y)}`} style={{ left: `${point.y}%` }} />)}</span><Score summary={top.summary} /></span>{values.map(value => <span key={value.on} className={stripValue(value.text)} data-label={shortAxis[value.on]}>{value.text}</span>)}
-          <span className="strip-low" data-label={lowest}>{low && low.summary.configuration.id === configuration.id ? !lowsAreTops && <span className="strip-low-same">Same as the top setup</span> : low && <><span className="strip-low-model">{lowName}</span><span className="strip-low-value">{lowText}</span><span className="strip-low-found">{percent(low.y)}<span className="found-word"> found</span></span></>}</span></button></li>
+              <span key={point.summary.configuration.id} className={point === top ? 'strip-dot top' : 'strip-dot'} title={`${setupParts(point.summary.configuration)[other]}: ${percent(point.y)}`} style={{ left: `${point.y}%` }} />)}</span><Score summary={top.summary} /></span>{values.map(value => <span key={value.on} className={stripValue(value.text)} data-label={shortAxis[value.on]}><Marked text={value.text} /></span>)}
+          <span className="strip-low" data-label={lowest}>{low && low.summary.configuration.id === configuration.id ? !lowsAreTops && <span className="strip-low-same">Same as the top setup</span> : low && <><span className="strip-low-model">{lowName}</span><span className="strip-low-value">{lowText && <Marked text={lowText} />}</span><span className="strip-low-found">{percent(low.y)}<span className="found-word"> found</span></span></>}</span></button></li>
       })}</ul>{lowsAreTops && <p className="strip-note">Each top setup also has the {lowerFirst(lowest)} in its group.</p>}</div></Disclosure>}
     {points.length > 0 && view === 'setups' && <ul className="chart-keys" aria-label="Chart key">
       <li><span className="whisker-key" aria-hidden="true" />Range with any one PR left out</li>
@@ -464,6 +464,8 @@ export function Chart({ chosen = [], onPick, onCompare, highlightMinimums, publi
 function Undelivered({ summary: { admitted, trials } }: { summary: Summary }) {
   return admitted < trials && <span className="undelivered" title={`${trials - admitted} of ${trials} trials delivered no usable review and count as catching nothing.`}> · {admitted}/{trials} reviews</span>
 }
+
+const Marked = ({ text }: { text: string }) => isMinimum(text) ? <><span className="minimum">{minimum('')}</span>{text.slice(minimum('').length)}</> : text
 
 const noted = (summary: Summary) => summary.detectionNote ? ` (${summary.detectionNote.replace(/\.$/, '')})` : ''
 const Score = ({ summary }: { summary: Summary }) => <span className={summary.detectionNote ? 'annotated' : undefined}>{percent(summary.detection)}</span>
@@ -540,7 +542,7 @@ function SetupRows({ grouping, points, measure, axis, scale, frontier, undecided
               {range && <span className="rank-whisker" style={{ left: `${range.low}%`, width: `${range.high - range.low}%` }} />}
               <span className="rank-dot" style={{ left: `${score}%` }}><Mark configuration={configuration} color={color} size={9} /></span></span></span>
           {metric === null ? <span className="rank-missing">Unavailable{missing && <span>{missing}</span>}</span>
-            : <span className="rank-cell"><span className="rank-value">{formatMetric(axis, metric, starred, bounded)}</span>
+            : <span className="rank-cell"><span className="rank-value"><Marked text={formatMetric(axis, metric, starred, bounded)} /></span>
               <span className="rank-track">{metricTicks.map(tick => <span key={tick} className="rank-grid" style={{ left: `${fraction(scale, tick)}%` }} />)}
                 <span className="rank-dot" style={{ left: `${fraction(scale, metric)}%` }}><Mark configuration={configuration} color={color} size={9} /></span></span></span>}
         </button>

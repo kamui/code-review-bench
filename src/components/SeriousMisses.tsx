@@ -56,7 +56,7 @@ export function SeriousMisses({ dataset, configurations, cards, selection, onIns
     <Chip.Group value={chosen} onChange={value => setModel(typeof value === 'string' ? value : 'all')}>
       <Group gap="xs" aria-label="Model filter" role="radiogroup">
         <Chip value="all" size="xs">All models</Chip>
-        {models.map(item => <Chip key={item.model} value={item.model} size="xs">{item.model} · {item.skills} {item.skills === 1 ? 'skill' : 'skills'}</Chip>)}
+        {models.map(item => <Chip key={item.model} value={item.model} size="xs">{item.model} · {item.skills} {item.skills === 1 ? 'method' : 'methods'}</Chip>)}
       </Group>
     </Chip.Group>
     <Text size="sm">{runs === null ? 'Each dot is one scheduled run of a setup on that PR, in run order.'
@@ -67,7 +67,7 @@ export function SeriousMisses({ dataset, configurations, cards, selection, onIns
     </Group>
     <Switch size="xs" checked={showAll} onChange={event => setShowAll(event.currentTarget.checked)} label={`Show problems no setup missed (${matrix.unmissed})`} className="nowrap-switch" />
     {!visible.length ? <Text size="sm" c="dimmed">No determined miss of a serious reference for the selected setups.</Text>
-      : <Table.ScrollContainer className="matrix-scroll" minWidth={280 + shown.length * 96}>
+      : <Table.ScrollContainer className="matrix-scroll" scrollAreaProps={{ viewportProps: { tabIndex: 0, role: 'region', 'aria-label': 'Serious references not caught, scroll for more setups' } }} minWidth={280 + shown.length * 96}>
         <Table aria-label="Serious references not caught" className="data-table miss-matrix" withRowBorders={false} onMouseLeave={() => setHovered(null)}>
           <Table.Thead>
             <Table.Tr><Table.Th scope="col" rowSpan={2} className="miss-sticky">Serious problem</Table.Th>

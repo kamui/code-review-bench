@@ -125,7 +125,7 @@ export function MethodologyViews({ fullTable, dataset, configurations, cards, se
       {tab === 'comparison' && rows.length > 0 && <a className="measure-link" href="#measure-lead" onClick={event => {
         if (!event.metaKey && !event.ctrlKey && !event.shiftKey && !event.altKey) plotPair?.()
       }}>{plotPair ? 'Plot A/B' : 'Charts'}<ArrowUp size={14} aria-hidden="true" /></a>}
-      {tab !== 'comparison' && <Text className="subsection-lede">Rows start with the setup that found the most known problems. Numbered notes appear below each table.</Text>}</div>
+      {setupTabs.has(tab) && <Text className="subsection-lede">Rows start with the setup that found the most known problems. Numbered notes appear below each table.</Text>}</div>
     <Tabs value={tab} onChange={changeTab} className="dimension-tabs">
       <Select className="dimension-select" aria-label="Measure" size="sm" maxDropdownHeight={316} allowDeselect={false} value={tab} onChange={changeTab}
         data={[{ group: 'Overview', items: primary.map(({ value, label }) => ({ value, label })) }, { group: 'More measures', items: more }]} />
@@ -394,6 +394,8 @@ export function MethodologyViews({ fullTable, dataset, configurations, cards, se
   </Paper>
 }
 
+const setupTabs = new Set<ScorecardTab>(['detection', 'reliability', 'usage', 'remedies', 'delivery', 'table'])
+
 const NoValue = () => <span className="no-value"><span aria-hidden="true">–</span><VisuallyHidden>No setup chosen</VisuallyHidden></span>
 
 function SetupPicker({ side, current, other, options, onSelect }: {
@@ -508,7 +510,7 @@ function PreExistingMatrix({ label, rows, name }: { label: PreExistingLabel; row
   }, [])
   return <>
     <Text size="sm">Each cell is how many assessed admitted reviews raised the problem, out of those assessed.</Text>
-    <Table.ScrollContainer className="matrix-scroll" minWidth={320 + rows.length * 104}><Table aria-label={`${bandLabels[label]} pre-existing problems raised, by setup`} className="data-table pre-matrix">
+    <Table.ScrollContainer className="matrix-scroll" scrollAreaProps={{ viewportProps: { tabIndex: 0, role: 'region', 'aria-label': `${bandLabels[label]} pre-existing problems raised, scroll for more setups` } }} minWidth={320 + rows.length * 104}><Table aria-label={`${bandLabels[label]} pre-existing problems raised, by setup`} className="data-table pre-matrix">
       <Table.Thead>
         <Table.Tr><Table.Th scope="col" rowSpan={2} className="pre-sticky">Problem</Table.Th>
           {groups.map((group, index) => <Table.Th key={`${group.method}-${index}`} scope="colgroup" colSpan={group.span} className="pre-method">{group.method}</Table.Th>)}</Table.Tr>
