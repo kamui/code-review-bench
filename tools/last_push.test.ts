@@ -32,16 +32,13 @@ test('an edition record replaces the main record at the same validation path', (
 })
 
 test('the first release includes just its November transcripts and grading archives', () => {
-  const inventory = JSON.parse(readFileSync('bench/editions/last-push/grading/inventory.json', 'utf8')) as {
-    attempts: { id: string, record: { path: string } }[]
-  }
   const members = manifest.packages.flatMap(p => p.members)
   const transcripts = members.filter(m => m.path.startsWith('artifacts/transcripts/'))
-  const selected = inventory.attempts.filter(a => manifest.subjects.includes(a.id))
-  expect(selected).toHaveLength(19)
+  const attempts = manifest.subjects.map(id => id.split('/')).flatMap(([run, attempt]) => attempt?.startsWith('att-') ? [`bench/runs/${run}/attempts/${attempt}/attempt.json`] : [])
+  expect(attempts).toHaveLength(19)
   expect(transcripts).toHaveLength(19)
-  for (const { record } of selected) {
-    const { transcript_archive } = JSON.parse(readFileSync(record.path, 'utf8'))
+  for (const path of attempts) {
+    const { transcript_archive } = JSON.parse(readFileSync(path, 'utf8'))
     expect(transcripts.find(m => m.path === transcript_archive.path)?.sha256).toBe(transcript_archive.sha256)
   }
   expect(members.filter(m => m.path.startsWith('bench/regrading/issue-527-last-push-'))).toHaveLength(131)
@@ -56,16 +53,18 @@ test('last-push intake binds every trial to its saved review and keeps published
   }
   expect(inventory.registry.sha256).toBe(createHash('sha256').update(readFileSync(intake.registry.path)).digest('hex'))
   expect(intake.approved).toBe(false)
-  const first = new Set(intake.batches.map(({ run, target }) => run + ' ' + target))
+  const selected = new Set(registry.sources.map(source => source.run))
+  const batches = intake.batches.filter(({ run }) => selected.has(run))
+  const first = new Set(batches.map(({ run, target }) => run + ' ' + target))
   const intaken = <T extends Batch>(rows: T[]) => rows.filter(row => first.has(row.run + ' ' + row.target))
-  expect(intaken(inventory.batches)).toEqual(intake.batches.map(({ run, target }) => ({ run, target })))
+  expect(intaken(inventory.batches)).toEqual(batches.map(({ run, target }) => ({ run, target })))
   const cells = intaken(inventory.cells)
-  expect(cells).toHaveLength(123)
+  expect(cells).toHaveLength(69)
   const tried = new Set(cells.map(c => c.id))
   const attempts = inventory.attempts.filter(a => tried.has(a.cell))
-  expect(attempts.filter(a => a.admission.state === 'excluded')).toHaveLength(2)
+  expect(attempts.filter(a => a.admission.state === 'excluded')).toHaveLength(1)
   const admitted = inventory.attempts.filter(a => a.admission.state === 'admitted')
-  expect(admitted.filter(a => tried.has(a.cell) && a.completion.state === 'incomplete')).toHaveLength(6)
+  expect(admitted.filter(a => tried.has(a.cell) && a.completion.state === 'incomplete')).toHaveLength(0)
   const reviews = new Map(admitted.map(a => [a.id, a.review.path]))
   for (const { id, revision } of registry.tasks) {
     const current = published.tasks.find(task => task.id === id)!.revision
@@ -77,7 +76,7 @@ test('last-push intake binds every trial to its saved review and keeps published
       expect(cells.map(c => c.replicate)).toEqual(absent ? [] : [1, 2, 3])
     }
   }
-  for (const batch of intake.batches) {
+  for (const batch of batches) {
     const cells = inventory.cells.filter(c => c.run === batch.run && c.target === batch.target)
     expect(cells.map(c => c.state)).toEqual(['resolved', 'resolved', 'resolved'])
     expect(cells.map(c => c.terminal)).toEqual(batch.trials.map(id => batch.run.replace(/^runs\//, '') + '/' + id))
