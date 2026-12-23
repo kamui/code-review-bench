@@ -1,6 +1,6 @@
 import { createContext, Fragment, useContext, useId, useRef, useState } from 'react'
 import type { CSSProperties, DOMAttributes, FocusEvent, MouseEvent, ReactNode } from 'react'
-import { Button, Modal } from '@mantine/core'
+import { Button, Menu, Modal } from '@mantine/core'
 import { useElementSize } from '@mantine/hooks'
 import { ArrowUp, ArrowUpLeft, ChevronDown, ChevronRight, X } from 'lucide-react'
 import { groupPaths, nearbyMarks, spacedTicks, logScale, overlaps, paretoFrontier, placeLabels, position, sideTip, sqrtScale, ticks, tipPlace } from '../lib/chart'
@@ -195,7 +195,7 @@ export function Chart({ highlightMinimums, publishedCount, onRestore, summaries,
       <line x1="4" y1="5" x2="22" y2="5" stroke="currentColor" strokeWidth="1.5" opacity=".6" />
       <circle cx="4" cy="5" r="3.5" fill="currentColor" /><circle cx="22" cy="5" r="3.5" fill="currentColor" />
     </svg>
-    Same {grouping}
+    {!phoneKey && <>Same {grouping}</>}
   </span>
   const keyFor = (axes: Axis[]) => {
     if (!tops.size) return null
@@ -215,7 +215,7 @@ export function Chart({ highlightMinimums, publishedCount, onRestore, summaries,
       <div className="key-intro">
         <div>
           {!phoneKey && axes.includes('cost') && lineKey}
-          <span>{!phoneKey && 'One dot per setup. '}Rows show the most found first for each {grouping}.</span>
+          <span>{!phoneKey && 'One dot per setup. '}Each {grouping} starts with its highest detection rate.</span>
           {phoneKey && pair === 'doubt' && <span className="key-exclusion">Affected reviews contain a refuted or unproven claim.</span>}
           {tops.size > groupCount && <span className="key-exclusion">{tops.size} method editions shown separately.</span>}
         </div>
@@ -268,6 +268,7 @@ export function Chart({ highlightMinimums, publishedCount, onRestore, summaries,
           {index === 1 && comparison}
           <div className="chart-comparison">
             <Scatter paired={paired} grouping={grouping} points={panel.points} dimensions={`${lowerFirst(measure)} against ${lowerFirst(axisLabels[panel.on])}`}
+              onClearGroup={pinned && !(highlightMinimums && panel.on === 'cost') ? () => setPinnedGroup(null) : undefined}
               found={measure} axis={panel.on} scale={panel.scale} spotlight={panel.on === 'cost' && highlightMinimums ? null : pinned ?? previewGroup} marked={hovered?.id ?? linked?.id ?? null} labelIds={panel.on === 'cost' ? costLabels : topIds} onSelect={pinAndSelect} interactions={interactions} height={height} />
             {panel.on === 'cost' && minimums.length > 0
               ? <MinimumCosts points={minimums} grouping={grouping} onFocus={linked?.point} onSelect={pinAndSelect} />
@@ -275,7 +276,23 @@ export function Chart({ highlightMinimums, publishedCount, onRestore, summaries,
             {index === 0 && phoneKey && !highlightMinimums && tops.size > 0 && <div className="key-jump">
               {pinnedSetup ? <button type="button" className="filter-chip" aria-label={`Clear ${pinnedName} highlight`} onClick={() => setPinnedGroup(null)}>
                 <Mark configuration={pinnedSetup} color={seriesColor(pinnedSetup, grouping)} size={8} />{pinnedName}<X size={13} aria-hidden="true" />
-              </button> : lineKey}
+              </button> : <Menu position="top-start" width={248} returnFocus>
+                <Menu.Target><button type="button" className="find-group" aria-label={`Find ${grouping}`}>
+                  {lineKey}Find {grouping}<ChevronDown size={14} aria-hidden="true" />
+                </button></Menu.Target>
+                <Menu.Dropdown className="group-list">
+                  {[...tops].map(([group, top]) => {
+                    const { configuration } = top.summary
+                    return <Menu.Item key={group} leftSection={<Mark configuration={configuration} color={seriesColor(configuration, grouping)} />}
+                      onClick={() => {
+                        setPinnedGroup(group)
+                        const heading = document.getElementById('measure-lead')
+                        heading?.focus({ preventScroll: true })
+                        heading?.scrollIntoView({ block: 'start' })
+                      }}>{setupParts(configuration)[grouping] || configuration.short}</Menu.Item>
+                  })}
+                </Menu.Dropdown>
+              </Menu>}
               <button className="text-button" type="button" aria-expanded={belowCost} onClick={() => {
                 setInlineKey(!belowCost)
                 if (!belowCost) requestAnimationFrame(() => {
@@ -283,12 +300,12 @@ export function Chart({ highlightMinimums, publishedCount, onRestore, summaries,
                   keyRef.current?.scrollIntoView({ block: 'start' })
                 })
               }}>{belowCost ? 'Hide values' : byModel ? 'Model values' : 'Method values'}<ChevronDown size={14} aria-hidden="true" /></button>
-              {!pinnedSetup && <span className="phone-label-note">One dot per setup. Labels appear where they fit.</span>}
+              {!pinnedSetup && <span className="phone-label-note">One dot per setup. Labels appear where they fit.{lineKey && <> Lines connect the same {grouping}.</>}</span>}
             </div>}
             {index === 0 && belowCost && keyFor(shownAxes)}
           </div>
         </div>)}{sharedKey && !belowCost && keyFor(shownAxes)}</div>}
-    {hoveredPoint && hovered && <Tooltip point={hoveredPoint} measure={view === 'tradeoff' ? 'Found' : measure} axes={view === 'tradeoff' ? shownAxes : [axis]} place={hovered} />}
+    {hoveredPoint && hovered && <Tooltip pinned={!!pinned && !highlightMinimums} point={hoveredPoint} measure={view === 'tradeoff' ? 'Found' : measure} axes={view === 'tradeoff' ? shownAxes : [axis]} place={hovered} />}
     {view === 'tradeoff' && tops.size > 0 && <Disclosure title={minimumOnly ? 'Compare detection and recorded costs' : 'Compare top and lowest-cost setups'}><div className={lowsAreTops ? 'method-strip lows-are-tops' : 'method-strip'}>
       {minimumOnly && <p className="strip-note">A minimum marked ≥ may cost more than another setup in the same group.</p>}
       <p className="dots-key-item"><span className="dots-key" aria-hidden="true"><span /><span /><span /></span>Found by each {other} · large dot marks the top setup</p>
@@ -320,7 +337,7 @@ export function Chart({ highlightMinimums, publishedCount, onRestore, summaries,
     {points.length > 0 && <ChartGuide title={guide ? 'How to read these charts' : undefined}><div className="plot-caption">
       {view === 'setups' && <span><span className="whisker-key" aria-hidden="true" />Rows are ordered by {lowerFirst(measure)}. The whisker spans this average with any one whole PR left out: sensitivity to these PRs, not a confidence interval.</span>}
       {view === 'tradeoff' && <GuideItem label="Table">Each {grouping} shows its setup with the highest detection among those with cost data. Select a {grouping} to compare its setups in the key and on the plot. Select it again to clear.</GuideItem>}
-      {view === 'tradeoff' && <GuideItem label="Panels">Both charts use the same detection scale. Point at a setup to highlight the same {grouping}. Use the arrow keys to move between setups. Select a dot or its label, or press Enter to inspect evidence. If a tap could mean two setups, choose one from the list.</GuideItem>}
+      {view === 'tradeoff' && <GuideItem label="Panels">Both charts use the same detection scale. Point at a setup to highlight the same {grouping}. Arrow keys move between setups. When a group is selected, arrows stay in that group. Press Escape to clear the group. Select a dot or its label, or press Enter to inspect evidence. If a tap could mean two setups, choose one from the list.</GuideItem>}
       {view === 'tradeoff' && <GuideItem label="Lines">Lines connect tested {other}s for the same {grouping}. Values between dots were not tested.{(pair === 'refuted' || pair === 'doubt') && ' The claims chart draws lines only on highlight. The shaded band spreads out setups with a value of zero.'}{!byModel && summaries.some(summary => summary.configuration.experimental) && ' A dashed line joins a skill experiment.'}</GuideItem>}
       {(view === 'tradeoff' || axis === 'doubt') && <GuideItem label="Unproven">An unproven claim is not shown to be false.</GuideItem>}
       {withheld.length > 0 && <span>Not plotted, {lowerFirst(measure)} unavailable: {withheld.map(row => `${row.reason} (${setups(row.count)})`).join(' ')}</span>}
@@ -449,8 +466,8 @@ const labelOf = (points: Point[], style: Grouping | 'short') => {
 
 type Plotted = Point & { x: number; y: number }
 
-function Scatter({ paired, grouping, points, found, dimensions, axis, scale, spotlight, marked, labelIds, onSelect, interactions, height = 400 }: {
-  paired?: boolean; grouping: Grouping; found: string; dimensions: string; points: Plotted[]; axis: Axis; scale: Scale; spotlight: string | null; marked: string | null; labelIds: Set<string>; onSelect: (id: string) => void; interactions: Interactions; height?: number
+function Scatter({ paired, onClearGroup, grouping, points, found, dimensions, axis, scale, spotlight, marked, labelIds, onSelect, interactions, height = 400 }: {
+  paired?: boolean; onClearGroup?: () => void; grouping: Grouping; found: string; dimensions: string; points: Plotted[]; axis: Axis; scale: Scale; spotlight: string | null; marked: string | null; labelIds: Set<string>; onSelect: (id: string) => void; interactions: Interactions; height?: number
 }) {
   const { ref, width } = useElementSize()
   const corner = useId()
@@ -464,8 +481,10 @@ function Scatter({ paired, grouping, points, found, dimensions, axis, scale, spo
   const py = (value: number) => plot.bottom - value / 100 * (plot.bottom - plot.top)
   const groupOf = (point: Point) => seriesId(point.summary.configuration, grouping)
   const color = (point: Point) => seriesColor(point.summary.configuration, grouping)
+  const selected = points.find(point => groupOf(point) === spotlight)
+  const outside = (point: Point) => !!selected && groupOf(point) !== spotlight
   const focusLabel = grouping === 'model' ? 'method' : 'model'
-  const restingText = labelOf(points, spotlight ? focusLabel : 'short')
+  const restingText = labelOf(points, selected ? focusLabel : 'short')
   const ordered = [...points].sort((left, right) => right.y - left.y)
   const zeroPositions = new Map<Plotted, number>()
   if (zeroBand) {
@@ -478,10 +497,8 @@ function Scatter({ paired, grouping, points, found, dimensions, axis, scale, spo
     }
   }
   const sx = (point: Plotted) => zeroPositions.get(point) ?? px(point.x)
-  const outside = (point: Point) => spotlight !== null && groupOf(point) !== spotlight
   const markedPoint = points.find(point => point.summary.configuration.id === marked)
-  const active = spotlight ?? (markedPoint ? groupOf(markedPoint) : null)
-  const selected = spotlight && points.find(point => groupOf(point) === spotlight)
+  const active = selected ? groupOf(selected) : markedPoint ? groupOf(markedPoint) : null
   const isolate = scale.kind === 'sqrt' || (grouping === 'method' && selected && selected.summary.configuration.experimental)
   const lines = groupPaths(points, groupOf).filter(group => group.points.length > 1 && (!isolate || group.key === active))
   const along = (from: Plotted, to: Plotted) => {
@@ -495,12 +512,12 @@ function Scatter({ paired, grouping, points, found, dimensions, axis, scale, spo
   const hint = selectedName || (axis === 'doubt' ? 'Fewer reviews affected' : axis === 'refuted' ? 'Fewer refuted claims' : axis === 'time' ? 'More found faster' : 'More found for less')
   const marks = [
     ...ordered.filter(point => !outside(point)).map(point => ({ left: sx(point) - 10, top: py(point.y) - 10, right: sx(point) + 10, bottom: py(point.y) + 10 })),
-    ...(width ? [{ left: plot.left, top: plot.top, right: plot.left + zeroBand + 30 + textWidth(hint), bottom: plot.top + 30 }] : []),
+    ...(width ? [{ left: plot.left, top: plot.top, right: plot.left + zeroBand + 30 + textWidth(hint, 14), bottom: plot.top + 30 }] : []),
   ]
   const obstacles = [...marks, ...lines.filter(group => !outside(group.points[0]!)).flatMap(group => group.points.slice(1).flatMap((point, index) => along(group.points[index]!, point)))]
   const request = (point: Plotted) => ({ id: point.summary.configuration.id, x: sx(point), y: py(point.y), width: textWidth(restingText(point.summary.configuration), labelSize), height: labelSize + 3 })
   const bounds = { left: plot.left + 2, right: width - 3, top: zeroBand ? plot.top : 2, bottom: plot.bottom - 2 }
-  const shown = ordered.filter(point => spotlight ? !outside(point) : labelIds.has(point.summary.configuration.id))
+  const shown = ordered.filter(point => selected ? !outside(point) : labelIds.has(point.summary.configuration.id))
   const distances = width < 600 ? [12, 22, 32, 42, 52, 62] : [12, 24, 36, 48, 60]
   const first = width && shown[0] ? placeLabels([request(shown[0])], marks, bounds, distances) : []
   const clear = width ? [...first, ...placeLabels(shown.slice(first.length).map(request), obstacles, bounds, distances, first)] : []
@@ -531,7 +548,7 @@ function Scatter({ paired, grouping, points, found, dimensions, axis, scale, spo
         fill="var(--panel)" pointerEvents="none" />)}
       {ordered.filter(point => point !== markedPoint && !spotlight && groupOf(point) === active).map(point => <circle key={point.summary.configuration.id} cx={sx(point)} cy={py(point.y)} r={8} className="mark-ring peer-ring" />)}
       {markedPoint && <circle cx={sx(markedPoint)} cy={py(markedPoint.y)} r={9} className="mark-ring" style={{ stroke: color(markedPoint) }} />}
-      <ChartPoints found={found} onOverlap={setChoices} color={color} points={ordered} axis={axis} x={sx} y={py} muted={outside} onSelect={onSelect} interactions={interactions} />
+      <ChartPoints onClearGroup={selected ? onClearGroup : undefined} found={found} onOverlap={setChoices} color={color} points={ordered} axis={axis} x={sx} y={py} muted={outside} onSelect={onSelect} interactions={interactions} />
       {labels.map(label => {
         const point = points.find(item => item.summary.configuration.id === label.id)
         return point && <text key={`label-${label.id}`} x={label.x} y={label.y} textAnchor={label.anchor} dominantBaseline="middle"
@@ -577,10 +594,10 @@ function Axes({ plot, axis, scale, xTicks, px, py, height, fullTitle = true, siz
   </g>
 }
 
-function ChartPoints({ found, color, points, axis, x, y, muted, onSelect, onOverlap, interactions }: {
+function ChartPoints({ onClearGroup, found, color, points, axis, x, y, muted, onSelect, onOverlap, interactions }: {
   found: string; onOverlap: (points: Plotted[]) => void
   color: (point: Point) => string; points: Plotted[]; axis: Axis; x: (point: Plotted) => number; y: (value: number) => number; muted?: (point: Plotted) => boolean
-  onSelect: (id: string) => void; interactions: Interactions
+  onSelect: (id: string) => void; interactions: Interactions; onClearGroup?: () => void
 }) {
   const [focused, setFocused] = useState<string | null>(null)
   const marks = points.map((point, index) => {
@@ -588,7 +605,8 @@ function ChartPoints({ found, color, points, axis, x, y, muted, onSelect, onOver
     return { point, index, id, short, cx: x(point), cy: y(point.y) }
   })
   const radius = 4.5, targetRadius = 14
-  const tabStop = marks.find(mark => mark.id === focused) ?? marks[0]
+  const navigable = onClearGroup ? marks.filter(mark => !muted?.(mark.point)) : marks
+  const tabStop = navigable.find(mark => mark.id === focused) ?? navigable[0]
   const hovered = useRef<string | null>(null)
   // Mobile Chrome can snap a synthesized click to a nearby circle, even between two dots.
   type Position = Pick<MouseEvent, 'clientX' | 'clientY'>
@@ -627,13 +645,14 @@ function ChartPoints({ found, color, points, axis, x, y, muted, onSelect, onOver
         onClick={event => { if (!event.detail) onSelect(id) }}
         onKeyDown={event => {
           const { key, currentTarget } = event
+          if (key === 'Escape' && onClearGroup) { event.preventDefault(); onClearGroup(); return }
           if (key === 'Enter' || key === ' ') { event.preventDefault(); onSelect(id); return }
           if (!['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown'].includes(key)) return
           event.preventDefault()
           const horizontal = key === 'ArrowLeft' || key === 'ArrowRight'
-          const sorted = [...marks].sort((a, b) => horizontal ? a.cx - b.cx : a.cy - b.cy)
+          const sorted = [...navigable].sort((a, b) => horizontal ? a.cx - b.cx : a.cy - b.cy)
           const step = key === 'ArrowLeft' || key === 'ArrowUp' ? -1 : 1
-          const next = sorted[(sorted.indexOf(mark) + step + marks.length) % marks.length]!
+          const next = sorted[(sorted.indexOf(mark) + step + sorted.length) % sorted.length]!
           currentTarget.parentElement?.querySelectorAll<SVGGElement>('.chart-point')[next.index]?.focus()
         }}>
         <circle cx={cx} cy={cy} r={radius} className="point-mark" fill={color(point)} />
@@ -642,7 +661,7 @@ function ChartPoints({ found, color, points, axis, x, y, muted, onSelect, onOver
   </g>
 }
 
-function Tooltip({ point, measure, axes, place }: { point: Point; measure: string; axes: Axis[]; place: TipPlace }) {
+function Tooltip({ pinned, point, measure, axes, place }: { pinned: boolean; point: Point; measure: string; axes: Axis[]; place: TipPlace }) {
   const { summary, range } = point
   const row = (key: string, label: string, value: ReactNode, note?: ReactNode) =>
     <span key={key} className="tip-row"><span className="tip-label">{label}</span><b>{value}</b>{note && <span className="tip-note">{note}</span>}</span>
@@ -659,7 +678,7 @@ function Tooltip({ point, measure, axes, place }: { point: Point; measure: strin
     axes.includes('time') && summary.time && <span key="time" className="tip-note">Mean {duration(summary.time.mean)} · middle 50% {duration(summary.time.q1)} to {duration(summary.time.q3)} · {summary.time.reviews} timed trials</span>,
     row('count', `Trials admitted, ${summary.tasks} PRs`, `${summary.admitted} of ${summary.trials}`, summary.completed < summary.trials && `${summary.completed} complete`),
     !summary.configuration.builtin && row('skill', 'Skill', skillReleaseLabel([summary.configuration])),
-    <span className="tip-keys" key="keys">Arrow keys move between setups. Enter opens evidence.</span>,
+    <span className="tip-keys" key="keys">{pinned ? 'Arrows stay in this group. Esc clears it.' : 'Arrow keys move between setups.'} Enter opens evidence.</span>,
   ]
   return <div className={place.side ? `chart-tip side-${place.side}` : place.below ? 'chart-tip below' : 'chart-tip'} role="presentation" style={{ left: place.left, top: place.top }}><strong><SetupName configuration={summary.configuration} mark={false} /></strong>{lines}</div>
 }
