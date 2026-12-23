@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useRef, useState } from 'react'
 import { Button, Chip, Group, Popover, Stack, Switch, Table, Text, Tooltip } from '@mantine/core'
 import type { Configuration, Dataset, Family, Task } from '../lib/data'
 import { seriousMatrix, skillsPerModel } from '../lib/scoring'
@@ -89,7 +89,8 @@ export function SeriousMisses({ dataset, configurations, cards, selection, onIns
             ...row.problems.map(problem => {
               const family = task.families.find(item => item.id === problem.familyId)
               return <Table.Tr key={`${task.id}/${problem.familyId}`}>
-                <Table.Th scope="row" className="miss-sticky"><Problem task={task} family={family} familyId={problem.familyId} onInspect={onInspect} /></Table.Th>
+                <Table.Th scope="row" className="miss-sticky"><Problem task={task} family={family} familyId={problem.familyId} onInspect={onInspect} />
+                  {problem.cells.every(cell => !cell || cell.trials.every(trial => trial.outcome === 'not-caught')) && problem.cells.some(Boolean) && <span className="every-miss">Missed by every setup shown</span>}</Table.Th>
                 {problem.cells.map((cell, index) => {
                   const column = shown[index]
                   if (!column) return null
@@ -111,14 +112,15 @@ export function SeriousMisses({ dataset, configurations, cards, selection, onIns
 function Problem({ task, family, familyId, onInspect }: { task: Task; family: Family | undefined; familyId: string; onInspect: (inspection: Inspection) => void }) {
   const label = family?.shortLabel ?? familyId
   const [opened, setOpened] = useState(false)
+  const trigger = useRef<HTMLButtonElement>(null)
   return <>
-    <Popover width={320} position="bottom-start" withArrow shadow="md" opened={opened} onChange={setOpened}>
-      <Popover.Target><button type="button" className="text-button short-label" onClick={() => setOpened(value => !value)}>{label}</button></Popover.Target>
+    <Popover width="min(320px, calc(100vw - 24px))" position="bottom-start" withArrow shadow="md" trapFocus returnFocus opened={opened} onChange={setOpened}>
+      <Popover.Target><button ref={trigger} type="button" className="text-button short-label" onClick={() => setOpened(value => !value)}>{label}</button></Popover.Target>
       <Popover.Dropdown><Stack gap={6}>
         <Text size="xs" c="dimmed">{task.repo} #{task.pr}</Text>
         <Text size="sm" fw={700}>{label}</Text>
         <Text size="sm">{family?.title ?? familyId}</Text>
-        <Button size="xs" variant="light" onClick={() => { setOpened(false); onInspect({ kind: 'task', id: task.id }) }}>Open PR evidence</Button>
+        <Button size="xs" variant="light" onClick={() => { setOpened(false); trigger.current?.focus(); onInspect({ kind: 'task', id: task.id }) }}>Open PR evidence</Button>
       </Stack></Popover.Dropdown>
     </Popover>
     <Text size="xs" c="dimmed" fw={400}>{family?.concerns.length ? family.concerns.join(' · ') : 'No concern tag'}</Text>

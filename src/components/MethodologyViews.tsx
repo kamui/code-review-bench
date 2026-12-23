@@ -284,19 +284,20 @@ export function MethodologyViews({ fullTable, dataset, configurations, cards, se
 
       <Tabs.Panel value="candidates" ><Stack>
         <TabIntro lede="Problems reported in reviews that still need a ruling.">A candidate is a reported problem that is not yet a reference. Once the owner approves it directly or ratifies it as part of a round, every selected review of that PR is graded again. Until then it earns no credit, impact and reliability recommendations on its PR are withheld, and an audited control on its PR is provisional.</TabIntro>
-        <Title order={4}>Novel candidates awaiting a ruling</Title>
-        {novel.length ? <Table.ScrollContainer minWidth={900}><Table aria-label="Novel candidates awaiting a ruling" className="data-table prose-table">
-          <Table.Thead><Table.Tr><Table.Th scope="col">PR</Table.Th><Table.Th scope="col">Age</Table.Th><Table.Th scope="col">Claim</Table.Th><Table.Th scope="col">Evidence limits</Table.Th><Table.Th scope="col">Decision relevance</Table.Th></Table.Tr></Table.Thead>
+        <Title order={4}>New problems awaiting a ruling</Title>
+        {novel.length > 0 && <Text size="sm" c="dimmed">Graders wrote these records for the benchmark owner, who makes the ruling. Where a record says “the user”, it means the owner.</Text>}
+        {novel.length ? <Table.ScrollContainer minWidth={900}><Table aria-label="New problems awaiting a ruling" className="data-table prose-table">
+          <Table.Thead><Table.Tr><Table.Th scope="col">PR</Table.Th><Table.Th scope="col">Age</Table.Th><Table.Th scope="col">Claim</Table.Th><Table.Th scope="col">What is not known</Table.Th><Table.Th scope="col">What the ruling decides</Table.Th></Table.Tr></Table.Thead>
           <Table.Tbody>{novel.map(candidate => <Table.Tr key={candidate.id}><Table.Th scope="row"><button className="text-button" onClick={() => onInspect({ kind: 'task', id: candidate.taskId })}>{name(candidate.taskId)}</button></Table.Th>
             <Table.Td>{candidate.ageDays} {candidate.ageDays === 1 ? 'day' : 'days'}<Text size="xs" c="dimmed" className="nowrap">since {candidate.recordedAt.slice(0, 10)}</Text></Table.Td>
             <Table.Td title={`Record ${candidate.id}`}>{candidate.claim}</Table.Td><Table.Td><Referenced text={candidate.limits} task={task(candidate.taskId)} /></Table.Td><Table.Td><Referenced text={candidate.relevance} task={task(candidate.taskId)} /></Table.Td></Table.Tr>)}</Table.Tbody>
-        </Table></Table.ScrollContainer> : <div className="empty-state" role="status">No novel candidate awaits a ruling on the selected PRs.</div>}
-        <Title order={4}>Reference families awaiting eligibility</Title>
-        {awaiting.length ? <Table.ScrollContainer minWidth={700}><Table aria-label="Reference families awaiting eligibility" className="data-table">
+        </Table></Table.ScrollContainer> : <div className="empty-state" role="status">No new problem awaits a ruling on the selected PRs.</div>}
+        <Title order={4}>Known problems awaiting a ruling</Title>
+        {awaiting.length ? <Table.ScrollContainer minWidth={700}><Table aria-label="Known problems awaiting a ruling" className="data-table">
           <Table.Thead><Table.Tr><Table.Th scope="col">PR</Table.Th><Table.Th scope="col">Problem</Table.Th><Table.Th scope="col">Why it is pending</Table.Th></Table.Tr></Table.Thead>
           <Table.Tbody>{awaiting.map(({ taskId, family }) => <Table.Tr key={`${taskId}/${family.id}`}><Table.Th scope="row"><button className="text-button" onClick={() => onInspect({ kind: 'task', id: taskId })}>{name(taskId)}</button></Table.Th>
             <Table.Td title={`Known problem ${family.id}`}>{family.title}</Table.Td><Table.Td>{family.eligibilityReason}</Table.Td></Table.Tr>)}</Table.Tbody>
-        </Table></Table.ScrollContainer> : <div className="empty-state" role="status">Every reference family on the selected PRs has an eligibility ruling.</div>}
+        </Table></Table.ScrollContainer> : <div className="empty-state" role="status">Every known problem on the selected PRs has a ruling.</div>}
       </Stack></Tabs.Panel>
 
       <Tabs.Panel value="comparison"><Stack className="pair-details">
@@ -331,7 +332,7 @@ export function MethodologyViews({ fullTable, dataset, configurations, cards, se
                     : <Value cell={reading(cost, price)} />}</Table.Td>
                 })}
               </Table.Tr>
-              <Table.Tr><Table.Th scope="row">Reviews affected<small>Refuted or unproven claims</small></Table.Th>
+              <Table.Tr><Table.Th scope="row">Refuted or unproven<small>Share of reviews with such a claim</small></Table.Th>
                 {[a, b].map((side, index) => <Table.Td key={index}>{side ? <Value cell={share(side.card.reliability.reviewsWithDoubt.refutedOrUnproven)} /> : <NoValue />}</Table.Td>)}
               </Table.Tr>
               <Table.Tr><Table.Th scope="row">Median time<small>Completed trials</small></Table.Th>
@@ -357,7 +358,7 @@ export function MethodologyViews({ fullTable, dataset, configurations, cards, se
             {omissionRange && <Text size="sm" c="dimmed">Leaving one PR out at a time gives a range of {signed(omissionRange.low * 100)} to {signed(omissionRange.high * 100)}. This measures sensitivity to these PRs, not a confidence interval.</Text>}
           </Disclosure>
           {[a, b].map(side => side.card.detection[band].zeroCredit.reason && <Text size="sm" key={side.configuration.id}>{side.configuration.short}: {side.card.detection[band].zeroCredit.reason}</Text>)}
-          {advice && <div className="compare-block"><Text size="sm" fw={700}>What the evidence supports</Text>{recommendation('Serious problems', advice.impact)}{recommendation('Wrong claims', advice.reliability)}
+          {advice && <div className="compare-block"><Text size="sm" fw={700}>What the evidence supports</Text>{recommendation('Serious problems', advice.impact)}{recommendation('Claim reliability', advice.reliability)}
             <Text size="xs" c="dimmed" className="footnote">A preference is limited to its own dimension. Nothing here names a best setup overall.</Text></div>}
           <div className="compare-block"><Text size="sm" fw={700}>Comparison conditions</Text>
             {differences.length ? <ul className="reason-list">{differences.map(difference => <li key={difference.name}>{difference.name}: {difference.values.map(row => `${row.value} (${row.configuration.short})`).join(' against ')}</li>)}</ul>
@@ -442,8 +443,8 @@ function SetupPicker({ side, current, other, options, onSelect }: {
             }
           }} />
         <p className="option-columns" aria-hidden="true"><span>Found</span><span>Cost</span></p>
-        <Combobox.Options aria-label={`Setup ${side}`}>
-          {matches.length ? groups.map(({ name, setups }) => <Combobox.Group key={name} label={name}>
+        {matches.length ? <Combobox.Options aria-label={`Setup ${side}`}>
+          {groups.map(({ name, setups }) => <Combobox.Group key={name} label={name}>
             {setups.map(({ configuration, found, cost, bounded }) => {
               const { method, model, effort } = setupParts(configuration)
               const taken = configuration.id === other
@@ -454,8 +455,8 @@ function SetupPicker({ side, current, other, options, onSelect }: {
                 {!taken && <span className="option-cost">{bounded && <small>{minimum('')}</small>}{cost}<VisuallyHidden> per trial</VisuallyHidden></span>}
               </Combobox.Option>
             })}
-          </Combobox.Group>) : <Combobox.Empty>No matching setup</Combobox.Empty>}
-        </Combobox.Options>
+          </Combobox.Group>)}
+        </Combobox.Options> : <Combobox.Empty role="status">No matching setup</Combobox.Empty>}
       </section>
     </Combobox.Dropdown>
   </Combobox>

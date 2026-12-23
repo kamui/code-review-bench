@@ -91,7 +91,7 @@ export function Overview({ ref, onCompare, publishedCount, onRestore, summaries,
   const sideBySide = paired && wide
   const chartHeight = phone ? (tall ? 426 : 374) : sideBySide ? 380 : wide && tall ? 552 : 480
   const second = axis === 'cost' ? 'doubt' : axis
-  const secondLabel = { doubt: 'Reviews affected', refuted: 'Refuted claims per review', time: 'Time', tokens: 'Output tokens' }[second]
+  const secondLabel = { doubt: 'Refuted or unproven', refuted: 'Refuted claims per review', time: 'Time', tokens: 'Output tokens' }[second]
   const reviewShare = second === 'doubt' && <p>Share of admitted reviews with at least one refuted or unproven claim.</p>
   const limit = phone ? firstRows.phone : firstRows.wide
   const active = focus ?? pinned
@@ -119,7 +119,7 @@ export function Overview({ ref, onCompare, publishedCount, onRestore, summaries,
   const shareAxis: Axis = [0, 25, 50, 75, 100].map(value => ({ at: value, label: `${value}%` }))
   const halfAxis: Axis = shareAxis.map(tick => tick.at % 50 ? { at: tick.at } : tick)
   const panels: Record<Column, Panel> = {
-    detection: { title: foundLabels[detection.band], about: `Share of the band’s known problems that reviews caught, ${estimatorLabels[detection.estimator]}.`, order: orderText.detection, axis: shareAxis },
+    detection: { title: foundLabels[detection.band], about: `Share of the band’s known problems that reviews caught, ${estimatorLabels[detection.estimator]}.`, order: orderText.detection, axis: phone ? halfAxis : shareAxis },
     claims: { title: 'Problem claims per review', about: 'True claims that name a problem. The bar continues with the review’s other true claims.', order: orderText.claims,
       keys: [{ label: 'Problem', className: 'key-solid' }, { label: 'Other true', className: 'key-rest' }], axis: ticks(claimScale).map(value => ({ at: at(claimScale, value), label: String(value) })) },
     doubt: { title: 'Refuted or unproven', about: 'Share of admitted reviews with at least one refuted or unproven claim. An unproven claim is not shown to be false.', order: orderText.doubt,
@@ -181,7 +181,7 @@ export function Overview({ ref, onCompare, publishedCount, onRestore, summaries,
 
   return <div className="overview" data-focusing={active ? '' : undefined} onMouseLeave={() => { setTip(null); setFocus(null) }}>
     <div className="measure-grid">
-      <section className="measure-card lead-card" data-paired={sideBySide || undefined} data-lead aria-labelledby="measure-lead">
+      <section className="measure-card lead-card" data-paired={sideBySide || undefined} data-lead {...sideBySide ? { 'aria-label': `Cost and ${lowerFirst(secondLabel)} against ${lowerFirst(foundLabels[detection.band])}` } : { 'aria-labelledby': 'measure-lead' }}>
         <header className="measure-head">
           <div className="lead-title">
             <h3 id="measure-lead" tabIndex={-1}>{!sideBySide && 'Cost vs '}{foundLabels[detection.band]}</h3>
