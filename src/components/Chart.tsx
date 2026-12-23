@@ -275,7 +275,7 @@ export function Chart({ chosen = [], onPick, onCompare, highlightMinimums, publi
       {valuesFor(point).map(({ on, text, reason, bounded }) => <span key={on} className="key-value" title={reason}>{bounded && <span className="minimum">{minimum('')}</span>}{text}</span>)}
     </>
     const groupLabel = <>{groupCount}{total && ` of ${total}`} {grouping}{(total ?? groupCount) !== 1 && 's'}{tops.size > groupCount ? ` · ${tops.size} editions` : ' plotted'}</>
-    const rowGuide = `Each row shows the highest detection rate for that ${grouping}.`
+    const rowGuide = `Each row shows the setup with the highest detection rate for that ${grouping}, and its cost.`
     const affected = 'Affected reviews contain a refuted or unproven claim.'
     const costKey = axes.includes('cost')
     const costDetails = costKey && !sharedKey
@@ -283,6 +283,10 @@ export function Chart({ chosen = [], onPick, onCompare, highlightMinimums, publi
     const rows = sortable ? overviewOrder([...tops], ([, point]) => ({
       card: point.summary.card, name: groupName(point.summary.configuration),
     }), keySort, detection.band, detection.estimator) : [...tops]
+    const setupsOf = (group: string, top: Point) => {
+      const setups = [top, ...(alternatives.get(group) ?? [])]
+      return sortable ? overviewOrder(setups, point => ({ card: point.summary.card, name: point.summary.configuration.short }), keySort, detection.band, detection.estimator) : setups
+    }
     const sortHeading = (column: 'cost' | 'detection', label: string) => {
       if (!sortable) return label
       const active = keySort.column === column
@@ -344,11 +348,11 @@ export function Chart({ chosen = [], onPick, onCompare, highlightMinimums, publi
             <span className="key-identity">
               <span className="key-method"><Mark configuration={configuration} color={seriesColor(configuration, grouping)} />{byModel ? model || configuration.short : methodName}
                 <ChevronDown size={14} aria-hidden="true" /></span>
-              {!expanded && <span className="key-model">{byModel ? methodName : <><VendorMark configuration={configuration} />{model}</>}{effort && ` · ${effort}`}</span>}
+              {!expanded && <span className="key-model">{byModel ? methodName : <><VendorMark configuration={configuration} />{model}</>}{effort && ` · ${effort}`}<Undelivered summary={top.summary} /></span>}
             </span>
             {!expanded && cells(top)}
           </button>}
-          {expanded && [top, ...(others ?? [])].map(point => {
+          {expanded && setupsOf(group, top).map(point => {
             const setup = point.summary.configuration
             const parts = setupParts(setup)
             const highlight = () => linked?.point(setup.id)
@@ -365,7 +369,7 @@ export function Chart({ chosen = [], onPick, onCompare, highlightMinimums, publi
                 onMouseEnter={highlight} onMouseLeave={clear} onFocus={highlight} onBlur={clear}
                 onClick={() => pinAndSelect(setup.id)}
                 aria-description={`${setupLabel(setup)}, ${percent(point.summary.detection)} found, ${valuesLabel(point)}. Inspect evidence`}>
-                <span className="key-alternative-name"><span>{parts[other]}{parts.effort && ` · ${parts.effort}`}</span><ChevronRight size={13} aria-hidden="true" /></span>
+                <span className="key-alternative-name"><span>{parts[other]}{parts.effort && ` · ${parts.effort}`}<Undelivered summary={point.summary} /></span><ChevronRight size={13} aria-hidden="true" /></span>
                 {cells(point)}
               </button>
             </div>
@@ -454,6 +458,11 @@ export function Chart({ chosen = [], onPick, onCompare, highlightMinimums, publi
       {guide}
     </div></ChartGuide>}
   </div>
+}
+
+/** A trial without an admitted review counts as catching nothing, so a gap changes how to read the rate. */
+function Undelivered({ summary: { admitted, trials } }: { summary: Summary }) {
+  return admitted < trials && <span className="undelivered" title={`${trials - admitted} of ${trials} trials delivered no usable review and count as catching nothing.`}> · {admitted}/{trials} reviews</span>
 }
 
 const noted = (summary: Summary) => summary.detectionNote ? ` (${summary.detectionNote.replace(/\.$/, '')})` : ''
@@ -868,7 +877,7 @@ function Tooltip({ pinned, point, measure, axes, element }: { pinned: boolean; p
       return row(axis, label, formatMetric(axis, metric, point.starred, bounded && axis !== 'cost'), note)
     }),
     axes.includes('time') && summary.time && <span key="time-distribution" className="tip-note">Mean {duration(summary.time.mean)} · middle 50% {duration(summary.time.q1)} to {duration(summary.time.q3)} · {summary.time.reviews} timed trials</span>,
-    row('count', `Trials admitted, ${summary.tasks} PRs`, `${summary.admitted} of ${summary.trials}`, summary.completed < summary.trials && `${summary.completed} complete`),
+    row('count', `Trials admitted, ${summary.tasks} PRs`, `${summary.admitted} of ${summary.trials}`, summary.admitted < summary.trials ? `The other ${summary.trials - summary.admitted} count as catching nothing.` : summary.completed < summary.trials && `${summary.completed} complete`),
     !summary.configuration.builtin && row('skill', 'Skill', skillReleaseLabel([summary.configuration])),
     <span className="tip-keys" key="keys">{pinned ? 'Arrows move within the group. Esc clears it. Enter opens evidence.' : 'Arrows · Enter for evidence · Esc to hide'}</span>,
   ]

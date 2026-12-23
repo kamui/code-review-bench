@@ -3,7 +3,7 @@ import type { ReactNode } from 'react'
 import { ArrowLeftRight, ArrowUp, ChartNoAxesCombined, ChevronDown, ChevronRight, CircleCheck, ScanSearch, TableProperties } from 'lucide-react'
 import { Combobox, Group, Menu, Paper, Select, Stack, Switch, Table, Tabs, Text, Title, VisuallyHidden, useCombobox } from '@mantine/core'
 import type { Configuration, Dataset } from '../lib/data'
-import { bandLabels, compact, conditionDifferences, detectionLabel, foundLabels, duration, estimatorLabels, lowerFirst, measured, minimum, percent, perReview, points, reading, scaled, share } from '../lib/metrics'
+import { bandLabels, compact, conditionDifferences, detectionLabel, failureSummary, foundLabels, duration, estimatorLabels, lowerFirst, measured, minimum, percent, perReview, points, reading, scaled, share } from '../lib/metrics'
 import type { DetectionView, Reading } from '../lib/metrics'
 import { bands, candidates as pendingFamilies, conditionalMetrics, estimators, matched, orderingConflicts, overviewOrder, pairwise, pendingCandidates, preExistingLabels, recommend, referenceCoverage } from '../lib/scoring'
 import type { ConditionalMetric, Estimator, Pairwise, PreExistingLabel, Scorecard, Selection } from '../lib/scoring'
@@ -95,7 +95,7 @@ export function MethodologyViews({ fullTable, dataset, configurations, cards, se
   const differences = a && b ? conditionDifferences([a.configuration, b.configuration]) : []
   const advice = a && b ? recommend(dataset, a.card, b.card, selection) : null
   const scope = band === 'all' ? 'any' : bandLabels[band].toLowerCase()
-  const recommendation = (label: string, result: NonNullable<typeof advice>['impact']) => <Text size="sm">{label}: {result.kind === 'none' ? 'none'
+  const recommendation = (label: string, result: NonNullable<typeof advice>['impact']) => <Text size="sm">{label}: {result.kind === 'none' ? 'no clear preference'
     : `${result.kind}, ${result.prefer ? `prefers ${short(result.prefer)}` : 'no preference'}`}{result.reasons.length > 0 && `. ${result.reasons.join(' ')}`}</Text>
   const adviceTable = <DataTable label="Supported advice benefit, sampled" rows={rows} rowKey={key} tint={tint} minWidth={900} columns={[setup,
     { label: 'Sampled: benefit supported', value: row => String(row.card.advice.supported) }, { label: 'Sampled: benefit unsupported', value: row => String(row.card.advice.unsupported) },
@@ -179,7 +179,7 @@ export function MethodologyViews({ fullTable, dataset, configurations, cards, se
           { label: 'Reported complete', value: row => String(row.card.delivery.complete) }, { label: 'Failed', value: row => String(row.card.delivery.unadmitted) },
           { label: 'Pending', value: row => String(row.card.delivery.pending) }, { label: 'Attempts', value: row => String(row.card.delivery.attempts) },
           { label: 'Replacements', value: row => String(row.card.delivery.replacements) },
-          { label: 'Failure reasons', value: row => reasons(row.card.delivery.failureReasons) }, { label: 'Pending reasons', value: row => reasons(row.card.delivery.pendingReasons) }]} />
+          { label: 'Failure reasons', value: row => failureSummary(row.card.delivery.failureReasons) }, { label: 'Pending reasons', value: row => reasons(row.card.delivery.pendingReasons) }]} />
       </Stack></Tabs.Panel>
 
       <Tabs.Panel value="reliability" ><Stack>
@@ -334,6 +334,12 @@ export function MethodologyViews({ fullTable, dataset, configurations, cards, se
               <Table.Tr><Table.Th scope="row">Reviews affected<small>Refuted or unproven claims</small></Table.Th>
                 {[a, b].map((side, index) => <Table.Td key={index}>{side ? <Value cell={share(side.card.reliability.reviewsWithDoubt.refutedOrUnproven)} /> : <NoValue />}</Table.Td>)}
               </Table.Tr>
+              <Table.Tr><Table.Th scope="row">Median time<small>Completed trials</small></Table.Th>
+                {[a, b].map((side, index) => <Table.Td key={index}>{side ? <Value cell={reading(side.card.time.summary, value => duration(value.median))} /> : <NoValue />}</Table.Td>)}
+              </Table.Tr>
+              <Table.Tr><Table.Th scope="row">Usable reviews<small>The rest count as catching nothing</small></Table.Th>
+                {[a, b].map((side, index) => <Table.Td key={index}>{side ? `${side.card.delivery.admitted} of ${side.card.delivery.scheduled}` : <NoValue />}</Table.Td>)}
+              </Table.Tr>
             </Table.Tbody>
           </Table>
           <Text size="xs" c="dimmed" className="footnote">{[a, b].some(side => side?.card.cost.perTrial.kind === 'atLeast') && 'Min means actual cost may be higher. '}{costNote(compared)}</Text>
@@ -351,7 +357,7 @@ export function MethodologyViews({ fullTable, dataset, configurations, cards, se
             {omissionRange && <Text size="sm" c="dimmed">Leaving one PR out at a time gives a range of {signed(omissionRange.low * 100)} to {signed(omissionRange.high * 100)}. This measures sensitivity to these PRs, not a confidence interval.</Text>}
           </Disclosure>
           {[a, b].map(side => side.card.detection[band].zeroCredit.reason && <Text size="sm" key={side.configuration.id}>{side.configuration.short}: {side.card.detection[band].zeroCredit.reason}</Text>)}
-          {advice && <div className="compare-block"><Text size="sm" fw={700}>What the evidence supports</Text>{recommendation('Serious-impact preference', advice.impact)}{recommendation('Claim-reliability preference', advice.reliability)}
+          {advice && <div className="compare-block"><Text size="sm" fw={700}>What the evidence supports</Text>{recommendation('Serious problems', advice.impact)}{recommendation('Wrong claims', advice.reliability)}
             <Text size="xs" c="dimmed" className="footnote">A preference is limited to its own dimension. Nothing here names a best setup overall.</Text></div>}
           <div className="compare-block"><Text size="sm" fw={700}>Comparison conditions</Text>
             {differences.length ? <ul className="reason-list">{differences.map(difference => <li key={difference.name}>{difference.name}: {difference.values.map(row => `${row.value} (${row.configuration.short})`).join(' against ')}</li>)}</ul>
@@ -464,20 +470,20 @@ function DeltaPlot({ comparison, name, colorA, colorB, onInspect }: {
   const limit = Math.max(25, ...rows.map(row => Math.abs(row.delta)))
   return <div className="delta-plot">
     <div className="delta-head"><span>Pull request</span><span className="delta-sides">
-      <span><b style={{ color: `color-mix(in srgb, ${colorB} 45%, var(--ink))` }}>B higher</b> {comparison.losses} PR{comparison.losses === 1 ? '' : 's'}</span>
-      <span>Tied {comparison.ties}</span>
       <span><b style={{ color: `color-mix(in srgb, ${colorA} 45%, var(--ink))` }}>A higher</b> {comparison.wins} PR{comparison.wins === 1 ? '' : 's'}</span>
+      <span>Tied {comparison.ties}</span>
+      <span><b style={{ color: `color-mix(in srgb, ${colorB} 45%, var(--ink))` }}>B higher</b> {comparison.losses} PR{comparison.losses === 1 ? '' : 's'}</span>
     </span><span>Gap</span></div>
     <ul aria-label="A minus B detection difference per PR">
       {rows.map(({ id, delta }) => {
-        const offset = delta / limit * 50
+        const offset = -delta / limit * 50
         const color = delta > 0 ? colorA : colorB
         return <li key={id}>
           <button type="button" className="text-button delta-row" onClick={() => onInspect(id)} aria-description="Inspect pull request evidence">
             <span className="delta-label">{name(id)}<ChevronRight size={14} aria-hidden="true" /></span>
             <span className="delta-track" aria-hidden="true">
               <span className="delta-bar" style={{ left: `${50 + Math.min(0, offset)}%`, width: `${Math.abs(offset)}%`, background: color }} />
-              <span className="delta-dot" style={{ left: `${50 + offset}%`, background: delta ? color : undefined }} />
+              <span className={delta < 0 ? 'delta-dot hollow' : 'delta-dot'} style={{ left: `${50 + offset}%`, ...delta ? { background: color, color } : {} }} />
             </span>
             <span className="delta-value">{delta ? signed(delta) : 'Tie'}</span>
           </button>

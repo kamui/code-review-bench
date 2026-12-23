@@ -190,6 +190,7 @@ export function Dashboard({ dataset: recorded, page, search, onSearch, now = new
     { key: 'doubt', label: 'Refuted or unproven', sub: 'share of reviews' }, { key: 'completed', label: 'Completed', sub: 'of trials' },
   ]
   const coverage = referenceCoverage(dataset, board.selection)
+  const withProblems = board.selection.taskIds.filter(id => referenceCoverage(dataset, { ...board.selection, taskIds: [id] }).bands[band] > 0).length
   const candidateCount = coverage.pendingFamilies + pendingCandidates(dataset, board.selection.taskIds, now).length
   const unresolved = summaries.some(row => row.card.reliability.outcomes.unresolved.distinct > 0)
   const status = datasetStatus(dataset)
@@ -306,7 +307,7 @@ export function Dashboard({ dataset: recorded, page, search, onSearch, now = new
             </div>}
             <Overview ref={overview} onCompare={openComparison} publishedCount={grouping === 'model' ? hero.models : hero.methods} onRestore={restoreSelection} grouping={grouping} summaries={summaries} detection={detection} axis={plotted} paired={paired}
               comparison={<Select size="sm" aria-label="Second chart measure" allowDeselect={false} value={plotted} onChange={plotAgainst} data={plotChoices} />} onTable={tab => { onSearch({ chart: legacySetups ? undefined : search.chart, dimension: unlessDefault(tab, 'detection') }, 'dimensions'); document.getElementById('dimensions')?.scrollIntoView() }} matching={{ included: matchedRefuted.included.length, excluded: matchedRefuted.excluded.length }}
-              basis={{ problems: coverage.bands[band], known: coverage.bands.all, prs: shared.length, awaiting: candidateCount }} onSelect={id => inspect('scorecard')({ kind: 'configuration', id })} />
+              basis={{ problems: coverage.bands[band], withProblems, known: coverage.bands.all, prs: shared.length, awaiting: candidateCount }} onSelect={id => inspect('scorecard')({ kind: 'configuration', id })} />
           </div>
           <div className="edition-notes" aria-label="Review method editions">
             {editions.filter(configuration => !configuration.builtin).map(configuration => <span className="edition-note" key={`${configuration.method}/${configuration.reviewEdition}`}>
