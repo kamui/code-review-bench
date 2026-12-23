@@ -17,7 +17,7 @@ import { Chart, Mark, seriesColor, SeriesGrouping, setupParts } from './Chart'
 import { EvidenceDrawer } from './EvidenceDrawer'
 import { MethodologyViews } from './MethodologyViews'
 import { Overview, type OverviewHandle } from './Overview'
-import { costNote, costText, Disclosure, glossary, Notes, notesFor, PeerNote, Tag, Value } from './Reading'
+import { costNote, costText, Disclosure, glossary, Notes, notesFor, PeerNote, StickyTable, Tag, Value } from './Reading'
 import { VendorMark } from './VendorMark'
 
 export type Page = 'scorecard' | 'tasks' | 'methodology'
@@ -190,6 +190,7 @@ export function Dashboard({ dataset: recorded, page, search, onSearch, now = new
     { key: 'doubt', label: 'Refuted or unproven', sub: 'share of reviews' }, { key: 'completed', label: 'Completed', sub: 'of trials' },
   ]
   const coverage = referenceCoverage(dataset, board.selection)
+  const withProblems = board.selection.taskIds.filter(id => referenceCoverage(dataset, { ...board.selection, taskIds: [id] }).bands[band] > 0).length
   const candidateCount = coverage.pendingFamilies + pendingCandidates(dataset, board.selection.taskIds, now).length
   const unresolved = summaries.some(row => row.card.reliability.outcomes.unresolved.distinct > 0)
   const status = datasetStatus(dataset)
@@ -231,7 +232,7 @@ export function Dashboard({ dataset: recorded, page, search, onSearch, now = new
         <ActionIcon aria-label="Toggle color scheme" variant="subtle" color="gray" onClick={() => toggleColorScheme()}>{colorScheme === 'dark' ? <Sun size={19} /> : <Moon size={19} />}</ActionIcon>
       </div>
     </Container></header>
-    <Container size="xl" component="main" className="main-content" data-scorecard={page === 'scorecard' || undefined}>
+    <Container size="xl" component="main" className="main-content">
       {lastPush && <p className="edition-cutoff">These reviews used the information available at the last push. The same PRs had different context in the main benchmark, so we report these results separately. <Link to="/" search={clearedSearch}>Back to the main scorecard</Link></p>}
       {page === 'scorecard' && <>
         <div className="edition-bar">
@@ -306,7 +307,7 @@ export function Dashboard({ dataset: recorded, page, search, onSearch, now = new
             </div>}
             <Overview ref={overview} onCompare={openComparison} publishedCount={grouping === 'model' ? hero.models : hero.methods} onRestore={restoreSelection} grouping={grouping} summaries={summaries} detection={detection} axis={plotted} paired={paired}
               comparison={<Select size="sm" aria-label="Second chart measure" allowDeselect={false} value={plotted} onChange={plotAgainst} data={plotChoices} />} onTable={tab => { onSearch({ chart: legacySetups ? undefined : search.chart, dimension: unlessDefault(tab, 'detection') }, 'dimensions'); document.getElementById('dimensions')?.scrollIntoView() }} matching={{ included: matchedRefuted.included.length, excluded: matchedRefuted.excluded.length }}
-              basis={{ problems: coverage.bands[band], known: coverage.bands.all, prs: shared.length, awaiting: candidateCount }} onSelect={id => inspect('scorecard')({ kind: 'configuration', id })} />
+              basis={{ problems: coverage.bands[band], withProblems, known: coverage.bands.all, prs: shared.length, awaiting: candidateCount }} onSelect={id => inspect('scorecard')({ kind: 'configuration', id })} />
           </div>
           <div className="edition-notes" aria-label="Review method editions">
             {editions.filter(configuration => !configuration.builtin).map(configuration => <span className="edition-note" key={`${configuration.method}/${configuration.reviewEdition}`}>
@@ -331,7 +332,8 @@ export function Dashboard({ dataset: recorded, page, search, onSearch, now = new
             axis={setupAxis} grouping={grouping} view="setups" onSelect={id => inspect('review-setups')({ kind: 'configuration', id })} />
         </details>
         <Text className="subsection-lede">All {tableRows.length} setups{hasExperiments && ', including experiments,'} on the chart’s {shared.length} shared PRs. Initial sort by {lowerFirst(foundLabels[band])}, problems weighted equally. Select a heading to sort.</Text>
-        <div className="table-frame"><Table.ScrollContainer minWidth={1050}><Table verticalSpacing={6} horizontalSpacing="xs" className="leaderboard-table" aria-label="All review setup results">
+        <p className="scroll-hint" aria-hidden="true">Swipe sideways for all {resultsColumns.length + 1} columns</p>
+        <StickyTable className="table-frame"><Table.ScrollContainer minWidth={1050}><Table verticalSpacing={6} horizontalSpacing="xs" className="leaderboard-table" aria-label="All review setup results">
           <Table.Thead><Table.Tr>{resultsColumns.map(column => <Table.Th key={column.key} data-numeric={column.key !== 'setup' || undefined} aria-sort={sort.column === column.key ? sort.direction : 'none'}>
             <button className="text-button sort-heading" onClick={() => setSort(current => ({ column: column.key, direction: current.column === column.key && current.direction === 'ascending' ? 'descending' : 'ascending' }))}>
               <span className="th-title">{column.label}{column.sub && <span className="th-sub">{column.sub}</span>}</span>{sort.column === column.key ? sort.direction === 'ascending' ? <ArrowUp size={13} aria-hidden="true" /> : <ArrowDown size={13} aria-hidden="true" /> : <ArrowUpDown size={13} aria-hidden="true" />}
@@ -346,10 +348,10 @@ export function Dashboard({ dataset: recorded, page, search, onSearch, now = new
             <Table.Td data-numeric>{row.tasks}/{shared.length}</Table.Td>
             <Table.Td><ActionIcon aria-label={`Inspect ${row.configuration.short}`} variant="subtle" color="gray" onClick={() => inspect('review-setups')({ kind: 'configuration', id: row.configuration.id })}><ChevronRight size={18} /></ActionIcon></Table.Td>
           </Table.Tr>)}</Table.Tbody>
-        </Table></Table.ScrollContainer></div>
+        </Table></Table.ScrollContainer></StickyTable>
         <Notes notes={tableNotes} />
         {!shared.length && <Text ta="center" c="dimmed" py="xl">No PR is shared by the selected standard setups with these filters.</Text>}
-        <Text size="xs" c="dimmed" mt="sm" className="footnote">Cost and output tokens add every attempt, retries included, and divide by scheduled trials. ≥ marks a lower bound where usage was only partly recorded; hover it for the count. {costNote(tableShown)} Output includes reasoning and subagents. Refuted claims and proposed fixes never change detection.</Text>
+        <Text size="xs" c="dimmed" mt="sm" className="footnote">Cost and output tokens add every attempt, retries included, and divide by scheduled trials. Min marks the minimum known value where usage was only partly recorded; hover it for the count. {costNote(tableShown)} Output includes reasoning and subagents. Refuted claims and proposed fixes never change detection.</Text>
         <Text size="sm" mt="sm"><Anchor underline="always" href="https://github.com/kamui/code-review-bench/blob/main/docs/research/skill-matrix-2026-10-02/README.md#time-and-cost" target="_blank" rel="noreferrer">October 2 time and cost report</Anchor> · Per-setup and per-task totals, including failed attempts and held runs, with grading listed separately. This report covers a fixed batch.</Text>
           </div>} dataset={dataset} configurations={configurations.filter(c => activeIds.includes(c.id))} cards={board.cards} selection={board.selection} detection={detection} now={now} onInspect={inspect('dimensions')}
           tab={search.dimension ?? (legacySetups ? 'table' : 'detection')} onTab={tab => onSearch({ chart: legacySetups ? undefined : search.chart, dimension: unlessDefault(tab, 'detection') }, 'dimensions')} />

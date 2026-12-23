@@ -19,9 +19,29 @@ export const points = (measure: Measure): number | null => scaled(measured(measu
 const reasonOf = (measure: Bounded<unknown>) => measure.kind === 'available' ? null
   : measure.kind === 'atLeast' ? `Only a lower bound is known. ${measure.reason}` : measure.reason
 
+/** Marks a value whose usage was only partly recorded. */
+export const minimum = (text: string) => `Min ${text}`
+export const isMinimum = (text: string) => text.startsWith(minimum(''))
+
 export const reading = <T>(measure: Bounded<T>, format: (value: T) => string): Reading =>
   measure.kind === 'available' ? { text: format(measure.value), reason: null }
-    : measure.kind === 'atLeast' ? { text: `≥ ${format(measure.value)}`, reason: measure.reason } : { text: 'Unavailable', reason: measure.reason }
+    : measure.kind === 'atLeast' ? { text: minimum(format(measure.value)), reason: measure.reason } : { text: 'Unavailable', reason: measure.reason }
+
+const failureKinds: [RegExp, string][] = [
+  [/outside allowed roots/, 'used a path outside the allowed folders'], [/tree identity changed/, 'changed the review clone'],
+  [/do not match|the run pinned/, 'ran the wrong client or model version'], [/unresolvable range/, 'ran a diff that could not be checked'],
+  [/controller stopped|processes disappeared/, 'lost the process that ran it'], [/expected one '|exit \d|exited \d/, 'left no usable report'],
+]
+
+/** Groups the runner's messages, which hold commands and paths, into the reasons a reader needs. */
+export function failureSummary(reasons: Record<string, number>) {
+  const counts = new Map<string, number>()
+  for (const [reason, count] of Object.entries(reasons)) {
+    const kind = failureKinds.find(([pattern]) => pattern.test(reason))?.[1] ?? reason
+    counts.set(kind, (counts.get(kind) ?? 0) + count)
+  }
+  return Array.from(counts, ([kind, count]) => `${count} ${kind}`).join('; ') || 'None'
+}
 
 export function reasonCounts(reasons: (string | null)[]) {
   const counts = new Map<string, number>()

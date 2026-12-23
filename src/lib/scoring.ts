@@ -684,7 +684,7 @@ function evidenceLimits(a: Scorecard, b: Scorecard) {
     .map(candidate => candidate.id))).size
   return [a.limits.auditComplete ? [] : ['The evaluator audit is not complete.'],
     pending('family') ? [`${plural(pending('family'), 'candidate family awaits', 'candidate families await')} an eligibility ruling.`] : [],
-    pending('novel') ? [`${plural(pending('novel'), 'novel candidate awaits', 'novel candidates await')} an eligibility ruling.`] : [],
+    pending('novel') ? [`${plural(pending('novel'), 'new candidate awaits', 'new candidates await')} a ruling.`] : [],
     [a, b].flatMap(card => card.coverage.missing.length ? [`${card.configurationId} ran ${card.coverage.ran} of ${card.coverage.selected} selected PRs.`] : [])].flat()
 }
 
