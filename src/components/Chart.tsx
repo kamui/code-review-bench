@@ -216,16 +216,17 @@ export function Chart({ highlightMinimums, publishedCount, onRestore, summaries,
       {valuesFor(point).map(({ on, text, reason, minimum }) => <span key={on} className="key-value" title={reason}>{minimum && <span className="minimum">Min </span>}{text}</span>)}
     </>
     const groupLabel = <>{groupCount}{total && ` of ${total}`} {grouping}{(total ?? groupCount) !== 1 && 's'}{tops.size > groupCount ? ` · ${tops.size} editions` : ' plotted'}</>
+    const rowGuide = `Each row shows the highest detection rate for that ${grouping}.`
     const affected = 'Affected reviews contain a refuted or unproven claim.'
     const costKey = axes.includes('cost')
     return <aside ref={sharedKey ? keyRef : undefined} tabIndex={sharedKey ? -1 : undefined} className="method-key" data-group={grouping} data-shared={sharedKey || undefined}
-      data-selection={selectedOnly || undefined} aria-label={selectedOnly ? `Setups for ${pinnedName}` : `Most problems found by ${grouping}`}>
+      data-selection={selectedOnly || undefined} aria-label={selectedOnly ? `Setups for ${pinnedName}` : `Most problems found by ${grouping}, ${axes.map(on => shortAxis[on]).join(' and ')}`}>
       {!selectedOnly && <div className="key-intro">
         {phoneKey ? <>
           <a href="#measure-lead" aria-label="Back to cost chart">Cost chart<ArrowUp size={14} aria-hidden="true" /></a>
           <details className="key-help">
             <summary>How to read values<Info size={14} aria-hidden="true" /></summary>
-            One dot per setup. Each {grouping} starts with its highest detection rate. Select a {grouping} to see its setups.
+            One dot per setup. {rowGuide} Select a {grouping} to see its setups.
             {pair === 'doubt' && <> {affected}</>}
             {boundNote}
           </details>
@@ -237,7 +238,7 @@ export function Chart({ highlightMinimums, publishedCount, onRestore, summaries,
               {costKey ? <>{pair === 'doubt' ? 'Reviews affected' : shortAxis[pair]}<ArrowDown size={14} aria-hidden="true" /></> : <>Cost chart<ArrowUp size={14} aria-hidden="true" /></>}
             </a>}
           </div>
-          <span>One dot per setup. Each {grouping} starts with its highest detection rate.</span>
+          <span>One dot per setup. {rowGuide}</span>
         </div>}
       </div>}
       {paired && boundNote}
@@ -258,7 +259,7 @@ export function Chart({ highlightMinimums, publishedCount, onRestore, summaries,
         const action = expanded ? 'Clear highlight' : others ? `Compare ${setups(others.length + 1)}` : `Highlight ${grouping}`
         return <Fragment key={group}>
           {!selectedOnly && <button type="button" {...groupEvents(group, configuration.id)} aria-expanded={expanded}
-            aria-label={`${setupLabel(configuration)}, ${percent(top.y)} found, ${valuesLabel(top)}. ${action}`}>
+            aria-description={expanded ? action : `${percent(top.y)} found, ${valuesLabel(top)}. ${action}`}>
             <span className="key-identity">
               <span className="key-method"><Mark configuration={configuration} color={seriesColor(configuration, grouping)} />{byModel ? model || configuration.short : methodName}
                 <ChevronDown size={14} aria-hidden="true" /></span>
@@ -274,7 +275,7 @@ export function Chart({ highlightMinimums, publishedCount, onRestore, summaries,
             return <button key={setup.id} type="button" className="key-alternative"
               onMouseEnter={highlight} onMouseLeave={clear} onFocus={highlight} onBlur={clear}
               onClick={() => pinAndSelect(setup.id)}
-              aria-label={`${setupLabel(setup)}, ${percent(point.summary.detection)} found, ${valuesLabel(point)}. Inspect evidence`}>
+              aria-description={`${setupLabel(setup)}, ${percent(point.summary.detection)} found, ${valuesLabel(point)}. Inspect evidence`}>
               <span className="key-alternative-name">{parts[other]}{parts.effort && ` · ${parts.effort}`}<ChevronRight size={13} aria-hidden="true" /></span>
               {cells(point)}
             </button>
@@ -346,7 +347,7 @@ export function Chart({ highlightMinimums, publishedCount, onRestore, summaries,
         const low = lows.get(id), lowText = low ? formatMetric(axis, low.x, low.starred, low.bounded) : null
         const lowName = low ? setupParts(low.summary.configuration)[other] : null
         return <li key={id}><button type="button" className="strip-row" {...groupEvents(id, configuration.id)}
-          aria-label={`${group}: top setup ${secondary}${parts.effort ? ` ${parts.effort}` : ''}, ${percent(top.y)} found, ${values.map(value => `${axisLabels[value.on]} ${value.text}`).join(', ')}${low ? `, ${lowerFirst(lowest)} ${lowText} with ${lowName}, ${percent(low.y)} found` : ''}. Highlight ${grouping}`}>
+          aria-description={`${group}: top setup ${secondary}${parts.effort ? ` ${parts.effort}` : ''}, ${percent(top.y)} found, ${values.map(value => `${axisLabels[value.on]} ${value.text}`).join(', ')}${low ? `, ${lowerFirst(lowest)} ${lowText} with ${lowName}, ${percent(low.y)} found` : ''}. Highlight ${grouping}`}>
           <span className="strip-method"><Mark configuration={configuration} color={color} size={11} />{group}</span>
           <span className="strip-model">{!byModel && <VendorMark configuration={configuration} />}{secondary}{parts.effort && <span className="measure-effort"> · {parts.effort}</span>}{configuration.experimental && <span className="row-tag">Experiment</span>}</span>
           <span className="strip-value strip-found" data-label="Found"><span className="strip-dots" aria-hidden="true" style={{ '--mark-color': color } as CSSProperties}>
@@ -397,7 +398,7 @@ function MinimumCosts({ points, grouping, onFocus, onSelect }: {
       const clear = () => onFocus?.(null)
       const price = formatMetric('cost', x, starred)
       return <button type="button" className="minimum-row" key={configuration.id}
-        aria-label={`${setupLabel(configuration)}, ${percent(summary.detection)} found${noted(summary)}, at least ${price} per trial. Inspect evidence`}
+        aria-description={`${setupLabel(configuration)}, ${percent(summary.detection)} found${noted(summary)}, at least ${price} per trial. Inspect evidence`}
         onMouseEnter={focus} onMouseLeave={clear} onFocus={focus} onBlur={clear} onClick={() => onSelect(configuration.id)}>
         <span><Mark configuration={configuration} color={seriesColor(configuration, grouping)} />
           <span>{byModel ? model : name}<span className="minimum-detail">{byModel ? name : model}{effort && ` · ${effort}`}</span></span>
@@ -445,7 +446,7 @@ function SetupRows({ grouping, points, measure, axis, scale, frontier, undecided
       const missing = metric === null ? summary.reasons[axis] : null
       return <div role="listitem" key={configuration.id}>
         <button type="button" className="rank-row" onClick={() => onSelect(configuration.id)} {...interactions(configuration.id)}
-          aria-label={`${configuration.short}: ${measure} ${percent(score)}${noted(summary)}${range ? `, ${percent(range.low)} to ${percent(range.high)} leaving one PR out` : ''}; ${axisLabels[axis]} ${formatMetric(axis, metric, starred, bounded)}${missing ? '. ' + missing : ''}${frontier.has(configuration.id) ? '; on the frontier of these two measures' : ''}. Inspect evidence`}>
+          aria-description={`${configuration.short}: ${measure} ${percent(score)}${noted(summary)}${range ? `, ${percent(range.low)} to ${percent(range.high)} leaving one PR out` : ''}; ${axisLabels[axis]} ${formatMetric(axis, metric, starred, bounded)}${missing ? '. ' + missing : ''}${frontier.has(configuration.id) ? '; on the frontier of these two measures' : ''}. Inspect evidence`}>
           <span className="rank-name"><Mark configuration={configuration} color={color} />
             <span><strong>{method}</strong><span className="rank-model"><VendorMark configuration={configuration} />{model}{effort && ` · ${effort}`}
               {frontier.has(configuration.id) ? <span className="frontier-tag" title={`No other setup finds more at a lower ${lowerFirst(axisLabels[axis])}`}>{frontierWords[axis]}</span>
@@ -540,6 +541,7 @@ function Scatter({ paired, onClearGroup, grouping, points, found, dimensions, ax
   const selectedName = selected && setupParts(selected.summary.configuration)[grouping]
   const hint = selectedName || (axis === 'doubt' ? 'Fewer reviews affected' : axis === 'refuted' ? 'Fewer refuted claims' : axis === 'time' ? 'More found faster' : 'More found for less')
   const marks = [
+    ...scoreTicks.map(tick => ({ left: 0, right: plot.left - 4, top: py(tick) - 9, bottom: py(tick) + 9 })),
     ...ordered.filter(point => !outside(point)).map(point => ({ left: sx(point) - 10, top: py(point.y) - 10, right: sx(point) + 10, bottom: py(point.y) + 10 })),
     ...(width ? [{ left: plot.left, top: plot.top, right: plot.left + zeroBand + 30 + textWidth(hint, 14), bottom: plot.top + 30 }] : []),
   ]
@@ -559,11 +561,11 @@ function Scatter({ paired, onClearGroup, grouping, points, found, dimensions, ax
     return selected && focusLabel === 'method' && width < 350 && textWidth(text, labelSize) > width * .45
       ? shortMethods[configuration.method] ?? text : text
   }
-  const minimumLabel = (point: Plotted) => axis === 'cost' && point.bounded && !selected && width >= 350
-  const request = (point: Plotted) => ({ id: point.summary.configuration.id, x: sx(point), y: py(point.y), width: textWidth(labelText(point) + (minimumLabel(point) ? ' Min' : ''), labelSize), height: labelSize + 3 })
-  const bounds = { left: plot.left + 2, right: width - 3, top: zeroBand ? plot.top : 2, bottom: plot.bottom - 2 }
+  const minimumLabel = (point: Plotted) => axis === 'cost' && point.bounded && (clusters.get(point)?.every(member => member.bounded) ?? true)
+  const request = (point: Plotted) => ({ id: point.summary.configuration.id, x: sx(point), y: py(point.y), width: textWidth(labelText(point), labelSize) + (minimumLabel(point) ? textWidth(' Min', 12) : 0), height: labelSize + 3 })
+  const bounds = { left: width < 350 ? 3 : plot.left + 2, right: width - 3, top: zeroBand ? plot.top : 2, bottom: plot.bottom - 2 }
   const targets = [...clusters.keys()]
-  const distances = width < 600 ? [12, 22, 32, 42, 52, 62] : [12, 24, 36, 48, 60]
+  const distances = width < 600 ? [12, 18, 22, 32, 42, 52, 62] : [12, 24, 36, 48, 60]
   const first = width && targets[0] ? placeLabels([request(targets[0])], marks, bounds, distances) : []
   const clear = width ? [...first, ...placeLabels(targets.slice(first.length).map(request), obstacles, bounds, distances, first)] : []
   const remaining = targets.filter(point => !clear.some(label => label.id === point.summary.configuration.id))
@@ -741,8 +743,8 @@ function Tooltip({ pinned, point, measure, axes, element }: { pinned: boolean; p
     summary.detectionNote && <span key="zero-credit" className="tip-note">{summary.detectionNote}</span>,
     ...axes.map(axis => {
       const metric = metricOf(summary, axis), bounded = boundedOn(summary, axis)
-      const note = metric === null ? summary.reasons[axis] : bounded && axis === 'cost' && summary.card.cost.perTrial.kind === 'atLeast' ? summary.card.cost.perTrial.reason
-        : bounded ? summary.reasons[axis]
+      const note = axis === 'cost' && summary.card.cost.perTrial.kind === 'atLeast' ? summary.card.cost.perTrial.reason
+        : metric === null || bounded ? summary.reasons[axis]
         : axis === 'doubt' ? 'At least one refuted or unproven claim' : undefined
       const label = axis === 'doubt' ? 'Reviews affected' : bounded && axis === 'cost' ? 'Minimum cost per trial' : shortAxis[axis]
       return row(axis, label, formatMetric(axis, metric, point.starred, bounded && axis !== 'cost'), note)

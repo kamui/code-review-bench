@@ -116,9 +116,9 @@ export function Overview({ publishedCount, onRestore, summaries, detection, axis
     const { card, configuration } = summary
     const labels = labelSegments.map(segment => card.reliability.labelsPerAdmittedReview[segment]).find(rate => rate.kind === 'unavailable')
     const cells: Record<Column, Reading> & { unresolved: Reading } = {
-      detection: share(card.detection[detection.band][detection.estimator], summary.detectionNote, 0),
+      detection: share(card.detection[detection.band][detection.estimator], summary.detectionNote),
       claims: labels?.kind === 'unavailable' ? reading(labels, String) : perReview(card.reliability.problemClaimsPerReview),
-      doubt: share(card.reliability.reviewsWithDoubt.refutedOrUnproven, null, 0), unresolved: share(card.reliability.reviewsWithDoubt.onlyUnresolved, null, 0),
+      doubt: share(card.reliability.reviewsWithDoubt.refutedOrUnproven), unresolved: share(card.reliability.reviewsWithDoubt.onlyUnresolved),
       cost: reading(card.cost.perTrial, costText(configuration, shown)),
       time: reading(card.time.summary, value => duration(value.median)),
     }
@@ -227,7 +227,7 @@ export function Overview({ publishedCount, onRestore, summaries, detection, axis
 function SetupButton({ grouping, configuration, badges, onSelect, onFocus }: { grouping: 'model' | 'method'; configuration: Configuration; badges: boolean; onSelect: (id: string) => void; onFocus: () => void }) {
   const { method, model, effort } = setupParts(configuration)
   return <button type="button" className="text-button measure-setup" onFocus={onFocus} onClick={event => { event.stopPropagation(); onSelect(configuration.id) }}
-    aria-label={`${configuration.short}. Inspect evidence`}>
+    aria-description="Inspect evidence">
     <Mark configuration={configuration} color={seriesColor(configuration, grouping)} size={10} /><strong>{method}</strong>
     <span className="measure-model"><VendorMark configuration={configuration} />{model}{effort && <span className="measure-effort">&nbsp;· {effort}</span>}</span>
     {badges && <PeerBadge configuration={configuration} />}{configuration.experimental && <span className="row-tag">Experiment</span>}

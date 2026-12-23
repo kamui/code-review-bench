@@ -66,6 +66,13 @@ describe('scorecard page on the fixture', () => {
     expect(text(comparison)).toContain('Detection gap')
   })
 
+  test('labels scrollable data regions and keeps the visible setup name available to voice control', () => {
+    const home = markup(fixture, 'scorecard')
+    expect(home).toMatch(/tabindex="0" role="region" aria-label="Detection by impact band and average, scroll for more columns"/)
+    expect(home).toContain('class="text-button measure-setup" aria-description="Inspect evidence"')
+    expect(home).not.toMatch(/class="text-button measure-setup"[^>]*aria-label=/)
+  })
+
   test('preserves the pair in a shared comparison and replaces unavailable or duplicate setups', () => {
     const setupNames = (compareA: string, compareB: string) => {
       const html = markup(fixture, 'scorecard', { dimension: 'comparison', setups: 'steady,risky', compareA, compareB })
@@ -299,7 +306,8 @@ describe('overview', () => {
   const fixture = scorecardFixture()
   const dashboard = markup(fixture, 'scorecard')
   const shown = text(dashboard)
-  const setups = (rendered: string) => [...rendered.matchAll(/aria-label="([^"]+?)\. Inspect evidence"/g)].map(match => match[1])
+  const setups = (rendered: string) => [...rendered.matchAll(/class="text-button measure-setup".*?<strong>(.*?)<\/strong>.*?class="measure-model">(.*?)<\/span>/g)]
+    .map(([, method, model]) => `${method} / ${text(model!).trim().replace(/(?:&nbsp;|\s)*· /, ' / ')}`)
   const selected = fixture.configurations.filter(configuration => !configuration.experimental)
   const board = leaderboard(fixture, { selected: selected.map(item => item.id), candidateTaskIds: fixture.tasks.map(item => item.id), concern: null })
   const summaries = selected.flatMap(configuration => board.cards.flatMap(card => card.configurationId === configuration.id
@@ -344,7 +352,7 @@ describe('overview', () => {
     const main = markup(fixture, 'scorecard')
     expect(main).toContain('checked="" value="model"')
     expect(main).toContain('aria-label="Lines connect methods tested with the same model"')
-    expect(text(main)).toContain('Each model starts with its highest detection rate.')
+    expect(text(main)).toContain('Each row shows the highest detection rate for that model.')
     expect(text(main)).toContain('Affected reviews contain a refuted or unproven claim.')
     expect(text(main)).toMatch(/Models · (\d+) plotted .*?\1 of 4 models plotted/)
     expect(text(main)).not.toContain('By setup')
@@ -354,8 +362,8 @@ describe('overview', () => {
     expect(overview.match(/<details class="key-help".*?<\/details>/)?.[0]).toContain('Min means actual cost may be higher.')
     expect(overview).toContain('href="#measure-lead" aria-label="Back to cost chart"')
     expect(overview).toContain('id="measure-lead" tabindex="-1"')
-    expect(overview).toMatch(/aria-expanded="false" aria-label="[^"]+Compare \d+ setups"/)
-    expect(overview).toMatch(/aria-pressed="false" aria-expanded="false" aria-label="[^"]+Highlight model"/)
+    expect(overview).toMatch(/aria-expanded="false" aria-description="[^"]+Compare \d+ setups"/)
+    expect(overview).toMatch(/aria-pressed="false" aria-expanded="false" aria-description="[^"]+Highlight model"/)
     expect(text(overview)).toContain('Select a model to compare its setups in the key and on the plot.')
     expect(text(overview)).toContain('One dot per setup. Labels appear where they fit. Lines connect the same model.')
     expect(text(overview)).toMatch(/\d+ of \d+ costs may be higher/)
@@ -368,7 +376,7 @@ describe('overview', () => {
     expect(text(methods)).toContain('Find method Method values')
     expect(text(methods)).toContain('Press Escape to clear the group.')
     expect(text(methods)).toContain('2 methods plotted')
-    expect(text(methods)).toContain('Each method starts with its highest detection rate.')
+    expect(text(methods)).toContain('Each row shows the highest detection rate for that method.')
     expect(text(methods)).toContain('Lines connect tested models for the same method')
     for (const rendered of [main, methods]) {
       expect(rendered).toContain('Cost vs Serious problems found')
@@ -429,7 +437,7 @@ describe('overview', () => {
       'Claude built-in / Fixture A / High', 'ce-code-review / Fixture A / High', 'Claude built-in / Fixture B / High'])
     expect(overview).toContain('aria-label="Cost per trial, lowest first"')
     expect(text(overview)).toContain('Unavailable 3 : 4 admitted reviews were graded before these labels.')
-    expect(text(overview)).toContain('22%')
+    expect(text(overview)).toContain('22.2%')
     expect(text(overview)).toContain('≥ $0.37')
   })
 

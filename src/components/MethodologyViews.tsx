@@ -293,14 +293,20 @@ export function MethodologyViews({ fullTable, dataset, configurations, cards, se
                 {[a, b].map(({ card }) => <Table.Td key={card.configurationId}><Value cell={share(card.detection[band][estimator])} /></Table.Td>)}
               </Table.Tr>
               <Table.Tr><Table.Th scope="row">Cost per trial</Table.Th>
-                {[a, b].map(side => <Table.Td key={key(side)}><Value cell={reading(side.card.cost.perTrial, costText(side.configuration, [a.configuration, b.configuration]))} /></Table.Td>)}
+                {[a, b].map(side => {
+                  const cost = side.card.cost.perTrial
+                  const price = costText(side.configuration, [a.configuration, b.configuration])
+                  return <Table.Td key={key(side)}>{cost.kind === 'atLeast'
+                    ? <span className="bounded" title={cost.reason}>Min {price(cost.value)}</span>
+                    : <Value cell={reading(cost, price)} />}</Table.Td>
+                })}
               </Table.Tr>
               <Table.Tr><Table.Th scope="row">Reviews affected<small>Refuted or unproven claims</small></Table.Th>
                 {[a, b].map(({ card }) => <Table.Td key={card.configurationId}><Value cell={share(card.reliability.reviewsWithDoubt.refutedOrUnproven)} /></Table.Td>)}
               </Table.Tr>
             </Table.Tbody>
           </Table>
-          <Text size="xs" c="dimmed" className="footnote">{[a, b].some(side => side.card.cost.perTrial.kind === 'atLeast') && '≥ marks a minimum cost. '}{costNote([a.configuration, b.configuration])}</Text>
+          <Text size="xs" c="dimmed" className="footnote">{[a, b].some(side => side.card.cost.perTrial.kind === 'atLeast') && 'Min means actual cost may be higher. '}{costNote([a.configuration, b.configuration])}</Text>
           <div className="comparison-gap">
             <strong>Detection gap</strong>
             <span>{setupLabel(a.configuration)} minus {setupLabel(b.configuration)}</span>

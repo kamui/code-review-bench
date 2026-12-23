@@ -38,6 +38,7 @@ export function EvidenceDrawer({ dataset, results, band, estimator, inspection, 
   const configuration = inspection?.kind === 'configuration' ? dataset.configurations.find(item => item.id === inspection.id) : undefined
   const task = inspection?.kind === 'task' ? dataset.tasks.find(item => item.id === inspection.id) : undefined
   return <Drawer opened={inspection !== null} onClose={() => onChange(null)} position="right" size="xl"
+    closeButtonProps={{ 'aria-label': 'Close evidence' }} attributes={{ header: { role: 'presentation' } }}
     title={task ? <span className="setup-name"><span className="setup-name-text"><span className="setup-method">{task.repo} #{task.pr}</span><span className="setup-model">{upperFirst(task.shape)}</span></span></span> : configuration ? <SetupName configuration={configuration} /> : 'Evidence'}
     onExitTransitionEnd={() => {
       if (!comparing.current) return
@@ -227,13 +228,14 @@ function SetupResults({ result, band, estimator }: { result?: SetupResult; band:
   const items = [
     { label: foundLabels[band], cell: share(card.detection[band][estimator], card.detection[band].zeroCredit.reason) },
     { label: 'Problem claims per review', cell: perReview(card.reliability.problemClaimsPerReview) },
-    { label: 'Refuted or unproven', cell: share(card.reliability.reviewsWithDoubt.refutedOrUnproven) },
+    { label: 'Reviews affected', cell: share(card.reliability.reviewsWithDoubt.refutedOrUnproven) },
     { label: cost.kind === 'atLeast' ? 'Minimum cost per trial' : 'Cost per trial',
-      cell: cost.kind === 'atLeast' ? { text: price(cost.value), reason: null, annotation: cost.reason } : reading(cost, price) },
+      cell: cost.kind === 'atLeast' ? price(cost.value) : reading(cost, price) },
     { label: 'Median time', cell: reading(card.time.summary, value => duration(value.median)) },
   ]
   return <><dl className="setup-results">{items.map(item => <div key={item.label}><dt>{item.label}</dt><dd><Value cell={item.cell} /></dd></div>)}</dl>
-    <Text size="xs" c="dimmed">{foundLabels[band]} with {estimatorLabels[estimator]}; refuted or unproven is the share of admitted reviews with such a claim.</Text></>
+    <Text size="xs" c="dimmed">{foundLabels[band]} with {estimatorLabels[estimator]}. “Reviews affected” is the share of admitted reviews with a refuted or unproven claim.
+      {cost.kind === 'atLeast' && <> {cost.reason}</>}</Text></>
 }
 
 function TaskResults({ task, results, band, onOpen }: { task: Task; results: SetupResult[]; band: Band; onOpen: (attemptId: string) => void }) {
