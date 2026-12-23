@@ -209,11 +209,14 @@ export function PreExistingCatalog({ task }: { task: Task }) {
 function SetupResults({ result, band, estimator }: { result?: SetupResult; band: Band; estimator: Estimator }) {
   if (!result) return null
   const { card, configuration } = result
+  const cost = card.cost.perTrial
+  const price = costText(configuration, [configuration])
   const items = [
-    { label: foundLabels[band], cell: share(card.detection[band][estimator], card.detection[band].zeroCredit.reason, 0) },
+    { label: foundLabels[band], cell: share(card.detection[band][estimator], card.detection[band].zeroCredit.reason) },
     { label: 'Problem claims per review', cell: perReview(card.reliability.problemClaimsPerReview) },
-    { label: 'Refuted or unproven', cell: share(card.reliability.reviewsWithDoubt.refutedOrUnproven, null, 0) },
-    { label: card.cost.perTrial.kind === 'atLeast' ? 'Minimum cost per trial' : 'Cost per trial', cell: reading(card.cost.perTrial, costText(configuration, [configuration])) },
+    { label: 'Refuted or unproven', cell: share(card.reliability.reviewsWithDoubt.refutedOrUnproven) },
+    { label: cost.kind === 'atLeast' ? 'Minimum cost per trial' : 'Cost per trial',
+      cell: cost.kind === 'atLeast' ? { text: price(cost.value), reason: null, annotation: cost.reason } : reading(cost, price) },
     { label: 'Median time', cell: reading(card.time.summary, value => duration(value.median)) },
   ]
   return <><dl className="setup-results">{items.map(item => <div key={item.label}><dt>{item.label}</dt><dd><Value cell={item.cell} /></dd></div>)}</dl>

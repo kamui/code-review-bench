@@ -107,6 +107,12 @@ describe('tooltip placement', () => {
     const tip = plotTip(shell, rect(475, 260, 10, 10), size, 600, { ...empty, peers, labels: [rect(400, 100, 110, 440)] })
     expect(tip?.left).toBeGreaterThan(510)
   })
+  test('keeps a tooltip near its mark even when distant space has fewer dots', () => {
+    const dots = [rect(180, 265, 9, 9), rect(790, 265, 9, 9)]
+    const tip = plotTip(shell, rect(475, 260, 10, 10), size, 600, { ...empty, dots })!
+    expect(Math.hypot(Math.max(0, tip.left - 480, 480 - tip.left - size.width),
+      Math.max(0, tip.top - 265, 265 - tip.top - size.height))).toBeLessThan(48)
+  })
   test('keeps tooltips on screen when scrolled and falls back if there is no space', () => {
     const plot = rect(25, -300, 800, 800)
     const tip = plotTip(plot, rect(725, 16, 10, 10), size, 480, { ...empty, plot })

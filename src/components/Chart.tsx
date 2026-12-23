@@ -78,9 +78,9 @@ const boundedOn = (summary: Summary, axis: Axis) => (axis === 'cost' || axis ===
 
 const stripValue = (text: string) => text === 'Unavailable' ? 'strip-value missing' : text.startsWith('≥') ? 'strip-value lower-bound' : 'strip-value'
 
-function formatMetric(axis: Axis, value: number | null, starred: boolean, bounded = false, digits = 1) {
+function formatMetric(axis: Axis, value: number | null, starred: boolean, bounded = false) {
   if (value === null) return 'Unavailable'
-  const text = `${bounded ? '≥ ' : ''}${axis === 'cost' ? money(value) : axis === 'tokens' ? compact(value) : axis === 'time' ? duration(value * 60) : axis === 'doubt' ? percent(value, digits) : value.toFixed(2)}`
+  const text = `${bounded ? '≥ ' : ''}${axis === 'cost' ? money(value) : axis === 'tokens' ? compact(value) : axis === 'time' ? duration(value * 60) : axis === 'doubt' ? percent(value) : value.toFixed(2)}`
   return axis === 'cost' && starred ? `${text}*` : text
 }
 
@@ -208,11 +208,11 @@ export function Chart({ highlightMinimums, publishedCount, onRestore, summaries,
     const valuesFor = (point: Point) => axes.map(on => {
       const metric = metricOf(point.summary, on)
       const reason = metric === null ? point.summary.reasons[on] ?? undefined : undefined
-      return { on, reason, minimum: metric !== null && boundedOn(point.summary, on), text: formatMetric(on, metric, point.starred, false) }
+      return { on, reason, minimum: metric !== null && boundedOn(point.summary, on), text: formatMetric(on, metric, point.starred) }
     })
     const valuesLabel = (point: Point) => valuesFor(point).map(({ on, text, reason, minimum }) => `${axisLabels[on]} ${minimum ? 'at least ' : ''}${text}${reason ? ' ' + reason : ''}`).join(', ')
     const cells = (point: Point) => <>
-      <b><Score summary={point.summary} digits={1} /></b>
+      <b><Score summary={point.summary} /></b>
       {valuesFor(point).map(({ on, text, reason, minimum }) => <span key={on} className="key-value" title={reason}>{minimum && <span className="minimum">Min </span>}{text}</span>)}
     </>
     const groupLabel = <>{groupCount}{total && ` of ${total}`} {grouping}{(total ?? groupCount) !== 1 && 's'}{tops.size > groupCount ? ` · ${tops.size} editions` : ' plotted'}</>
@@ -342,18 +342,18 @@ export function Chart({ highlightMinimums, publishedCount, onRestore, summaries,
       <ul aria-label={`Most found by ${grouping}`}>{[...tops].map(([id, top]) => {
         const { configuration } = top.summary, parts = setupParts(configuration)
         const group = parts[grouping], secondary = parts[other], color = seriesColor(configuration, grouping)
-        const values = shownAxes.map(on => ({ on, text: formatMetric(on, metricOf(top.summary, on), top.starred, boundedOn(top.summary, on), 0) }))
-        const low = lows.get(id), lowText = low ? formatMetric(axis, low.x, low.starred, low.bounded, 0) : null
+        const values = shownAxes.map(on => ({ on, text: formatMetric(on, metricOf(top.summary, on), top.starred, boundedOn(top.summary, on)) }))
+        const low = lows.get(id), lowText = low ? formatMetric(axis, low.x, low.starred, low.bounded) : null
         const lowName = low ? setupParts(low.summary.configuration)[other] : null
         return <li key={id}><button type="button" className="strip-row" {...groupEvents(id, configuration.id)}
-          aria-label={`${group}: top setup ${secondary}${parts.effort ? ` ${parts.effort}` : ''}, ${percent(top.y, 0)} found, ${values.map(value => `${axisLabels[value.on]} ${value.text}`).join(', ')}${low ? `, ${lowerFirst(lowest)} ${lowText} with ${lowName}, ${percent(low.y, 0)} found` : ''}. Highlight ${grouping}`}>
+          aria-label={`${group}: top setup ${secondary}${parts.effort ? ` ${parts.effort}` : ''}, ${percent(top.y)} found, ${values.map(value => `${axisLabels[value.on]} ${value.text}`).join(', ')}${low ? `, ${lowerFirst(lowest)} ${lowText} with ${lowName}, ${percent(low.y)} found` : ''}. Highlight ${grouping}`}>
           <span className="strip-method"><Mark configuration={configuration} color={color} size={11} />{group}</span>
           <span className="strip-model">{!byModel && <VendorMark configuration={configuration} />}{secondary}{parts.effort && <span className="measure-effort"> · {parts.effort}</span>}{configuration.experimental && <span className="row-tag">Experiment</span>}</span>
           <span className="strip-value strip-found" data-label="Found"><span className="strip-dots" aria-hidden="true" style={{ '--mark-color': color } as CSSProperties}>
             {[0, 50, 100].map(tick => <span key={tick} className="strip-tick" style={{ left: `${tick}%` }} />)}
             {measured.filter(point => groupOf(point) === id).map(point =>
-              <span key={point.summary.configuration.id} className={point === top ? 'strip-dot top' : 'strip-dot'} title={`${setupParts(point.summary.configuration)[other]}: ${percent(point.y, 0)}`} style={{ left: `${point.y}%` }} />)}</span><Score summary={top.summary} /></span>{values.map(value => <span key={value.on} className={stripValue(value.text)} data-label={shortAxis[value.on]}>{value.text}</span>)}
-          <span className="strip-low" data-label={lowest}>{low && low.summary.configuration.id === configuration.id ? !lowsAreTops && <span className="strip-low-same">Same as the top setup</span> : low && <><span className="strip-low-model">{lowName}</span><span className="strip-low-value">{lowText}</span><span className="strip-low-found">{percent(low.y, 0)}<span className="found-word"> found</span></span></>}</span></button></li>
+              <span key={point.summary.configuration.id} className={point === top ? 'strip-dot top' : 'strip-dot'} title={`${setupParts(point.summary.configuration)[other]}: ${percent(point.y)}`} style={{ left: `${point.y}%` }} />)}</span><Score summary={top.summary} /></span>{values.map(value => <span key={value.on} className={stripValue(value.text)} data-label={shortAxis[value.on]}>{value.text}</span>)}
+          <span className="strip-low" data-label={lowest}>{low && low.summary.configuration.id === configuration.id ? !lowsAreTops && <span className="strip-low-same">Same as the top setup</span> : low && <><span className="strip-low-model">{lowName}</span><span className="strip-low-value">{lowText}</span><span className="strip-low-found">{percent(low.y)}<span className="found-word"> found</span></span></>}</span></button></li>
       })}</ul>{lowsAreTops && <p className="strip-note">Each top setup also has the {lowerFirst(lowest)} in its group.</p>}</div></Disclosure>}
     {points.length > 0 && view === 'setups' && <ul className="chart-keys" aria-label="Chart key">
       <li><span className="whisker-key" aria-hidden="true" />Range with any one PR left out</li>
@@ -369,7 +369,7 @@ export function Chart({ highlightMinimums, publishedCount, onRestore, summaries,
       {(view === 'tradeoff' || axis === 'doubt') && <GuideItem label="Unproven">An unproven claim is not shown to be false.</GuideItem>}
       {withheld.length > 0 && <span>Not plotted, {lowerFirst(measure)} unavailable: {withheld.map(row => `${row.reason} (${setups(row.count)})`).join(' ')}</span>}
       {bounded && <GuideItem label="Lower bounds">Where only part of the usage was recorded, the chart plots the minimum known value. {view === 'setups' ? 'The numbers show ≥. These setups are left out of the frontier.' : 'The key marks these values with Min. When some costs are exact, “Show minimums” highlights the minimum prices.'}</GuideItem>}
-      {view === 'tradeoff' && unplotted.map(point => <span key={point.summary.configuration.id}>{setupLabel(point.summary.configuration)} · {percent(point.summary.detection, 0)} found</span>)}
+      {view === 'tradeoff' && unplotted.map(point => <span key={point.summary.configuration.id}>{setupLabel(point.summary.configuration)} · {percent(point.summary.detection)} found</span>)}
       {unplotted.length > 0 && <span>No {lowerFirst(axisLabels[axis])} for {unplotted.map(point => `${setupLabel(point.summary.configuration)} (${point.summary.reasons[axis]})`).join('; ')}.</span>}
       {(axis === 'refuted' || (view === 'tradeoff' && pair === 'refuted')) && <span>Refuted claims are compared on the {matching.included} of {matching.included + matching.excluded} selected PRs where every selected setup has admitted, assessed reviews, with PRs weighted equally. A setup that admitted only some trials of a matched PR is measured on the reviews it delivered; the tooltip gives its admitted trials.</span>}
       {axis === 'time' && <span>Completed trials only. Includes replacement attempts; excludes gaps between attempts, provisioning, and grading.</span>}
@@ -381,7 +381,7 @@ export function Chart({ highlightMinimums, publishedCount, onRestore, summaries,
 }
 
 const noted = (summary: Summary) => summary.detectionNote ? ` (${summary.detectionNote.replace(/\.$/, '')})` : ''
-const Score = ({ summary, digits = 0 }: { summary: Summary; digits?: number }) => <span className={summary.detectionNote ? 'annotated' : undefined}>{percent(summary.detection, digits)}</span>
+const Score = ({ summary }: { summary: Summary }) => <span className={summary.detectionNote ? 'annotated' : undefined}>{percent(summary.detection)}</span>
 
 function MinimumCosts({ points, grouping, onFocus, onSelect }: {
   points: Plotted[]; grouping: Grouping; onFocus?: (id: string | null) => void; onSelect: (id: string) => void
@@ -397,7 +397,7 @@ function MinimumCosts({ points, grouping, onFocus, onSelect }: {
       const clear = () => onFocus?.(null)
       const price = formatMetric('cost', x, starred)
       return <button type="button" className="minimum-row" key={configuration.id}
-        aria-label={`${setupLabel(configuration)}, ${percent(summary.detection, 0)} found${noted(summary)}, at least ${price} per trial. Inspect evidence`}
+        aria-label={`${setupLabel(configuration)}, ${percent(summary.detection)} found${noted(summary)}, at least ${price} per trial. Inspect evidence`}
         onMouseEnter={focus} onMouseLeave={clear} onFocus={focus} onBlur={clear} onClick={() => onSelect(configuration.id)}>
         <span><Mark configuration={configuration} color={seriesColor(configuration, grouping)} />
           <span>{byModel ? model : name}<span className="minimum-detail">{byModel ? name : model}{effort && ` · ${effort}`}</span></span>
@@ -741,7 +741,8 @@ function Tooltip({ pinned, point, measure, axes, element }: { pinned: boolean; p
     summary.detectionNote && <span key="zero-credit" className="tip-note">{summary.detectionNote}</span>,
     ...axes.map(axis => {
       const metric = metricOf(summary, axis), bounded = boundedOn(summary, axis)
-      const note = metric === null || bounded ? summary.reasons[axis]
+      const note = metric === null ? summary.reasons[axis] : bounded && axis === 'cost' && summary.card.cost.perTrial.kind === 'atLeast' ? summary.card.cost.perTrial.reason
+        : bounded ? summary.reasons[axis]
         : axis === 'doubt' ? 'At least one refuted or unproven claim' : undefined
       const label = axis === 'doubt' ? 'Reviews affected' : bounded && axis === 'cost' ? 'Minimum cost per trial' : shortAxis[axis]
       return row(axis, label, formatMetric(axis, metric, point.starred, bounded && axis !== 'cost'), note)
@@ -749,7 +750,7 @@ function Tooltip({ pinned, point, measure, axes, element }: { pinned: boolean; p
     axes.includes('time') && summary.time && <span key="time" className="tip-note">Mean {duration(summary.time.mean)} · middle 50% {duration(summary.time.q1)} to {duration(summary.time.q3)} · {summary.time.reviews} timed trials</span>,
     row('count', `Trials admitted, ${summary.tasks} PRs`, `${summary.admitted} of ${summary.trials}`, summary.completed < summary.trials && `${summary.completed} complete`),
     !summary.configuration.builtin && row('skill', 'Skill', skillReleaseLabel([summary.configuration])),
-    <span className="tip-keys" key="keys">{pinned ? 'Arrows stay in this group. Esc clears it.' : 'Arrows move between setups. Esc hides details.'} Enter opens evidence.</span>,
+    <span className="tip-keys" key="keys">{pinned ? 'Arrows move within the group. Esc clears it.' : 'Arrows move. Esc hides details.'} Enter opens evidence.</span>,
   ]
   return <div ref={ref} className="chart-tip" role="presentation"><strong><SetupName configuration={summary.configuration} /></strong>{lines}</div>
 }

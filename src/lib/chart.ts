@@ -153,8 +153,8 @@ export function plotTip(shell: Box, mark: Box, size: { width: number; height: nu
   const { width, height } = size
   const gap = 12
   const x = (mark.left + mark.right) / 2, y = (mark.top + mark.bottom) / 2
-  const maxTop = Math.max(0, viewport - height)
-  const minTop = Math.min(maxTop, Math.max(0, plot.top))
+  const maxTop = Math.max(0, viewport - height - gap)
+  const minTop = Math.min(maxTop, Math.max(gap, plot.top))
   const right = shell.right - width
   const lefts = new Set([shell.left, right, plot.right - width, x - width / 2, mark.left - gap - width, mark.right + gap])
   const tops = new Set([minTop, maxTop, plot.bottom - height, y - height / 2, mark.top - gap - height, mark.bottom + gap])
@@ -165,18 +165,19 @@ export function plotTip(shell: Box, mark: Box, size: { width: number; height: nu
   const hits = (box: Box, items: Box[]) => items.reduce((n, item) => n + Number(overlaps(box, item)), 0)
   const candidates = []
   for (const left of lefts) {
-    if (left < shell.left || left > right || (left < plot.right && left + width > plot.right && right >= plot.right)) continue
+    if (left < shell.left || left > right) continue
     for (const top of tops) {
       if (top < minTop || top > maxTop) continue
       const box = { left: left - 4, top: top - 4, right: left + width + 4, bottom: top + height + 4 }
       if (overlaps(box, mark)) continue
-      const distance = Math.hypot(x - left - width / 2, y - top - height / 2)
-      const outside = left < plot.left || left + width > plot.right
-      candidates.push({ left, top, labels: hits(box, labels), peers: hits(box, peers), outside, dots: hits(box, dots), distance })
+      const distance = Math.hypot(Math.max(left - x, x - left - width, 0), Math.max(top - y, y - top - height, 0))
+      const center = Math.hypot(x - left - width / 2, y - top - height / 2)
+      const nearby = Math.floor(distance / (4 * gap))
+      candidates.push({ left, top, labels: hits(box, labels), peers: hits(box, peers), nearby, dots: hits(box, dots), distance, center })
     }
   }
   const best = candidates.sort((a, b) => a.labels - b.labels || a.peers - b.peers ||
-    Number(a.outside) - Number(b.outside) || a.dots - b.dots || a.distance - b.distance)[0]
+    a.nearby - b.nearby || a.dots - b.dots || a.distance - b.distance || a.center - b.center)[0]
   return best ? { left: best.left - shell.left, top: best.top - shell.top } : null
 }
 
