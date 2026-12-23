@@ -928,7 +928,7 @@ fn under_v3(repo: &Repo, pair: &Pair, known: &mut Vec<(Value, bool)>) -> Py<bool
     Ok(under)
 }
 
-/// The before-records of the owner's audit calls among the reconciliations at `selected`. A round under policy v3
+/// The before-records of the owner's audit calls among the decisions at `selected`. A reconciliation under policy v3
 /// takes the five its audit's seed ranks first among the disputed units of the comparison its records pin. A round
 /// under policy v4 takes the ones its opening's seed ranks first in the roster. Other rounds keep the earlier rule:
 /// the five decided records at `decided` with the lowest before-record hashes. A record of a round under policy v3 or
@@ -938,14 +938,17 @@ fn audit_calls(
     pairs: &[Pair],
     decided: &[usize],
     selected: &[usize],
-) -> Py<Vec<String>> {
+    reconciliation: bool,
+) -> Py<Option<Vec<String>>> {
     let mut known = Vec::new();
     let mut earlier = Vec::new();
     let under_v4 =
         |position: usize| delegation::under_v4(repo, &pairs[position].before).unwrap_or(false);
-    for position in decided {
-        if !under_v3(repo, &pairs[*position], &mut known)? && !under_v4(*position) {
-            earlier.push(*position);
+    if reconciliation {
+        for position in decided {
+            if !under_v3(repo, &pairs[*position], &mut known)? && !under_v4(*position) {
+                earlier.push(*position);
+            }
         }
     }
     earlier.sort_by(|left, right| pairs[*left].hash.cmp(&pairs[*right].hash));
@@ -956,19 +959,22 @@ fn audit_calls(
         .collect();
     let mut filed: Vec<(usize, Value)> = Vec::new();
     let mut undetermined = Vec::new();
+    let mut has_v4 = false;
     for position in selected {
-        if !under_v3(repo, &pairs[*position], &mut known)? {
-            if under_v4(*position) {
-                match delegation::live::reserved(repo, &pairs[*position].before) {
-                    Ok(true) => calls.push(pairs[*position].path.clone()),
-                    Ok(false) => {}
-                    Err(raised) => undetermined.push(format!(
-                        "{} (undetermined: {})",
-                        pairs[*position].path,
-                        raised.describe()
-                    )),
-                }
+        if under_v4(*position) {
+            has_v4 = true;
+            match delegation::live::reserved(repo, &pairs[*position].before) {
+                Ok(true) => calls.push(pairs[*position].path.clone()),
+                Ok(false) => {}
+                Err(raised) => undetermined.push(format!(
+                    "{} (undetermined: {})",
+                    pairs[*position].path,
+                    raised.describe()
+                )),
             }
+            continue;
+        }
+        if !reconciliation || !under_v3(repo, &pairs[*position], &mut known)? {
             continue;
         }
         match get(&pairs[*position].before, "filing")? {
@@ -1013,7 +1019,7 @@ fn audit_calls(
         }
     }
     calls.extend(undetermined);
-    Ok(calls)
+    Ok((reconciliation || has_v4).then_some(calls))
 }
 
 fn settled_by_agents(pair: &Pair, kind: &Value) -> Py<bool> {
@@ -1537,11 +1543,13 @@ fn entry(
                 );
             }
         }
-        let audit_calls = if kind == "reconciliation" {
-            Some(audit_calls(repo, pairs, &group, &selected_pairs)?)
-        } else {
-            None
-        };
+        let audit_calls = audit_calls(
+            repo,
+            pairs,
+            &group,
+            &selected_pairs,
+            kind == "reconciliation",
+        )?;
         trust = Some(Trust {
             earned: earned_now,
             round_level,
@@ -1881,7 +1889,12 @@ impl Summary {
                     .as_ref()
                     .and_then(|trust| trust.audit_calls.as_ref())
                 {
-                    lines.extend([String::new(), "Five audit calls:".into()]);
+                    let label = if *kind == "reconciliation" {
+                        "Five audit calls:"
+                    } else {
+                        "Blind audit calls:"
+                    };
+                    lines.extend([String::new(), label.into()]);
                     lines.extend(calls.iter().map(|path| format!("- {path}")));
                 }
                 lines.push(String::new());

@@ -1,3 +1,4 @@
+mod breaker;
 mod digest;
 pub use digest::render_digest;
 pub(crate) use digest::verify_markdown;
@@ -227,8 +228,6 @@ fn valid_veto(veto: &Value, round: &Value, row: &Value) -> Py<bool> {
 
 pub(crate) const SAMPLE_INTERVAL: usize = 5;
 pub(crate) const VETO_LIMIT: usize = 2;
-/// Ends the route reason that keeps a type with the owner after an earlier round paused it.
-const STILL_PAUSED: &str = "paused this decision type pending owner reopening";
 
 fn full_read(before: &Value, tier: &str, first: bool) -> Py<bool> {
     if first || tier != "unanimous" {
@@ -513,13 +512,13 @@ fn history(
     let (mut passed, mut stands) = (0, 0);
     let last = previous_setup(history.iter(), kind, tier)?;
     let mut readings = BTreeMap::new();
-    let mut vetoes = BTreeMap::new();
-    let mut paused = None;
     let mut previous_round = None;
+    let mut owner_only = false;
     for (i, prior) in history.iter().enumerate() {
         if previous_round != prior.round.as_str() {
             previous_round = prior.round.as_str();
             readings.clear();
+            owner_only = false;
             if prior.opening.truthy()
                 && let Some(policy) = load(repo, &prior.opening)?
                     .as_object()
@@ -529,22 +528,23 @@ fn history(
                 let sheet =
                     repo.load(&repo.join(&format!("{}/round.json", summary::parent(&prior.path))))?;
                 let ratification = get(&sheet, "ratification")?;
+                owner_only = !ratification.truthy();
                 if ratification.truthy() {
                     let receipt = load(repo, ratification)?;
                     readings = reviewed(repo, &prior.opening, &receipt, pairs)?;
                 }
             }
-            if let Some(round) = paused
-                && prior.opening.truthy()
-                && reopened(repo, &load(repo, &prior.opening)?, kind, round)?
-            {
-                paused = None;
-            }
         }
-        if !prior.after.truthy() || !item(&prior.before, "decision_type")?.py_eq(kind) {
+        if !prior.after.truthy() {
             continue;
         }
         let agents = v3::settled_by_agents(prior)?;
+        if owner_only && agents {
+            return Err(Raised::Value("missing v4 ratification".into()));
+        }
+        if !item(&prior.before, "decision_type")?.py_eq(kind) {
+            continue;
+        }
         let read = if agents && get(&prior.after, "tier")?.truthy() {
             readings
                 .remove(&item(&prior.before, "ruling")?.py_str())
@@ -553,13 +553,6 @@ fn history(
             Reading::Unread
         };
         let vetoed = read == Reading::Vetoed;
-        if vetoed {
-            let count = vetoes.entry(prior.round.py_str()).or_insert(0);
-            *count += 1;
-            if *count >= policy.vetoes_per_digest {
-                paused = Some(&prior.round)
-            }
-        }
         if !summary::eligible(&prior.before)? || !independent(&prior.before)? {
             continue;
         }
@@ -600,10 +593,13 @@ fn history(
             targets.len()
         ));
     }
-    if let Some(round) = paused
-        && !reopened(repo, &load(repo, &pair.opening)?, kind, round)?
-    {
-        reasons.push(format!("two vetoes in {} {STILL_PAUSED}", round.py_str()));
+    let opening = load(repo, &pair.opening)?;
+    for (held, round) in breaker::inherited(repo, &opening)? {
+        if pyvalue::is(kind, &held) {
+            reasons.push(format!(
+                "two vetoes in {round} paused this decision type pending owner reopening"
+            ));
+        }
     }
     let current = setup(&pair.before)?;
     Ok(last.is_none_or(|prior| !same_setup(&prior, &current)))
@@ -1027,11 +1023,9 @@ mod tests {
         assert_eq!(reasons.len(), 1);
         assert!(reasons[0].contains("two vetoes"));
         let mut queued = json(&format!(
-            r#"{{"activity":{{"batches":0,"spentUpperUsd":0}},"entries":[{}],"vetoes":[]}}"#,
+            r#"{{"activity":{{"batches":0,"spentUpperUsd":0}},"entries":[{}],"vetoes":[],"read":[]}}"#,
             entries.last().unwrap()
         ));
-        let (report, _) = render_digest(repo, "old", "next", &queued).unwrap();
-        assert!(report.contains("No types paused."), "{report}");
         let Value::Object(obj) = &mut queued else {
             unreachable!()
         };
@@ -1039,14 +1033,28 @@ mod tests {
             unreachable!()
         };
         field(&mut rows[0], "tier", pyvalue::text("owner"));
+        field(&mut rows[0], "reason", pyvalue::text(&reasons[0]));
+        let (legacy, _) = render_digest(repo, "old", "old", &queued).unwrap();
+        assert!(legacy.contains("No types paused."), "{legacy}");
         field(
-            &mut rows[0],
-            "reason",
-            pyvalue::text(&format!("entry bar not met, {}", reasons[0])),
+            &mut queued,
+            "digest",
+            json(&f.save("old/digest.md", &legacy)),
         );
-        let (report, _) = render_digest(repo, "old", "next", &queued).unwrap();
+        verify_markdown(repo, "old", "old", &queued).unwrap();
+        f.save("old/digest.md", &report);
+
+        let next = load(repo, &cases.last().unwrap().opening).unwrap();
+        let next_pin = f.save(
+            "next/opening.json",
+            &crate::pyjson::dumps(&next, &Default::default()),
+        );
+        let empty = json(&format!(
+            r#"{{"render_version":2,"opening":{next_pin},"activity":{{"batches":0,"spentUpperUsd":0}},"entries":[],"vetoes":[]}}"#
+        ));
+        let (report, _) = render_digest(repo, "next", "next", &empty).unwrap();
         assert!(
-            report.contains("- candidate still paused: two vetoes in old"),
+            report.contains("- candidate still paused after two vetoes in old."),
             "{report}"
         );
         assert!(!report.contains("No types paused."), "{report}");
@@ -1106,6 +1114,11 @@ mod tests {
         );
         cases[last].opening = json(&unratified);
         field(&mut cases[last].before, "round_opening", json(&unratified));
+        field(
+            &mut cases[last].before,
+            "decision_type",
+            pyvalue::text("band"),
+        );
         let refused = history(
             &Repo::new(repo.root.as_bytes()),
             &policy,

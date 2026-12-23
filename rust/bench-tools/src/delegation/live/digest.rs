@@ -21,7 +21,10 @@ pub(crate) fn verify_markdown(
     round: &str,
     manifest: &Value,
 ) -> Result<(), String> {
-    if list(manifest, "entries")?.is_empty() && optional(manifest, "activity").is_none() {
+    if optional(manifest, "render_version").is_none()
+        && list(manifest, "entries")?.is_empty()
+        && optional(manifest, "activity").is_none()
+    {
         return Ok(());
     }
     let path = format!("{folder}/digest.md");
@@ -81,18 +84,28 @@ pub fn render_digest(
             );
         }
     }
-    let mut held = BTreeMap::new();
-    for row in entries {
-        if text(row, "tier")? == "owner"
-            && let Some(why) = text(row, "reason")?
-                .split(", ")
-                .find(|reason| reason.ends_with(super::STILL_PAUSED))
-        {
-            held.insert(text(row, "type")?, inline(why));
+    let held = match optional(manifest, "render_version") {
+        None => BTreeSet::new(),
+        Some(Value::Int(version)) if version == "2" => {
+            let pin = field(manifest, "opening")?;
+            if text(pin, "path")? != format!("{folder}/opening.json") {
+                return Err("digest must pin its round opening".into());
+            }
+            let opening = super::load(repo, pin).map_err(|e| e.describe())?;
+            if text(&opening, "round")? != round {
+                return Err("digest opening names another round".into());
+            }
+            super::breaker::inherited(repo, &opening).map_err(|e| e.describe())?
         }
-    }
-    for (kind, why) in &held {
-        let _ = writeln!(report, "- {kind} still paused: {why}.");
+        Some(_) => return Err("unsupported digest render version".into()),
+    };
+    for (kind, source) in &held {
+        let _ = writeln!(
+            report,
+            "- {} still paused after two vetoes in {}.",
+            inline(kind),
+            inline(source)
+        );
     }
     if paused.is_empty() && held.is_empty() {
         report += "\nNo types paused.\n"
