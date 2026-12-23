@@ -113,7 +113,7 @@ export function MethodologyViews({ fullTable, dataset, configurations, cards, se
   ]
   const more: { value: ScorecardTab; label: string }[] = [
     { value: 'misses', label: 'Serious misses' }, { value: 'pre-existing', label: 'Pre-existing' },
-    { value: 'remedies', label: 'Remedies' }, { value: 'advice', label: 'Advice benefit' },
+    { value: 'remedies', label: 'Remedies' }, { value: 'advice', label: rows.some(row => row.card.advice.sampledReviews > 0) ? 'Advice benefit' : 'Advice benefit (no data yet)' },
     { value: 'controls', label: 'Controls' }, { value: 'delivery', label: 'Delivery' },
     { value: 'candidates', label: `Pending candidates (${novel.length + awaiting.length})` },
   ]

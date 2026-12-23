@@ -315,7 +315,7 @@ export function Dashboard({ dataset: recorded, page, search, onSearch, now = new
             {editions.filter(configuration => !configuration.builtin).map(configuration => <span className="edition-note" key={`${configuration.method}/${configuration.reviewEdition}`}>
               <strong>{setupParts(configuration).method}</strong>
               {configuration.experimental && <span className="row-tag">Experiment</span>}{' '}
-              <span className="edition-release">{lowerFirst(skillReleaseLabel(edition(configuration)))}</span>
+              <span className="edition-release">{skillReleaseLabel(edition(configuration)).toLowerCase()}</span>
               <PeerNote configurations={edition(configuration)} className="edition-peer" />
               {configuration.reviewChange && <Anchor className="edition-change" href={configuration.reviewChange.url} target="_blank" rel="noreferrer" title={configuration.reviewChange.summary}>Review changed<ArrowUpRight size={12} aria-hidden="true" /></Anchor>}
             </span>)}
@@ -390,7 +390,7 @@ export function Dashboard({ dataset: recorded, page, search, onSearch, now = new
                   {!!task.preExistingProblems?.length && <Text size="xs" c="dimmed" mt={4}>{plural(task.preExistingProblems.length, 'pre-existing problem')}</Text>}</Table.Td>
                 <Table.Td data-label={foundLabels[band]}><DetectionBar result={meanTaskRecall(board.cards.filter(card => activeIds.includes(card.configurationId)), task.id, band)} /></Table.Td><Table.Td data-label="In comparison">{sharedIds.has(task.id) ? <span className="included-label"><Check size={14} aria-hidden="true" /> Included</span>
                   : <Tooltip label="At least one selected setup has no result for this PR"><span className="missing-label" tabIndex={0} onClick={event => event.stopPropagation()}><CircleDashed size={14} aria-hidden="true" /> Missing results</span></Tooltip>}</Table.Td>
-                <Table.Td className="row-open"><ActionIcon aria-label={`Inspect ${task.repo} PR ${task.pr}`} variant="subtle" color="gray" onClick={open}><ChevronRight size={18} /></ActionIcon></Table.Td></Table.Tr>
+                <Table.Td className="row-open"><ActionIcon tabIndex={-1} aria-hidden="true" variant="subtle" color="gray" onClick={open}><ChevronRight size={18} /></ActionIcon></Table.Td></Table.Tr>
             })}</Table.Tbody></Table></Table.ScrollContainer>
             {candidates.some(task => meanTaskRecall(board.cards.filter(card => activeIds.includes(card.configurationId)), task.id, band).annotations.length > 0)
               && <Text size="xs" c="dimmed" mt="sm" className="footnote">A dotted underline marks a mean that counts unresolved detection decisions as zero credit; hover it for the count.</Text>}
@@ -447,7 +447,7 @@ function Limit({ text }: { text: string }) {
 function StatusNotice({ label, limits, unresolved, children }: { label: string; limits: string[]; unresolved: boolean; children: ReactNode }) {
   const title = limits.length ? 'Provisional' : 'Reliability measurements are provisional'
   const summary = <p className="status-summary">{limits.length > 0 && 'Saved reviews, delivery and usage remain available. Unresolved detection outcomes receive zero credit, with an explanation. Measures blocked by missing evidence are unavailable, with their reasons. '}
-    {unresolved && 'Some claim assessments are unresolved. Reliability measurements are provisional.'}</p>
+    {unresolved && !limits.length && 'Some claim assessments are unresolved. Reliability measurements are provisional.'}</p>
   const icon = <Hourglass className="status-icon" size={15} strokeWidth={2} aria-hidden="true" />
   const [open, setOpen] = useState(false)
   const outside = useClickOutside<HTMLDetailsElement>(() => setOpen(false))
