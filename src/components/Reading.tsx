@@ -1,11 +1,11 @@
 import { Table, Text, Tooltip, VisuallyHidden } from '@mantine/core'
 import { useEffect, useRef, useState } from 'react'
 import type { CSSProperties, ReactNode } from 'react'
-import { ChevronRight } from 'lucide-react'
+import { ArrowDown, ArrowUp, ArrowUpDown, ChevronRight } from 'lucide-react'
 import ReactMarkdown from 'react-markdown'
 import type { Components } from 'react-markdown'
 import remarkGfm from 'remark-gfm'
-import { isMinimum, minimum, money, peerLabel, reasonCounts } from '../lib/metrics'
+import { isMinimum, lowerFirst, minimum, money, peerLabel, reasonCounts, shownNumber } from '../lib/metrics'
 import type { Configuration, Task } from '../lib/data'
 import type { Reading } from '../lib/metrics'
 
@@ -186,9 +186,15 @@ export function StickyTable({ children, className }: { children: ReactNode; clas
   return <div ref={ref} className={className} data-fits={fits || undefined}>{children}</div>
 }
 
-export function DataTable<Row>({ label, rows, columns, rowKey, minWidth, empty = 'No selected setup.', foldShared = true, tint }: {
+export function DataTable<Row>({ label, rows: given, columns, rowKey, minWidth, empty = 'No selected setup.', foldShared = true, tint }: {
   label: string; rows: Row[]; columns: Column<Row>[]; rowKey: (row: Row) => string; minWidth: number; empty?: string; foldShared?: boolean; tint?: (row: Row) => string
 }) {
+  const [sort, setSort] = useState<{ label: string; direction: 'ascending' | 'descending' } | null>(null)
+  const sorted = columns.find(item => item.label === sort?.label)
+  const rows = !sort || !sorted ? given : given.map(row => ({ row, order: cellOrder(sorted.value(row)) })).sort((left, right) => {
+    if (left.order === null || right.order === null) return Number(left.order === null) - Number(right.order === null)
+    return (left.order - right.order) * (sort.direction === 'ascending' ? 1 : -1)
+  }).map(({ row }) => row)
   const cells = rows.map(row => columns.map(column => column.value(row)))
   const notes = notesFor(cells.flat())
   if (!rows.length) return <Text size="sm" c="dimmed">{empty}</Text>
@@ -200,6 +206,15 @@ export function DataTable<Row>({ label, rows, columns, rowKey, minWidth, empty =
   const shared = columns.flatMap((item, position) => constant[position] ? [{ item, cell: cells[0]?.[position] ?? '' }] : [])
   const barred = shown.find(({ position }) => position > 0 && cells.some(row => { const cell = row[position]; return typeof cell === 'object' && cell.fraction !== undefined }))?.position
   const groups = groupHeads(shown)
+  const orderable = (position: number) => numeric[position] && rows.length > 2
+  const sortState = (item: Column<Row>, position: number) => orderable(position) ? { 'aria-sort': sort?.label === item.label ? sort.direction : 'none' as const } : {}
+  const sorter = (item: Column<Row>, position: number) => {
+    if (!orderable(position)) return null
+    const active = sort?.label === item.label
+    const Icon = !active ? ArrowUpDown : sort.direction === 'ascending' ? ArrowUp : ArrowDown
+    return <button type="button" className="column-sort" data-active={active || undefined} aria-label={`Sort by ${lowerFirst(item.label)}`}
+      onClick={() => setSort({ label: item.label, direction: active && sort.direction === 'descending' ? 'ascending' : 'descending' })}><Icon size={13} aria-hidden="true" /></button>
+  }
   const grouped = groups.some(({ group }) => group !== null)
   return <>
     {shared.length > 0 && <p className="shared-values"><span className="shared-title">Same for every setup</span>
@@ -210,10 +225,10 @@ export function DataTable<Row>({ label, rows, columns, rowKey, minWidth, empty =
       <Table aria-label={label} className={shown.length <= 4 ? 'data-table dim-table few-columns' : 'data-table dim-table'}>
       <Table.Thead>{grouped ? <>
         <Table.Tr>{groups.map(({ group, members }) => group === null
-          ? members.map(({ item, position, index }) => <Table.Th key={item.label} scope="col" rowSpan={2} data-numeric={numeric[position] || undefined}><Glossed text={item.label} skip={termsIn(shown.slice(0, index).map(column => column.item.label))} /></Table.Th>)
+          ? members.map(({ item, position, index }) => <Table.Th key={item.label} scope="col" rowSpan={2} data-numeric={numeric[position] || undefined} {...sortState(item, position)}>{sorter(item, position)}<Glossed text={item.label} skip={termsIn(shown.slice(0, index).map(column => column.item.label))} /></Table.Th>)
           : <Table.Th key={group} scope="colgroup" colSpan={members.length} className="group-head"><Glossed text={group} skip={termsIn(shown.slice(0, members[0]!.index).map(column => column.item.label))} /></Table.Th>)}</Table.Tr>
-        <Table.Tr>{groups.flatMap(({ group, members }) => group === null ? [] : members.map(({ item, position, part }) => <Table.Th key={item.label} scope="col" data-numeric={numeric[position] || undefined}><span className="visually-hidden">{group}, </span>{part}</Table.Th>))}</Table.Tr>
-      </> : <Table.Tr>{shown.map(({ item, position }, index) => <Table.Th key={item.label} scope="col" data-numeric={numeric[position] || undefined}><Glossed text={item.label} skip={termsIn(shown.slice(0, index).map(column => column.item.label))} /></Table.Th>)}</Table.Tr>}</Table.Thead>
+        <Table.Tr>{groups.flatMap(({ group, members }) => group === null ? [] : members.map(({ item, position, part }) => <Table.Th key={item.label} scope="col" data-numeric={numeric[position] || undefined} {...sortState(item, position)}>{sorter(item, position)}<span className="visually-hidden">{group}, </span>{part}</Table.Th>))}</Table.Tr>
+      </> : <Table.Tr>{shown.map(({ item, position }, index) => <Table.Th key={item.label} scope="col" data-numeric={numeric[position] || undefined} {...sortState(item, position)}>{sorter(item, position)}<Glossed text={item.label} skip={termsIn(shown.slice(0, index).map(column => column.item.label))} /></Table.Th>)}</Table.Tr>}</Table.Thead>
       <Table.Tbody>{rows.map((row, index) => <Table.Tr key={rowKey(row)} style={tint && { '--mark-color': tint(row) } as CSSProperties}>{shown.map(({ item, position }) => {
         const cell = cells[index]?.[position] ?? ''
         return position === 0 ? <Table.Th key={item.label} scope="row">{item.render ? item.render(row) : <Value cell={cell} notes={notes} />}</Table.Th>
@@ -239,6 +254,7 @@ function groupHeads<Item extends { item: { label: string }; position: number }>(
   return groups.flatMap(entry => entry.group !== null && entry.members.length < 2 ? entry.members.map(member => ({ group: null, members: [member] })) : [entry])
 }
 
+const cellOrder = (cell: Cell) => typeof cell !== 'string' && cell.fraction !== undefined ? cell.fraction : shownNumber(text(cell))
 const text = (cell: Cell) => typeof cell === 'string' ? cell : cell.text
 const sameCell = (left: Cell, right: Cell) => typeof left === 'string' || typeof right === 'string' ? left === right
   : left.text === right.text && (left.reason ?? left.annotation ?? null) === (right.reason ?? right.annotation ?? null)

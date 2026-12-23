@@ -130,6 +130,14 @@ export const compact = (value: number | null): string => value === null ? '—'
   : new Intl.NumberFormat('en-US', { notation: 'compact', maximumFractionDigits: 1 }).format(value)
 
 export const duration = (seconds: number): string => seconds < 60 ? `${Math.round(seconds)} s` : `${(seconds / 60).toFixed(1)} min`
+const unitScale: Record<string, number> = { K: 1e3, M: 1e6, s: 1, min: 60 }
+
+/** The number a displayed value starts with, for ordering a column; null when it shows none. */
+export function shownNumber(text: string): number | null {
+  const [, digits, unit] = /^(?:Min )?[$−-]?([\d,]*\.?\d+)(?:\s?(K|M|s|min)\b)?/.exec(text) ?? []
+  return digits === undefined ? null : Number(digits.replaceAll(',', '')) * (unitScale[unit ?? ''] ?? 1)
+}
+
 export const share = (measure: Measure, annotation: string | null = null, digits = 1): Reading => ({
   ...reading(measure, value => percent(value * 100, digits)),
   ...measure.kind === 'available' && annotation ? { annotation } : {},

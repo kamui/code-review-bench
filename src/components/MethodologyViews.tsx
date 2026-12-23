@@ -49,7 +49,7 @@ export function MethodologyViews({ fullTable, dataset, configurations, cards, se
   const key = (row: Row) => row.configuration.id
   const grouping = useContext(SeriesGrouping)
   const tint = (row: Row) => seriesColor(row.configuration, grouping)
-  const setup: Column<Row> = { label: 'Setup', value: row => row.configuration.short, render: row => <SetupName configuration={row.configuration} /> }
+  const setup: Column<Row> = { label: 'Setup', value: row => row.configuration.short, render: row => <button type="button" className="text-button setup-open" aria-description="Inspect evidence" onClick={() => onInspect({ kind: 'configuration', id: key(row) })}><SetupName configuration={row.configuration} /></button> }
   const short = (id: string) => {
     const configuration = configurations.find(item => item.id === id)
     return configuration ? setupLabel(configuration) : id
