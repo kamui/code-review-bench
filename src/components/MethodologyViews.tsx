@@ -276,18 +276,40 @@ export function MethodologyViews({ fullTable, dataset, configurations, cards, se
       </Stack></Tabs.Panel>
 
       <Tabs.Panel value="comparison" ><Stack>
-        <TabIntro lede="Pick two setups to see how their detection differs, PR by PR." />
-        <Group><Select label="Comparison A" aria-label="Comparison A" value={a?.configuration.id ?? null} data={configurations.map(c => ({ value: c.id, label: setupLabel(c) }))} onChange={setLeft} w={330} />
-          <Select label="Comparison B" aria-label="Comparison B" value={b?.configuration.id ?? null} data={configurations.filter(c => c.id !== a?.configuration.id).map(c => ({ value: c.id, label: setupLabel(c) }))} onChange={setRight} w={330} /></Group>
+        <div className="comparison-pickers">
+          <Select label="Setup A" searchable allowDeselect={false} value={a?.configuration.id ?? null} data={byName.map(({ configuration }) => ({ value: configuration.id, label: setupLabel(configuration) }))} onChange={setLeft} />
+          <Select label="Setup B" searchable allowDeselect={false} value={b?.configuration.id ?? null} data={byName.filter(row => row.configuration.id !== a?.configuration.id).map(({ configuration }) => ({ value: configuration.id, label: setupLabel(configuration) }))} onChange={setRight} />
+        </div>
         {!comparison || !a || !b ? <Text>Select at least two setups.</Text> : <>
-          <div className="compare-figures">
-            <div className="compare-figure"><span className="compare-label">A minus B, {estimatorLabels[estimator]}</span><span className="compare-value"><Value cell={reading(comparison.full[estimator].delta, value => signed(value * 100))} /></span></div>
-            <div className="compare-figure"><span className="compare-label">A minus B, {estimatorLabels[estimator === 'equalPr' ? 'equalProblem' : 'equalPr']}</span><span className="compare-value"><Value cell={reading(comparison.full[estimator === 'equalPr' ? 'equalProblem' : 'equalPr'].delta, value => signed(value * 100))} /></span></div>
-            <div className="compare-figure"><span className="compare-label">Shared PRs with {scope} references, A against B</span><span className="compare-value">{comparison.wins} higher · {comparison.ties} tied · {comparison.losses} lower</span>
-              {comparison.pending > 0 && <span className="compare-note">{comparison.pending} without a final comparison</span>}</div>
+          <Table className="comparison-summary" aria-label="Setup comparison">
+            <Table.Thead><Table.Tr><Table.Th scope="col">Measure</Table.Th>
+              {[a, b].map(side => <Table.Th scope="col" key={key(side)}><SetupName configuration={side.configuration} /></Table.Th>)}
+            </Table.Tr></Table.Thead>
+            <Table.Tbody>
+              <Table.Tr><Table.Th scope="row">{foundLabels[band]}<small>{estimatorLabels[estimator]}</small></Table.Th>
+                {[a, b].map(({ card }) => <Table.Td key={card.configurationId}><Value cell={share(card.detection[band][estimator])} /></Table.Td>)}
+              </Table.Tr>
+              <Table.Tr><Table.Th scope="row">Cost per trial</Table.Th>
+                {[a, b].map(side => <Table.Td key={key(side)}><Value cell={reading(side.card.cost.perTrial, costText(side.configuration, [a.configuration, b.configuration]))} /></Table.Td>)}
+              </Table.Tr>
+              <Table.Tr><Table.Th scope="row">Reviews affected<small>Refuted or unproven claims</small></Table.Th>
+                {[a, b].map(({ card }) => <Table.Td key={card.configurationId}><Value cell={share(card.reliability.reviewsWithDoubt.refutedOrUnproven)} /></Table.Td>)}
+              </Table.Tr>
+            </Table.Tbody>
+          </Table>
+          <Text size="xs" c="dimmed" className="footnote">{[a, b].some(side => side.card.cost.perTrial.kind === 'atLeast') && '≥ marks a minimum cost. '}{costNote([a.configuration, b.configuration])}</Text>
+          <div className="comparison-gap">
+            <strong>Detection gap</strong>
+            <span>{setupLabel(a.configuration)} minus {setupLabel(b.configuration)}</span>
+            <b><Value cell={reading(comparison.full[estimator].delta, value => signed(value * 100))} /></b>
           </div>
-          <Text size="sm" c="dimmed">{lowerFirst(detectionLabel(detection)).replace(/^./, first => first.toUpperCase())}, in percentage points.{omissionRange && ` Leaving any one whole PR out, A minus B ranges from ${signed(omissionRange.low * 100)} to ${signed(omissionRange.high * 100)}; this is sensitivity to these PRs, not a confidence interval.`}
-            {comparison.aggregationSensitive.kind === 'available' && comparison.aggregationSensitive.value && ' The two averages order these setups differently, so this comparison depends on the average chosen.'}</Text>
+          <Text size="sm" c="dimmed">Across shared PRs with {scope} references, setup A found a higher share on {comparison.wins}, tied on {comparison.ties} and found a lower share on {comparison.losses}.
+            {comparison.pending > 0 && ` Pending comparisons on ${comparison.pending} PRs.`}
+            {comparison.aggregationSensitive.kind === 'available' && comparison.aggregationSensitive.value && ' The two averages order these setups differently.'}</Text>
+          <Disclosure title="How weighting and individual PRs affect the gap">
+            {estimators.map(average => <Text size="sm" key={average}>{detectionLabel({ band, estimator: average })} · <Value cell={reading(comparison.full[average].delta, value => signed(value * 100))} /></Text>)}
+            {omissionRange && <Text size="sm" c="dimmed">Leaving one PR out at a time gives a range of {signed(omissionRange.low * 100)} to {signed(omissionRange.high * 100)}. This measures sensitivity to these PRs, not a confidence interval.</Text>}
+          </Disclosure>
           {[a, b].map(side => side.card.detection[band].zeroCredit.reason && <Text size="sm" key={side.configuration.id}>{side.configuration.short}: {side.card.detection[band].zeroCredit.reason}</Text>)}
           <DeltaPlot rows={comparison.rows.flatMap(row => {
             const value = points(row.delta)

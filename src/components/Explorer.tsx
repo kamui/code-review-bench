@@ -244,7 +244,7 @@ export function Dashboard({ dataset: recorded, page, search, onSearch, now = new
             </dl>
           </div>
           <div className="edition-actions">
-            {experiments.ids.size > 0 && <Switch size="sm" className="experiments-switch" checked={includeExperiments}
+            {experiments.ids.size > 0 && <Switch size="sm" withThumbIndicator={false} className="experiments-switch" checked={includeExperiments}
               onChange={event => toggleExperiments(event.currentTarget.checked)}
               label={compactTotals ? 'Skill experiments' : 'Include skill experiments'}
               description={`${experiments.methods} · ${plural(experiments.ids.size, 'setup')} · ${plural(experiments.graded, 'graded review')}`} />}
@@ -266,7 +266,7 @@ export function Dashboard({ dataset: recorded, page, search, onSearch, now = new
                 { value: 'method', label: <span className="switch-label"><LayoutGrid size={15} aria-hidden="true" />By method</span> }]} />
             <Button variant="default" size="xs" className="filters-toggle" aria-label={`Filters · ${setupCount}`} leftSection={<SlidersHorizontal size={14} aria-hidden="true" />} rightSection={<ChevronDown size={14} aria-hidden="true" />}
               aria-expanded={optionsOpen} onClick={() => setOptionsOpen(open => !open)}>{!narrow && 'Filters · '}{setupCount}</Button>
-            <Switch size="sm" className="pair-switch" label="Side by side" checked={paired}
+            <Switch size="sm" withThumbIndicator={false} className="pair-switch" label="Side by side" checked={paired}
               onChange={event => setPaired(event.currentTarget.checked)} />
           </div>
           <div className="filter-bar" data-open={optionsOpen || undefined}>
@@ -324,7 +324,7 @@ export function Dashboard({ dataset: recorded, page, search, onSearch, now = new
         </Paper>
         <MethodologyViews fullTable={<div id="review-setups" className="full-table">
         <details className="chart-guide setup-comparison" open={legacySetups || undefined}>
-          <summary><ChevronRight className="chevron" size={14} aria-hidden="true" />Compare selected setups</summary>
+          <summary><ChevronRight className="chevron" size={14} aria-hidden="true" />Plot selected setups</summary>
           <Select label="Compare detection with" size="sm" allowDeselect={false} value={setupAxis} data={axisChoices}
             onChange={value => { const next = axes.find(item => item === value); if (next) setSetupAxis(next) }} />
           <Chart onRestore={restoreSelection} summaries={summaries} detection={detection} matching={{ included: matchedRefuted.included.length, excluded: matchedRefuted.excluded.length }}

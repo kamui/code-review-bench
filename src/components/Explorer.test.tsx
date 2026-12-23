@@ -56,6 +56,16 @@ describe('scorecard page on the fixture', () => {
     expect(nav('misses')).toContain(`${primary} Serious misses More measures`)
   })
 
+  test('shows the three separate measures for the two setups before the detection gap', () => {
+    const comparison = markup(fixture, 'scorecard', { dimension: 'comparison' })
+    const summary = comparison.split('aria-label="Setup comparison"')[1]?.split('</table>')[0] ?? ''
+    expect(text(summary)).toContain('Serious problems found problems weighted equally')
+    expect(text(summary)).toContain('Cost per trial')
+    expect(text(summary)).toContain('Reviews affected Refuted or unproven claims')
+    expect(summary.match(/<td\b/g)).toHaveLength(6)
+    expect(text(comparison)).toContain('Detection gap')
+  })
+
   test('shows both averages for every band, serious-caught rates and repeated serious misses without a blended score', () => {
     for (const heading of ['Serious, per problem', 'Serious, per PR', 'Other material, per problem', 'Unknown impact, per PR', 'All references, per problem',
       'All labelled serious caught', 'Repeated serious misses']) expect(rendered).toContain(heading)
@@ -329,7 +339,7 @@ describe('overview', () => {
     expect(text(overview)).toContain('Lines connect tested methods for the same model')
     expect(text(overview)).toContain('9 known problems weighted equally')
     expect(text(overview)).toContain('Find model Model values')
-    expect(overview.indexOf('Min means actual cost may be higher.')).toBeLessThan(overview.indexOf('class="key-heading"'))
+    expect(overview.match(/<details class="key-help".*?<\/details>/)?.[0]).toContain('Min means actual cost may be higher.')
     expect(overview).toContain('href="#measure-lead" aria-label="Back to cost chart"')
     expect(overview).toContain('id="measure-lead" tabindex="-1"')
     expect(overview).toMatch(/aria-expanded="false" aria-label="[^"]+Compare \d+ setups"/)
