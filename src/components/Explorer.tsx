@@ -213,10 +213,8 @@ export function Dashboard({ dataset: recorded, page, search, onSearch, now = new
     concern && { label: `Task concern: ${concern}`, clear: () => setConcern(null) }, findingConcern && { label: `Findings: ${findingConcern}`, clear: () => setFindingConcern(null) },
   ].flatMap(item => item ? [item] : [])
   const hero = heroCounts(dataset)
-  const published = grouping === 'model'
-    ? { total: hero.models, experimentOnly: experimentOnly.map(model => model.label) }
-    : { total: hero.methods, experimentOnly: [...new Set(dataset.configurations
-        .filter(item => item.experimental && !configurations.some(other => other.method === item.method)).map(methodName))] }
+  const excluded = grouping === 'model' ? experimentOnly.map(model => model.label)
+    : [...new Set(dataset.configurations.filter(item => item.experimental && !configurations.some(other => other.method === item.method)).map(methodName))]
   return <SeriesGrouping.Provider value={grouping}>
     <header className="site-header"><Container size="xl" className="nav-inner">
       <Link className="brand" to="/" search={{ ...clearedSearch, edition: search.edition }} hash={undefined} aria-label="codereviewbench home"><span className="brand-mark"><CodeXml size={22} strokeWidth={2} /></span><span>code<span className="brand-review">review</span>bench<span className="brand-dot">.</span></span></Link>
@@ -300,7 +298,7 @@ export function Dashboard({ dataset: recorded, page, search, onSearch, now = new
                   {modelChoices.map(model => <Checkbox key={model.value} label={<><VendorMark configuration={{ models: [model.value] }} />{model.label}{experimentOnly.includes(model) && ' (experiment only)'}</>} aria-label={model.label} checked={selectedModels.includes(model.value)} onChange={() => setSelectedModels(selectedModels.includes(model.value) ? selectedModels.filter(value => value !== model.value) : [...selectedModels, model.value])} size="xs" />)}
                 </Stack></Popover.Dropdown>
               </Popover>
-              {experimentOnly.length > 0 && <Text size="sm" c="dimmed">Only skill experiments include {experimentOnly.map(model => model.label).join(', ')}.</Text>}
+              {excluded.length > 0 && <Text size="sm" c="dimmed">Only skill experiments include {excluded.join(', ')}.</Text>}
             </div>
           </div>
           <div className="chart-main">
@@ -308,7 +306,7 @@ export function Dashboard({ dataset: recorded, page, search, onSearch, now = new
               {activeFilters.map(item => <button type="button" key={item.label} className="filter-chip" onClick={item.clear} aria-label={`Remove filter ${item.label}`}>{item.label}<X size={12} aria-hidden="true" /></button>)}
               <Link className="filter-link" to="/tasks">Edit filters</Link>
             </div>}
-            <Overview published={published} onRestore={restoreSelection} grouping={grouping} summaries={summaries} detection={detection} axis={plotted} paired={paired}
+            <Overview publishedCount={grouping === 'model' ? hero.models : hero.methods} onRestore={restoreSelection} grouping={grouping} summaries={summaries} detection={detection} axis={plotted} paired={paired}
               comparison={<Select size="sm" aria-label="Second chart measure" allowDeselect={false} value={plotted} onChange={plotAgainst} data={plotChoices} />} onTable={tab => { onSearch({ chart: legacySetups ? undefined : search.chart, dimension: unlessDefault(tab, 'detection') }, 'dimensions'); document.getElementById('dimensions')?.scrollIntoView() }} matching={{ included: matchedRefuted.included.length, excluded: matchedRefuted.excluded.length }}
               basis={{ problems: coverage.bands[band], known: coverage.bands.all, prs: shared.length, awaiting: candidateCount }} onSelect={id => inspect('scorecard')({ kind: 'configuration', id })} />
           </div>

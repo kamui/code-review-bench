@@ -11,7 +11,6 @@ import type { Axis as ChartAxis, DetectionView, Reading, Summary } from '../lib/
 import type { Configuration } from '../lib/data'
 import { labelSegments, overviewFirstDirection, overviewOrder } from '../lib/scoring'
 import type { LabelSegment, Measure, OverviewColumn, Scorecard } from '../lib/scoring'
-import type { PublishedGroups } from './Chart'
 import { Chart, EmptySelection, Mark, seriesColor, SetupName, setupParts } from './Chart'
 import { segmentLabels, trueSegments } from './ClaimLabels'
 import { VendorMark } from './VendorMark'
@@ -62,8 +61,8 @@ const weight = ({ band, estimator }: DetectionView, { problems, prs }: Basis) =>
 const tables: Record<Column, ScorecardTab> = { detection: 'detection', claims: 'reliability', doubt: 'reliability', cost: 'usage', time: 'usage' }
 const orderText: Record<Column, string> = { detection: 'Most first', claims: 'Most first', doubt: 'Fewest first', cost: 'Lowest first', time: 'Shortest first' }
 
-export function Overview({ published, onRestore, summaries, detection, axis, matching, basis, onSelect, onTable, grouping = 'model', paired, comparison }: {
-  published?: PublishedGroups; onRestore?: () => void; grouping?: 'model' | 'method'; paired?: boolean; comparison?: ReactNode
+export function Overview({ publishedCount, onRestore, summaries, detection, axis, matching, basis, onSelect, onTable, grouping = 'model', paired, comparison }: {
+  publishedCount?: number; onRestore?: () => void; grouping?: 'model' | 'method'; paired?: boolean; comparison?: ReactNode
   summaries: Summary[]; detection: DetectionView; axis: ChartAxis; matching: { included: number; excluded: number }; basis: Basis; onSelect: (id: string) => void; onTable?: (tab: ScorecardTab) => void
 }) {
   const [tipState, setTip] = useState<Tip | null>(null)
@@ -167,16 +166,16 @@ export function Overview({ published, onRestore, summaries, detection, axis, mat
     <div className="measure-grid">
       <section className="measure-card lead-card" data-paired={sideBySide || undefined} data-lead aria-labelledby="measure-lead">
         <header className="measure-head">
-          <div>
-            <h3 id="measure-lead" tabIndex={-1}>Cost vs {foundLabels[detection.band]}</h3>
-            <p className="lead-about">{scope}{costNote && <span className="lead-note">{costNote}</span>}</p>
+          <div className="lead-title">
+            <h3 id="measure-lead" tabIndex={-1}>{!sideBySide && 'Cost vs '}{foundLabels[detection.band]}</h3>
+            <p className="lead-about">{scope}{!sideBySide && costNote && <span className="lead-note">{costNote}</span>}</p>
           </div>
-          {sideBySide && <div className="panel-title">
-            <div className="panel-measure"><h3>{secondLabel} vs {foundLabels[detection.band]}</h3>{comparison}</div>
-            {reviewShare}
-          </div>}
+          {sideBySide && <>
+            <div className="panel-title"><h4>Cost per trial</h4>{costNote && <p>{costNote}</p>}</div>
+            <div className="panel-title"><div className="panel-measure"><h4>{secondLabel}</h4>{comparison}</div>{reviewShare}</div>
+          </>}
         </header>
-        <Chart key={grouping} highlightMinimums={canHighlight && showMinimums} published={published} grouping={grouping} sharedKey={wide === false || sideBySide} summaries={summaries} detection={detection} matching={matching} axis="cost" beside={second} paired={sideBySide} view="tradeoff"
+        <Chart key={grouping} highlightMinimums={canHighlight && showMinimums} publishedCount={publishedCount} grouping={grouping} sharedKey={wide === false || sideBySide} summaries={summaries} detection={detection} matching={matching} axis="cost" beside={second} paired={sideBySide} view="tradeoff"
           comparison={!sideBySide && <header className="comparison-head"><div><h3>{secondLabel} vs {foundLabels[detection.band]}</h3>{reviewShare}</div>{comparison}</header>} height={chartHeight} onSelect={onSelect} linked={{ id: active, point: setFocus, pin }}
           guide={<><GuideItem label="Terms"><KeyTerms terms={['Review setup', 'Known problem', 'Impact band', 'Problems or PRs weighted equally', 'Refuted or unproven', 'Admitted review']} /></GuideItem>
             <GuideItem label="Comparison">{basis.known} known problems across the shared PRs.{basis.awaiting > 0 && ` ${basis.awaiting} pending candidate${basis.awaiting === 1 ? '' : 's'}.`}</GuideItem>

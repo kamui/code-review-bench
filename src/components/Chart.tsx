@@ -14,7 +14,6 @@ import { VendorMark } from './VendorMark'
 
 type ChartView = 'setups' | 'tradeoff'
 type Grouping = 'model' | 'method'
-export type PublishedGroups = { total: number; experimentOnly: string[] }
 export const SeriesGrouping = createContext<Grouping>('model')
 
 const modelPalette = ['claude-fable-5-2', 'claude-opus-5-5', 'gemini-4-neon', 'gpt-6.3-astra', 'gpt-6.1-sol',
@@ -103,8 +102,8 @@ export function EmptySelection({ onRestore }: { onRestore?: () => void }) {
   </div>
 }
 
-export function Chart({ highlightMinimums, published, onRestore, summaries, detection, matching, axis, beside, view, onSelect, guide, height, linked, comparison, paired, grouping = 'model', sharedKey = paired }: {
-  highlightMinimums?: boolean; published?: PublishedGroups; grouping?: Grouping; sharedKey?: boolean; onRestore?: () => void
+export function Chart({ highlightMinimums, publishedCount, onRestore, summaries, detection, matching, axis, beside, view, onSelect, guide, height, linked, comparison, paired, grouping = 'model', sharedKey = paired }: {
+  highlightMinimums?: boolean; publishedCount?: number; grouping?: Grouping; sharedKey?: boolean; onRestore?: () => void
   summaries: Summary[]; detection: DetectionView; matching: { included: number; excluded: number }; axis: Axis; beside?: Axis; view: ChartView; onSelect: (id: string) => void
   paired?: boolean; comparison?: ReactNode; guide?: ReactNode; height?: number; linked?: { id: string | null; point: (id: string | null) => void; pin: (id: string) => void }
 }) {
@@ -165,8 +164,8 @@ export function Chart({ highlightMinimums, published, onRestore, summaries, dete
   const lowest = minimumOnly ? 'Lowest recorded cost' : 'Lowest cost'
   const lowsAreTops = [...tops].every(([group, top]) => lows.get(group)?.summary.configuration.id === top.summary.configuration.id)
   const groupCount = byModel ? tops.size : new Set(measured.map(point => point.summary.configuration.method)).size
-  const total = published && published.total > groupCount && (!byModel || shown.every(setup => setup.models.length === 1))
-    ? published.total : null
+  const total = publishedCount && publishedCount > groupCount && (!byModel || shown.every(setup => setup.models.length === 1))
+    ? publishedCount : null
   const topIds = new Set([...tops.values()].map(point => point.summary.configuration.id))
   const minimums = highlightMinimums ? measured.filter(point => point.bounded).sort((left, right) => left.x - right.x) : []
   const costLabels = minimums.length ? new Set(minimums.map(point => point.summary.configuration.id)) : topIds
@@ -214,9 +213,7 @@ export function Chart({ highlightMinimums, published, onRestore, summaries, dete
       <div className="key-intro">
         <div>
           {!phoneKey && axes.includes('cost') && lineKey}
-          <span>One dot per setup, with the most found first for each {grouping}.</span>
-          {axes.includes('cost') && published && published.experimentOnly.length > 0 &&
-            <span className="key-exclusion">Only skill experiments include {published.experimentOnly.join(', ')}.</span>}
+          <span>{!phoneKey && 'One dot per setup. '}Rows show the most found first for each {grouping}.</span>
           {tops.size > groupCount && <span className="key-exclusion">{tops.size} method editions shown separately.</span>}
         </div>
         {phoneKey && <a href="#measure-lead" aria-label="Back to cost chart">Cost chart<ArrowUp size={14} aria-hidden="true" /></a>}
@@ -283,6 +280,7 @@ export function Chart({ highlightMinimums, published, onRestore, summaries, dete
                   keyRef.current?.scrollIntoView({ block: 'start' })
                 })
               }}>{belowCost ? 'Hide values' : byModel ? 'Model values' : 'Method values'}<ChevronDown size={14} aria-hidden="true" /></button>
+              {!pinnedSetup && <span className="phone-label-note">One dot per setup. Labels appear where they fit.</span>}
             </div>}
             {index === 0 && belowCost && keyFor(shownAxes)}
           </div>
@@ -367,6 +365,18 @@ function MinimumCosts({ points, grouping, onFocus, onSelect }: {
 type Interactions = { hover: (id: string, element: Element) => void; unhover: () => void }
 type RowEvents = (id: string) => Pick<DOMAttributes<Element>, 'onMouseEnter' | 'onFocus' | 'onMouseLeave' | 'onBlur'>
 
+function RankTicks({ values, at, label }: {
+  values: number[]; at: (value: number) => number; label: (value: number) => string
+}) {
+  const { ref, width } = useElementSize()
+  const visible = width ? spacedTicks(values, value => at(value) * width / 100, value => {
+    const edge = value === values[0] || value === values.at(-1)
+    return textWidth(label(value)) * (edge ? 2 : 1)
+  }) : values.filter((_, index) => index === 0 || index === values.length - 1)
+  return <span ref={ref} className="rank-ticks">{visible.map(value =>
+    <span key={value} style={{ left: `${at(value)}%` }}>{label(value)}</span>)}</span>
+}
+
 function SetupRows({ grouping, points, measure, axis, scale, frontier, undecided, onSelect, interactions }: {
   grouping: Grouping
   points: Point[]; measure: string; axis: Axis; scale: Scale; frontier: Set<string>; undecided: Set<string>; onSelect: (id: string) => void; interactions: RowEvents
@@ -376,9 +386,9 @@ function SetupRows({ grouping, points, measure, axis, scale, frontier, undecided
     <div className="rank-head" aria-hidden="true">
       <span>Review setup</span>
       <span className="rank-axis"><span className="rank-axis-title">{measure}</span>
-        <span className="rank-ticks score-ticks">{scoreTicks.map(tick => <span key={tick} style={{ left: `${tick}%` }}>{tick}%</span>)}</span></span>
+        <RankTicks values={scoreTicks} at={value => value} label={value => `${value}%`} /></span>
       <span className="rank-axis"><span className="rank-axis-title">{axisLabels[axis]}{scale.kind !== 'linear' && <em>{scaleNames[scale.kind]}</em>}</span>
-        <span className={metricTicks.length > 4 ? 'rank-ticks sparse' : 'rank-ticks'}>{metricTicks.map(tick => <span key={tick} style={{ left: `${fraction(scale, tick)}%` }}>{tickLabel(axis, tick)}</span>)}</span></span>
+        <RankTicks values={metricTicks} at={value => fraction(scale, value)} label={value => tickLabel(axis, value)} /></span>
     </div>
     {points.map(({ summary, range, metric, bounded, starred }) => {
       const { configuration } = summary
@@ -506,7 +516,7 @@ function Scatter({ paired, grouping, points, found, dimensions, axis, scale, spo
       <Axes plot={plot} axis={axis} scale={scale} xTicks={xTicks} px={px} py={py} height={height} fullTitle={width > 480} size={labelSize} />
       {zeroBand > 0 && <text x={plot.left} y={plot.top - 10} className="zero-count">{setups(zeros)} at exactly {tickLabel(axis, 0)}</text>}
       {lines.map(group => <polyline key={group.key} points={group.points.map(point => `${sx(point)},${py(point.y)}`).join(' ')}
-        className={[outside(group.points[0]!) ? 'method-line muted' : group.key === active ? 'method-line active' : 'method-line', grouping === 'method' && group.points[0]!.summary.configuration.experimental ? 'experiment' : ''].join(' ').trim()} style={{ stroke: color(group.points[0]!) }} />)}
+        className={[group.key === active ? 'method-line active' : active ? 'method-line muted' : 'method-line', grouping === 'method' && group.points[0]!.summary.configuration.experimental ? 'experiment' : ''].join(' ').trim()} style={{ stroke: color(group.points[0]!) }} />)}
       {labels.filter(label => label.leader).map(label => {
         const point = points.find(item => item.summary.configuration.id === label.id)
         return point && <line key={`leader-${label.id}`} x1={sx(point)} y1={py(point.y)} x2={label.anchor === 'middle' ? label.x : label.x + (label.anchor === 'start' ? -3 : 3)} y2={label.y} className="leader-line" style={{ stroke: color(point) }} />
