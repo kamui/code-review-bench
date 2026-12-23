@@ -9,9 +9,13 @@ use crate::current_grading::{Failure, R};
 use crate::grade::provision::remove_tree;
 use crate::pyjson::{self, Dumps, Duplicates, Object, Value};
 use crate::sha256;
+use std::collections::HashMap;
+use std::io::{self, Read};
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 #[cfg(target_os = "linux")]
 pub(crate) mod snapshot;
@@ -144,60 +148,122 @@ fn git(clone: &Path, arguments: &[&str]) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&done.stdout).trim().to_string())
 }
 
-fn outputs_sha256(clone: &Path) -> Result<String, String> {
-    use std::io::{self, Read};
-    use std::os::unix::fs::MetadataExt;
+/// How many of a base's files are read and hashed at once.
+const READERS: usize = 4;
 
-    fn visit(
-        path: &Path,
-        clone: &Path,
-        hash: &mut sha256::Sha256,
-        buffer: &mut [u8],
-    ) -> io::Result<()> {
-        let meta = std::fs::symlink_metadata(path)?;
-        hash.update(path.as_os_str().as_bytes());
-        hash.update(b"\0");
-        hash.update(&meta.mode().to_be_bytes());
-        if meta.is_dir() {
-            let mut entries = std::fs::read_dir(path)?.collect::<io::Result<Vec<_>>>()?;
-            entries.sort_by_key(std::fs::DirEntry::file_name);
-            for entry in entries {
-                if path != clone || entry.file_name() != ".git" {
-                    visit(&entry.path(), clone, hash, buffer)?;
-                }
+/// A path under the base, in the order its digest covers them.
+struct Entry {
+    path: PathBuf,
+    mode: u32,
+    kind: Kind,
+}
+
+enum Kind {
+    Directory,
+    Link(PathBuf),
+    File,
+}
+
+fn walk(path: PathBuf, clone: &Path, entries: &mut Vec<Entry>) -> io::Result<()> {
+    let meta = std::fs::symlink_metadata(&path)?;
+    let mode = meta.mode();
+    if meta.is_dir() {
+        let mut children = std::fs::read_dir(&path)?.collect::<io::Result<Vec<_>>>()?;
+        children.sort_by_key(std::fs::DirEntry::file_name);
+        let outermost = path == clone;
+        entries.push(Entry {
+            path,
+            mode,
+            kind: Kind::Directory,
+        });
+        for child in children {
+            if !outermost || child.file_name() != ".git" {
+                walk(child.path(), clone, entries)?;
             }
-        } else if meta.is_symlink() {
-            hash.update(std::fs::read_link(path)?.as_os_str().as_bytes());
-            hash.update(b"\0");
-        } else if meta.is_file() {
-            let mut file = std::fs::File::open(path)?;
-            let mut content = sha256::Sha256::new();
-            loop {
-                let n = file.read(buffer)?;
-                if n == 0 {
-                    break;
-                }
-                content.update(&buffer[..n]);
-            }
-            hash.update(&content.finalize());
-        } else {
-            return Err(io::Error::other(format!(
-                "unsupported file {}",
-                path.display()
-            )));
         }
-        Ok(())
+        return Ok(());
     }
+    let kind = if meta.is_symlink() {
+        Kind::Link(std::fs::read_link(&path)?)
+    } else if meta.is_file() {
+        Kind::File
+    } else {
+        return Err(io::Error::other(format!(
+            "unsupported file {}",
+            path.display()
+        )));
+    };
+    entries.push(Entry { path, mode, kind });
+    Ok(())
+}
 
+fn content_sha256(path: &Path, buffer: &mut [u8]) -> io::Result<[u8; 32]> {
+    let mut file = std::fs::File::open(path)?;
+    let mut content = sha256::Sha256::new();
+    loop {
+        let n = file.read(buffer)?;
+        if n == 0 {
+            return Ok(content.finalize());
+        }
+        content.update(&buffer[..n]);
+    }
+}
+
+/// Each file's digest, by its place in `entries`.
+fn contents_sha256(entries: &[Entry]) -> io::Result<HashMap<usize, [u8; 32]>> {
+    let next = AtomicUsize::new(0);
+    let read = || -> io::Result<Vec<(usize, [u8; 32])>> {
+        let mut buffer = vec![0; 65536];
+        let mut digests = Vec::new();
+        loop {
+            let at = next.fetch_add(1, Ordering::Relaxed);
+            let Some(entry) = entries.get(at) else {
+                return Ok(digests);
+            };
+            if matches!(entry.kind, Kind::File) {
+                digests.push((at, content_sha256(&entry.path, &mut buffer)?));
+            }
+        }
+    };
+    std::thread::scope(|scope| {
+        let readers: Vec<_> = (0..READERS).map(|_| scope.spawn(read)).collect();
+        let mut digests = HashMap::new();
+        for reader in readers {
+            digests.extend(reader.join().unwrap()?);
+        }
+        Ok(digests)
+    })
+}
+
+fn hash_tree(path: &Path, clone: &Path, hash: &mut sha256::Sha256) -> io::Result<()> {
+    let mut entries = Vec::new();
+    walk(path.to_owned(), clone, &mut entries)?;
+    let contents = contents_sha256(&entries)?;
+    for (at, entry) in entries.iter().enumerate() {
+        hash.update(entry.path.as_os_str().as_bytes());
+        hash.update(b"\0");
+        hash.update(&entry.mode.to_be_bytes());
+        match &entry.kind {
+            Kind::Directory => {}
+            Kind::Link(target) => {
+                hash.update(target.as_os_str().as_bytes());
+                hash.update(b"\0");
+            }
+            Kind::File => hash.update(&contents[&at]),
+        }
+    }
+    Ok(())
+}
+
+fn outputs_sha256(clone: &Path) -> Result<String, String> {
     let mut hash = sha256::Sha256::new();
-    let mut buffer = vec![0; 65536];
     for path in [
         clone.to_owned(),
         clone.with_file_name("clone-cache"),
         clone.with_file_name("clone-work"),
     ] {
         match std::fs::symlink_metadata(&path) {
-            Ok(meta) if meta.is_dir() => visit(&path, clone, &mut hash, &mut buffer)
+            Ok(meta) if meta.is_dir() => hash_tree(&path, clone, &mut hash)
                 .map_err(|error| format!("cannot hash {}: {error}", path.display()))?,
             Err(error) if error.kind() == io::ErrorKind::NotFound && path != clone => continue,
             _ => return Err(format!("expected a directory at {}", path.display())),

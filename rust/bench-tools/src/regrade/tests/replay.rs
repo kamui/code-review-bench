@@ -4,7 +4,7 @@
 
 use super::*;
 
-const SPEED: f64 = 25.0;
+const SPEED: f64 = 5.0;
 
 struct Recorded {
     /// Seconds each step took outside the paid sessions.
@@ -109,18 +109,17 @@ impl Effects for Replay<'_> {
     }
 }
 
-fn replay(name: &str, recorded: &Value) {
-    let batches = list(recorded, "batches").unwrap();
+fn replay(name: &str, steps: &Value, plain: &Value, batches: &[Value]) {
     let queue: Vec<(&str, &str)> = batches
         .iter()
         .map(|batch| (text(batch, "run").unwrap(), text(batch, "target").unwrap()))
         .collect();
     let empty: Vec<_> = batches
         .iter()
-        .filter(|batch| optional(batch, "sessionSeconds").is_none())
+        .filter(|batch| field(batch, "deterministic").unwrap().truthy())
         .map(|batch| (text(batch, "target").unwrap(), "0", "empty", "admitted"))
         .collect();
-    let plain = dumps(field(recorded, "plainCacheTargets").unwrap());
+    let plain = dumps(plain);
     let budget = CLAUDE.replace("20", "200");
     let bench = Bench::of(
         &queue,
@@ -140,10 +139,10 @@ fn replay(name: &str, recorded: &Value) {
     let effects = Replay {
         fake: &bench.fake,
         recorded: Recorded {
-            steps: field(recorded, "stepSeconds").unwrap().clone(),
+            steps: steps.clone(),
             sessions: batches
                 .iter()
-                .filter(|batch| optional(batch, "sessionSeconds").is_some())
+                .filter(|batch| !field(batch, "deterministic").unwrap().truthy())
                 .map(|batch| {
                     let target = text(batch, "target").unwrap().to_string();
                     (target, seconds(batch, "sessionSeconds"))
@@ -174,17 +173,20 @@ fn replay(name: &str, recorded: &Value) {
 }
 
 #[test]
-#[ignore = "replays recorded queues for about a minute; the Terra validation record holds its results"]
+#[ignore = "replays the Terra queue for several minutes; the Terra validation record holds its results"]
 fn recorded_queues_with_four_workers() {
-    let inputs = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../docs/research/terra-validation-2026-12/replay-inputs.v1.json");
-    let inputs = read_json(&inputs).unwrap();
-    for (name, recorded) in field(&inputs, "queues")
+    let directory =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/research/terra-validation-2026-12");
+    let inputs = read_json(&directory.join("replay-inputs.v1.json")).unwrap();
+    let live = read_json(&directory.join("live.v1.json")).unwrap();
+    let batches = list(field(&live, "control").unwrap(), "batches").unwrap();
+    let plain = field(&inputs, "plainCacheTargets").unwrap();
+    for (name, steps) in field(&inputs, "scenarios")
         .unwrap()
         .as_object()
         .unwrap()
         .iter()
     {
-        replay(name, recorded);
+        replay(name, steps, plain, batches);
     }
 }
