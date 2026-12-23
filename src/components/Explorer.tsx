@@ -283,9 +283,9 @@ export function Dashboard({ dataset: recorded, page, search, onSearch, now = new
           <div className="filter-bar" data-open={optionsOpen || undefined}>
             {narrow && experimentSwitch}
             <div className="measure-controls">
-              <Select label="Impact band" size="sm" styles={{ wrapper: { width: 200 } }} allowDeselect={false} value={band} data={bands.filter(value => coverage.bands[value] > 0 || value === band).map(value => ({ value, label: `${bandLabels[value]} (${coverage.bands[value]})` }))}
+              <Select label="Impact band" size="sm" styles={{ wrapper: { width: narrow ? '100%' : 200 } }} allowDeselect={false} value={band} data={bands.filter(value => coverage.bands[value] > 0 || value === band).map(value => ({ value, label: `${bandLabels[value]} (${coverage.bands[value]})` }))}
                 onChange={value => { const next = bands.find(item => item === value); if (next) onSearch({ band: unlessDefault(next, 'serious') }, 'scorecard') }} />
-              <Select label="Average" size="sm" styles={{ wrapper: { width: 226 } }} allowDeselect={false} value={estimator} data={estimators.map(value => ({ value, label: estimatorLabels[value].replace(/^./, letter => letter.toUpperCase()) }))}
+              <Select label="Average" size="sm" styles={{ wrapper: { width: narrow ? '100%' : 226 } }} allowDeselect={false} value={estimator} data={estimators.map(value => ({ value, label: estimatorLabels[value].replace(/^./, letter => letter.toUpperCase()) }))}
                 onChange={value => { const next = estimators.find(item => item === value); if (next) onSearch({ average: unlessDefault(next, 'equalProblem') }, 'scorecard') }} />
             </div>
             <div className="refine-controls">

@@ -2,7 +2,7 @@ import { createContext, Fragment, useContext, useId, useLayoutEffect, useRef, us
 import type { CSSProperties, DOMAttributes, FocusEvent, MouseEvent, ReactNode } from 'react'
 import { Button, Menu, Modal, Popover } from '@mantine/core'
 import { useElementSize } from '@mantine/hooks'
-import { ArrowDown, ArrowLeftRight, ArrowUp, ArrowUpLeft, ChevronDown, ChevronRight, Info, Plus, X } from 'lucide-react'
+import { ArrowDown, ArrowLeftRight, ArrowUp, ArrowUpLeft, ChevronDown, ChevronRight, Info, X } from 'lucide-react'
 import { groupPaths, joinedLabel, nearbyMarks, spacedTicks, logScale, overlaps, paretoFrontier, placeLabels, position, plotTip, sqrtScale, ticks, tipPlace } from '../lib/chart'
 import type { Scale } from '../lib/chart'
 import { compact, detectionLabel, duration, lowerFirst, money, percent, reasonCounts, share } from '../lib/metrics'
@@ -205,6 +205,7 @@ export function Chart({ chosen = [], onPick, onCompare, highlightMinimums, publi
   </span>
   const letters = new Map(chosen.map((setup, index) => [setup.id, index ? 'B' : 'A']))
   const canCompare = onCompare && summaries.length > 1
+  const nextPick = chosen.length === 0 ? 'Pick A' : 'Pick B'
   const removePick = (id: string) => onPick?.(chosen.filter(setup => setup.id !== id).map(setup => setup.id))
   const compare = canCompare && <button type="button" className="text-button chart-compare" aria-label={chosen.length === 2 ? 'Compare A/B' : 'Compare setups'}
     disabled={chosen.length === 1} onClick={() => {
@@ -220,7 +221,7 @@ export function Chart({ chosen = [], onPick, onCompare, highlightMinimums, publi
       aria-label={`Remove ${letters.get(setup.id)} ${compactSetupLabel(setup)} from comparison`}>
       <b>{letters.get(setup.id)}</b> {compactSetupLabel(setup)}<X size={13} aria-hidden="true" />
     </button>)}
-    {chosen.length === 1 && <span>{canCompare ? 'Choose B with + in any group.' : 'Include another setup to compare.'}</span>}
+    {chosen.length === 1 && <span>{canCompare ? 'Pick B from any group.' : 'Include another setup to compare.'}</span>}
   </div>
   const keyFor = (axes: Axis[]) => {
     if (!tops.size) return null
@@ -303,15 +304,15 @@ export function Chart({ chosen = [], onPick, onCompare, highlightMinimums, publi
             return <div className="key-entry" key={setup.id}>
               {costKey && onPick && canCompare && <button type="button" className="pick-setup" aria-pressed={!!choice}
                 disabled={!choice && chosen.length === 2}
-                aria-label={`Compare ${setupLabel(setup)}`} title={choice ? 'Remove from comparison' : 'Add to comparison'}
+                aria-label={`${choice ? 'Remove ' + choice : nextPick} · ${setupLabel(setup)}`} title={choice ? 'Remove from comparison' : 'Add to comparison'}
                 onClick={() => choice ? removePick(setup.id) : onPick([...chosen.map(item => item.id), setup.id])}>
-                {choice ?? <Plus size={15} aria-hidden="true" />}
+                {choice ? <>{choice}<X size={12} aria-hidden="true" /></> : nextPick}
               </button>}
               <button type="button" className="key-alternative"
                 onMouseEnter={highlight} onMouseLeave={clear} onFocus={highlight} onBlur={clear}
                 onClick={() => pinAndSelect(setup.id)}
                 aria-description={`${setupLabel(setup)}, ${percent(point.summary.detection)} found, ${valuesLabel(point)}. Inspect evidence`}>
-                <span className="key-alternative-name">{parts[other]}{parts.effort && ` · ${parts.effort}`}<ChevronRight size={13} aria-hidden="true" /></span>
+                <span className="key-alternative-name"><span>{parts[other]}{parts.effort && ` · ${parts.effort}`}</span><ChevronRight size={13} aria-hidden="true" /></span>
                 {cells(point)}
               </button>
             </div>

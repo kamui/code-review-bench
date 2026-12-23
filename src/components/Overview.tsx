@@ -90,7 +90,7 @@ export function Overview({ onCompare, publishedCount, onRestore, summaries, dete
   const ordered = (column: Column) => overviewOrder(summaries, summary => ({ name: summary.configuration.short, card: summary.card }),
     { column, direction: overviewFirstDirection[column] }, detection.band, detection.estimator)
   const claimScale = linearScale(summaries.map(summary => sum(summary.card.reliability.labelsPerAdmittedReview, trueSegments)))
-  const scope = <span className="lead-scope">{basis.prs} shared PR{basis.prs !== 1 && 's'} · {basis.problems} {detection.band === 'all' ? 'known' : lowerFirst(bandLabels[detection.band])} problem{basis.problems !== 1 && 's'}{detection.estimator === 'equalProblem' ? ' weighted equally' : ' · PRs weighted equally'}</span>
+  const scope = <span className="lead-scope">{basis.prs} shared PR{basis.prs !== 1 && 's'} · {basis.problems} {!phone && `${detection.band === 'all' ? 'known' : lowerFirst(bandLabels[detection.band])} `}problem{basis.problems !== 1 && 's'}{detection.estimator === 'equalProblem' ? ' weighted equally' : ' · PRs weighted equally'}</span>
   const costs = summaries.flatMap(summary => summary.card.cost.perTrial.kind === 'unavailable' ? [] : [summary.card.cost.perTrial.value])
   const plottedCosts = summaries.filter(summary => summary.detection !== null && summary.cost !== null)
   const minimums = plottedCosts.filter(summary => summary.card.cost.perTrial.kind === 'atLeast').length
