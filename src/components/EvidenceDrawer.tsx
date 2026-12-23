@@ -1,7 +1,7 @@
 import { useContext, useEffect, useRef, useState } from 'react'
 import type { CSSProperties } from 'react'
 import { Accordion, Alert, Badge, Button, Code, CopyButton, Drawer, Group, Loader, Paper, Select, Stack, Tabs, Text, Title } from '@mantine/core'
-import { ArrowLeftRight, Download, ExternalLink, FileCheck2, FileClock, FileCode, FileJson, FileSearch, FileText } from 'lucide-react'
+import { ArrowLeftRight, Check, Download, ExternalLink, FileCheck2, FileClock, FileCode, FileJson, FileSearch, FileText } from 'lucide-react'
 import { seriesColor, SeriesGrouping, SetupName, setupLabel } from './Chart'
 import { costText, Disclosure, firstLine, humanize, Markdown, Referenced, Rich, Tag, Value } from './Reading'
 import { fetchDetail, skillReleaseLabel } from '../lib/data'
@@ -132,7 +132,8 @@ function InspectionBody({ dataset, results, band, estimator, configuration, task
               ? 'This review reported no findings. An empty review does not establish that the change is free of problems.'
               : 'This attempt returned no usable findings. Its failure and usage remain in the evidence.'}</Alert>}
             <Accordion variant="separated">{detail.items.map((item, index) => <Accordion.Item key={item.id} value={item.id}>
-              <Accordion.Control><Group gap="xs" mb={6}><Text size="xs" c="dimmed" fw={560}>Finding {index + 1}</Text><Outcome assignment={item.assignment} /></Group>
+              <Accordion.Control><Group gap="xs" mb={6}><Text size="xs" c="dimmed" fw={560}>Finding {index + 1}</Text><Outcome assignment={item.assignment} />
+                {caughtBy(item.claims).map(id => <span key={id} className="credit-tag"><Check size={13} aria-hidden="true" />Caught: {familyName(id)}</span>)}</Group>
                 <Text size="sm" className="finding-claim"><Rich text={firstLine(item.claim).replace(/^Finding \d+\s*[—–:-]\s*/, '')} /></Text></Accordion.Control>
               <Accordion.Panel><Stack gap="sm"><Text size="xs" c="dimmed">{item.file}{item.line === null ? '' : `:${item.line}`}</Text>
                 {item.claim.trim().includes('\n') && <Text size="sm" component="div"><Markdown text={item.claim} /></Text>}
@@ -270,10 +271,13 @@ function ReviewSummary({ attempt }: { attempt: Attempt }) {
     <Badge color={attempt.complete ? 'teal' : 'orange'} variant="light">{attempt.complete ? 'Completed' : attempt.admitted ? 'Incomplete coverage' : 'Stopped / invalid'}</Badge>
     <Text size="sm">{attempt.cost === null && attempt.costLowerBound !== null ? minimum(money(attempt.costLowerBound)) : money(attempt.cost)}{attempt.billing === 'list-price-equivalent' ? ' list-price equivalent' : ''} · {attempt.outputTokens === null && attempt.outputTokensLowerBound !== null ? minimum(compact(attempt.outputTokensLowerBound)) : compact(attempt.outputTokens)} output tokens</Text>
   </Group><Text size="sm" mt="sm">{!facts ? 'Current claim and remedy judgments are unavailable.'
-    : `${facts.caught} of the PR's known problems found · ${facts.outcomes.refuted.distinct} refuted and ${facts.outcomes.unsupported.distinct} unproven claims · ${facts.outcomes.inconsequential.distinct} non-material observations`}</Text>
+    : `${facts.caught} of ${attempt.assessment?.families.length} known problems found · ${facts.outcomes.refuted.distinct} refuted and ${facts.outcomes.unsupported.distinct} unproven claims · ${facts.outcomes.inconsequential.distinct} non-material observations`}</Text>
     {attempt.predecessor && <Text size="xs" c="dimmed" mt="xs">Replacement for {attempt.predecessor}. Trial costs include the original attempt.</Text>}
   </Paper>
 }
+
+const caughtBy = (claims: AttemptDetail['items'][number]['claims']) =>
+  [...new Set((claims ?? []).flatMap(claim => claim.knownProblems ?? []).filter(fact => fact.saysWhat === 'yes').map(fact => fact.familyId))]
 
 const attemptName = (attempt: Attempt) => attempt.label.replace(/^att-0*/, 'attempt ')
 

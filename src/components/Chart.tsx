@@ -7,7 +7,7 @@ import { groupPaths, joinedLabel, nearbyMarks, spacedTicks, logScale, overlaps, 
 import type { Scale } from '../lib/chart'
 import { compact, detectionLabel, duration, isMinimum, lowerFirst, minimum, money, percent, reasonCounts, share } from '../lib/metrics'
 import type { Axis, DetectionView, Summary } from '../lib/metrics'
-import { overviewOrder, type OverviewSort } from '../lib/scoring'
+import { overviewFirstDirection, overviewOrder, type OverviewSort } from '../lib/scoring'
 import type { Configuration } from '../lib/data'
 import { skillReleaseLabel } from '../lib/data'
 import { ChartGuide, costNote, costStarred, Disclosure, Glossed, GuideItem } from './Reading'
@@ -289,10 +289,10 @@ export function Chart({ chosen = [], onPick, onCompare, highlightMinimums, publi
       const setups = [top, ...(alternatives.get(group) ?? [])]
       return sortable ? overviewOrder(setups, point => ({ card: point.summary.card, name: point.summary.configuration.short }), keySort, detection.band, detection.estimator) : setups
     }
-    const sortHeading = (column: 'cost' | 'detection', label: string) => {
+    const sortHeading = (column: 'cost' | 'detection' | 'doubt', label: string) => {
       if (!sortable) return label
       const active = keySort.column === column
-      const ascending = active ? keySort.direction === 'descending' : column === 'cost'
+      const ascending = active ? keySort.direction === 'descending' : overviewFirstDirection[column] === 'ascending'
       const direction = ascending ? 'ascending' : 'descending'
       const Icon = active ? (ascending ? ArrowDown : ArrowUp) : ArrowUpDown
       return <button type="button" className="key-sort" aria-pressed={active}
@@ -314,11 +314,11 @@ export function Chart({ chosen = [], onPick, onCompare, highlightMinimums, publi
         </> : <div>
           <div className="key-links">
             {axes.length === 1 && (axes[0] === 'doubt' || axes[0] === 'refuted')
-              ? <strong>Highlight a {grouping} to connect its setups</strong> : !(costKey && jump && !chosen.length) && lineKey}
-            {costKey && !chosen.length && compare}
-            {jump && <a className="chart-jump" href={costKey ? '#measure-comparison' : '#measure-lead'}>
-              {costKey ? <>{pair === 'doubt' ? 'Reviews affected' : shortAxis[pair]}<ArrowDown size={14} aria-hidden="true" /></> : <>Cost chart<ArrowUp size={14} aria-hidden="true" /></>}
+              ? <strong>Highlight a {grouping} to connect its setups</strong> : lineKey}
+            {jump && <a className="chart-jump" href={costKey ? '#measure-comparison' : '#measure-lead'} aria-label={costKey ? `${pair === 'doubt' ? 'Affected' : lowValueHeads[pair]}, go to the ${lowerFirst(shortAxis[pair])} chart` : undefined}>
+              {costKey ? <>{pair === 'doubt' ? 'Affected' : lowValueHeads[pair]}<ArrowDown size={14} aria-hidden="true" /></> : <>Cost chart<ArrowUp size={14} aria-hidden="true" /></>}
             </a>}
+            {costKey && !chosen.length && compare}
           </div>
           <span>One dot per setup. {rowGuide}</span>
         </div>}
@@ -329,13 +329,13 @@ export function Chart({ chosen = [], onPick, onCompare, highlightMinimums, publi
       <div className="key-heading"><span>{groupLabel}</span>{sharedKey && <span className="key-secondary">{byModel ? 'Method' : 'Model'}</span>}<span>{sortHeading('detection', 'Found')}</span>
         {axes.map(on => <span key={on} title={axisLabels[on]}>{on === 'cost' ? sortHeading('cost', paired ? shortAxis.cost : lowValueHeads.cost)
           : on === 'doubt' && (selectedOnly || costDetails)
-          ? <Popover width={240} position="top-end" withArrow trapFocus returnFocus>
-            <Popover.Target><button type="button" className="affected-info" aria-label="What are affected reviews?">Affected<Info size={14} aria-hidden="true" /></button></Popover.Target>
+          ? <>{sortHeading('doubt', 'Affected')}<Popover width={240} position="top-end" withArrow trapFocus returnFocus>
+            <Popover.Target><button type="button" className="affected-info" aria-label="What are affected reviews?"><Info size={14} aria-hidden="true" /></button></Popover.Target>
             <Popover.Dropdown>{affected} The percentage is out of admitted reviews.
               {costDetails && pair === 'doubt' && comparison && <a className="chart-jump" href="#measure-comparison">See reviews affected chart<ArrowDown size={14} aria-hidden="true" /></a>}
             </Popover.Dropdown>
-          </Popover>
-          : on === 'doubt' ? 'Reviews affected' : paired || (!phoneKey && on === 'refuted') ? shortAxis[on] : lowValueHeads[on]}</span>)}</div>
+          </Popover></>
+          : on === 'doubt' ? sortHeading('doubt', 'Reviews affected') : paired || (!phoneKey && on === 'refuted') ? shortAxis[on] : lowValueHeads[on]}</span>)}</div>
       {rows.map(([group, top]) => {
         if (selectedOnly && group !== pinned) return null
         const { configuration } = top.summary

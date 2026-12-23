@@ -233,6 +233,7 @@ export function Dashboard({ dataset: recorded, page, search, onSearch, now = new
       </div>
     </Container></header>
     <Container size="xl" component="main" className="main-content">
+      {search.inspect && !inspection && <p className="inline-notice" role="status">This link’s review evidence isn’t in these results. <button type="button" className="text-button" onClick={() => inspect()(null)}>Dismiss</button></p>}
       {lastPush && <p className="edition-cutoff">These reviews used the information available at the last push. The same PRs had different context in the main benchmark, so we report these results separately. <Link to="/" search={clearedSearch}>Back to the main scorecard</Link></p>}
       {page === 'scorecard' && <>
         <div className="edition-bar">
