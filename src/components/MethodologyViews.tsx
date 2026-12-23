@@ -3,7 +3,7 @@ import type { ReactNode } from 'react'
 import { ArrowLeftRight, ArrowUp, ChartNoAxesCombined, ChevronDown, ChevronRight, CircleCheck, ScanSearch, TableProperties } from 'lucide-react'
 import { Combobox, Group, Menu, Paper, Select, Stack, Switch, Table, Tabs, Text, Title, VisuallyHidden, useCombobox } from '@mantine/core'
 import type { Configuration, Dataset } from '../lib/data'
-import { bandLabels, compact, conditionDifferences, detectionLabel, foundLabels, duration, estimatorLabels, lowerFirst, measured, percent, perReview, points, reading, scaled, share } from '../lib/metrics'
+import { bandLabels, compact, conditionDifferences, detectionLabel, foundLabels, duration, estimatorLabels, lowerFirst, measured, minimum, percent, perReview, points, reading, scaled, share } from '../lib/metrics'
 import type { DetectionView, Reading } from '../lib/metrics'
 import { bands, candidates as pendingFamilies, conditionalMetrics, estimators, matched, orderingConflicts, overviewOrder, pairwise, pendingCandidates, preExistingLabels, recommend, referenceCoverage } from '../lib/scoring'
 import type { ConditionalMetric, Estimator, Pairwise, PreExistingLabel, Scorecard, Selection } from '../lib/scoring'
@@ -27,7 +27,7 @@ const matchedLabels: Record<ConditionalMetric, string> = {
 
 function harm(card: Scorecard): Reading {
   const { harm: bound, safe, unsafe } = card.remedies
-  if (bound.kind === 'lower-bound') return { text: `≥ ${bound.perAdmittedReview.toFixed(2)}`, reason: null }
+  if (bound.kind === 'lower-bound') return { text: minimum(bound.perAdmittedReview.toFixed(2)), reason: null }
   return { text: 'Unavailable', reason: bound.kind === 'observed' ? `${unsafe} unsafe among ${safe + unsafe} assessed remedies so far. ${bound.reason}` : bound.reason }
 }
 
@@ -69,7 +69,7 @@ export function MethodologyViews({ fullTable, dataset, configurations, cards, se
     .filter((sample, index, all) => all.findIndex(other => JSON.stringify(other) === JSON.stringify(sample)) === index)
   const choices = rows.map(row => {
     const cost = row.card.cost.perTrial
-    return { configuration: row.configuration, found: share(row.card.detection[band][estimator]).text, minimum: cost.kind === 'atLeast',
+    return { configuration: row.configuration, found: share(row.card.detection[band][estimator]).text, bounded: cost.kind === 'atLeast',
       cost: cost.kind === 'unavailable' ? 'No cost' : costText(row.configuration, configurations)(cost.value) }
   })
   const pair = comparisonPair(rows, compareA, compareB)
@@ -327,7 +327,7 @@ export function MethodologyViews({ fullTable, dataset, configurations, cards, se
                   const cost = side.card.cost.perTrial
                   const price = costText(side.configuration, compared)
                   return <Table.Td key={index}>{cost.kind === 'atLeast'
-                    ? <span className="bounded" title={cost.reason}>Min {price(cost.value)}</span>
+                    ? <span className="bounded" title={cost.reason}><span className="minimum">{minimum('')}</span>{price(cost.value)}</span>
                     : <Value cell={reading(cost, price)} />}</Table.Td>
                 })}
               </Table.Tr>
@@ -391,7 +391,7 @@ export function MethodologyViews({ fullTable, dataset, configurations, cards, se
 const NoValue = () => <span className="no-value"><span aria-hidden="true">–</span><VisuallyHidden>No setup chosen</VisuallyHidden></span>
 
 function SetupPicker({ side, current, other, options, onSelect }: {
-  side: 'A' | 'B'; current?: Configuration; other?: string; options: { configuration: Configuration; found: string; cost: string; minimum: boolean }[]; onSelect: (id: string) => void
+  side: 'A' | 'B'; current?: Configuration; other?: string; options: { configuration: Configuration; found: string; cost: string; bounded: boolean }[]; onSelect: (id: string) => void
 }) {
   const grouping = useContext(SeriesGrouping)
   const [search, setSearch] = useState('')
@@ -436,14 +436,14 @@ function SetupPicker({ side, current, other, options, onSelect }: {
         <p className="option-columns" aria-hidden="true"><span>Found</span><span>Cost</span></p>
         <Combobox.Options aria-label={`Setup ${side}`}>
           {matches.length ? groups.map(({ name, setups }) => <Combobox.Group key={name} label={name}>
-            {setups.map(({ configuration, found, cost, minimum }) => {
+            {setups.map(({ configuration, found, cost, bounded }) => {
               const { method, model, effort } = setupParts(configuration)
               const taken = configuration.id === other
               return <Combobox.Option key={configuration.id} value={configuration.id} active={configuration.id === current?.id} disabled={taken}>
                 <Mark configuration={configuration} color={seriesColor(configuration, grouping)} />
                 <span className="option-name"><VisuallyHidden>{name} </VisuallyHidden>{[grouping === 'model' ? method : model, effort].filter(Boolean).join(' · ')}</span>
                 {taken ? <small>Already {side === 'A' ? 'B' : 'A'}</small> : <span className="option-found">{found}<VisuallyHidden> found</VisuallyHidden></span>}
-                {!taken && <span className="option-cost">{minimum && <small>Min </small>}{cost}<VisuallyHidden> per trial</VisuallyHidden></span>}
+                {!taken && <span className="option-cost">{bounded && <small>{minimum('')}</small>}{cost}<VisuallyHidden> per trial</VisuallyHidden></span>}
               </Combobox.Option>
             })}
           </Combobox.Group>) : <Combobox.Empty>No matching setup</Combobox.Empty>}

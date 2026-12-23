@@ -5,7 +5,7 @@ import { useElementSize } from '@mantine/hooks'
 import { ArrowDown, ArrowLeftRight, ArrowUp, ArrowUpDown, ArrowUpLeft, ChevronDown, ChevronRight, Info, Search, X } from 'lucide-react'
 import { groupPaths, joinedLabel, nearbyMarks, spacedTicks, logScale, overlaps, paretoFrontier, placeLabels, position, plotTip, sqrtScale, ticks, tipPlace } from '../lib/chart'
 import type { Scale } from '../lib/chart'
-import { compact, detectionLabel, duration, lowerFirst, money, percent, reasonCounts, share } from '../lib/metrics'
+import { compact, detectionLabel, duration, isMinimum, lowerFirst, minimum, money, percent, reasonCounts, share } from '../lib/metrics'
 import type { Axis, DetectionView, Summary } from '../lib/metrics'
 import { overviewOrder, type OverviewSort } from '../lib/scoring'
 import type { Configuration } from '../lib/data'
@@ -76,11 +76,12 @@ export const setupLabel = (configuration: Configuration) => Object.values(setupP
 const metricOf = (summary: Summary, axis: Axis) => axis === 'time' ? summary.time ? summary.time.median / 60 : null : summary[axis]
 const boundedOn = (summary: Summary, axis: Axis) => (axis === 'cost' || axis === 'tokens') && summary.card[axis].perTrial.kind === 'atLeast'
 
-const stripValue = (text: string) => text === 'Unavailable' ? 'strip-value missing' : text.startsWith('≥') ? 'strip-value lower-bound' : 'strip-value'
+const stripValue = (text: string) => text === 'Unavailable' ? 'strip-value missing' : isMinimum(text) ? 'strip-value lower-bound' : 'strip-value'
 
 function formatMetric(axis: Axis, value: number | null, starred: boolean, bounded = false) {
   if (value === null) return 'Unavailable'
-  const text = `${bounded ? '≥ ' : ''}${axis === 'cost' ? money(value) : axis === 'tokens' ? compact(value) : axis === 'time' ? duration(value * 60) : axis === 'doubt' ? percent(value) : value.toFixed(2)}`
+  const plain = axis === 'cost' ? money(value) : axis === 'tokens' ? compact(value) : axis === 'time' ? duration(value * 60) : axis === 'doubt' ? percent(value) : value.toFixed(2)
+  const text = bounded ? minimum(plain) : plain
   return axis === 'cost' && starred ? `${text}*` : text
 }
 
@@ -266,12 +267,12 @@ export function Chart({ chosen = [], onPick, onCompare, highlightMinimums, publi
     const valuesFor = (point: Point) => axes.map(on => {
       const metric = metricOf(point.summary, on)
       const reason = metric === null ? point.summary.reasons[on] ?? undefined : undefined
-      return { on, reason, minimum: metric !== null && boundedOn(point.summary, on), text: formatMetric(on, metric, point.starred) }
+      return { on, reason, bounded: metric !== null && boundedOn(point.summary, on), text: formatMetric(on, metric, point.starred) }
     })
-    const valuesLabel = (point: Point) => valuesFor(point).map(({ on, text, reason, minimum }) => `${axisLabels[on]} ${minimum ? 'at least ' : ''}${text}${reason ? ' ' + reason : ''}`).join(', ')
+    const valuesLabel = (point: Point) => valuesFor(point).map(({ on, text, reason, bounded }) => `${axisLabels[on]} ${bounded ? 'at least ' : ''}${text}${reason ? ' ' + reason : ''}`).join(', ')
     const cells = (point: Point) => <>
       <b><Score summary={point.summary} /></b>
-      {valuesFor(point).map(({ on, text, reason, minimum }) => <span key={on} className="key-value" title={reason}>{minimum && <span className="minimum">Min </span>}{text}</span>)}
+      {valuesFor(point).map(({ on, text, reason, bounded }) => <span key={on} className="key-value" title={reason}>{bounded && <span className="minimum">{minimum('')}</span>}{text}</span>)}
     </>
     const groupLabel = <>{groupCount}{total && ` of ${total}`} {grouping}{(total ?? groupCount) !== 1 && 's'}{tops.size > groupCount ? ` · ${tops.size} editions` : ' plotted'}</>
     const rowGuide = `Each row shows the highest detection rate for that ${grouping}.`
@@ -409,7 +410,7 @@ export function Chart({ chosen = [], onPick, onCompare, highlightMinimums, publi
     {phoneKey && view === 'tradeoff' && chosen.length > 0 && <div className="compare-bar compare-tray">{choices}{compare}</div>}
     {hoveredPoint && hovered && <Tooltip pinned={!!pinned && !highlightMinimums} point={hoveredPoint} measure={view === 'tradeoff' ? 'Found' : measure} axes={view === 'tradeoff' ? shownAxes : [axis]} element={hovered.element} />}
     {view === 'tradeoff' && tops.size > 0 && <Disclosure title={minimumOnly ? 'Compare detection and recorded costs' : 'Compare top and lowest-cost setups'}><div className={lowsAreTops ? 'method-strip lows-are-tops' : 'method-strip'}>
-      {minimumOnly && <p className="strip-note">A minimum marked ≥ may cost more than another setup in the same group.</p>}
+      {minimumOnly && <p className="strip-note">A cost marked Min is the minimum known. The actual cost may be higher than another setup’s in the same group.</p>}
       <p className="dots-key-item"><span className="dots-key" aria-hidden="true"><span /><span /><span /></span>Found by each {other} · large dot marks the top setup</p>
       <div className="strip-row strip-head"><span>{byModel ? 'Model' : 'Review method'}</span><span>Top setup (most found)</span>
         <span className="strip-found"><span className="strip-scale" aria-label={`Found by each ${other}`}>{[0, 50, 100].map(tick => <span key={tick}>{tick}%</span>)}</span>Found</span>{shownAxes.map(on => <span key={on}><Glossed text={shortAxis[on]} /></span>)}<span className="strip-low strip-low-head"><span className="strip-low-title">{lowest} for this {grouping}</span>
@@ -434,7 +435,7 @@ export function Chart({ chosen = [], onPick, onCompare, highlightMinimums, publi
       <li><span className="whisker-key" aria-hidden="true" />Range with any one PR left out</li>
       {frontier.size > 0 && <li><span className="frontier-tag">{frontierWords[axis]}</span>No other setup finds more at a lower {lowerFirst(axisLabels[axis])}</li>}
       {undecided.size > 0 && <li><span className="frontier-tag unknown">{frontierWords[axis]}</span>Its {lowerFirst(axisLabels[axis])} is a lower bound that no other setup beats</li>}
-      {bounded && <li>≥ means actual {axis === 'cost' ? 'cost' : 'token use'} may be higher.</li>}
+      {bounded && <li>Min means actual {axis === 'cost' ? 'cost' : 'token use'} may be higher.</li>}
     </ul>}
     {points.length > 0 && <ChartGuide title={guide ? 'How to read these charts' : undefined}><div className="plot-caption">
       {view === 'setups' && <span><span className="whisker-key" aria-hidden="true" />Rows are ordered by {lowerFirst(measure)}. The whisker spans this average with any one whole PR left out: sensitivity to these PRs, not a confidence interval.</span>}
@@ -443,7 +444,7 @@ export function Chart({ chosen = [], onPick, onCompare, highlightMinimums, publi
       {view === 'tradeoff' && <GuideItem label="Lines">Lines connect tested {other}s for the same {grouping}. Values between dots were not tested.{(pair === 'refuted' || pair === 'doubt') && ' The claims chart draws lines only on highlight. The shaded band spreads out setups with a value of zero.'}{!byModel && summaries.some(summary => summary.configuration.experimental) && ' A dashed line joins a skill experiment.'}</GuideItem>}
       {(view === 'tradeoff' || axis === 'doubt') && <GuideItem label="Unproven">An unproven claim is not shown to be false.</GuideItem>}
       {withheld.length > 0 && <span>Not plotted, {lowerFirst(measure)} unavailable: {withheld.map(row => `${row.reason} (${setups(row.count)})`).join(' ')}</span>}
-      {bounded && <GuideItem label="Lower bounds">Where only part of the usage was recorded, the chart plots the minimum known value. {view === 'setups' ? 'The numbers show ≥. These setups are left out of the frontier.' : 'The key marks these values with Min. When some costs are exact, “Show minimums” highlights the minimum prices.'}</GuideItem>}
+      {bounded && <GuideItem label="Lower bounds">Where only part of the usage was recorded, the chart plots the minimum known value. {view === 'setups' ? 'The numbers show Min. These setups are left out of the frontier.' : 'The key marks these values with Min. When some costs are exact, “Show minimums” highlights the minimum prices.'}</GuideItem>}
       {view === 'tradeoff' && unplotted.map(point => <span key={point.summary.configuration.id}>{setupLabel(point.summary.configuration)} · {percent(point.summary.detection)} found</span>)}
       {unplotted.length > 0 && <span>No {lowerFirst(axisLabels[axis])} for {unplotted.map(point => `${setupLabel(point.summary.configuration)} (${point.summary.reasons[axis]})`).join('; ')}.</span>}
       {(axis === 'refuted' || (view === 'tradeoff' && pair === 'refuted')) && <span>Refuted claims are compared on the {matching.included} of {matching.included + matching.excluded} selected PRs where every selected setup has admitted, assessed reviews, with PRs weighted equally. A setup that admitted only some trials of a matched PR is measured on the reviews it delivered; the tooltip gives its admitted trials.</span>}

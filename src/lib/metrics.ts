@@ -19,9 +19,13 @@ export const points = (measure: Measure): number | null => scaled(measured(measu
 const reasonOf = (measure: Bounded<unknown>) => measure.kind === 'available' ? null
   : measure.kind === 'atLeast' ? `Only a lower bound is known. ${measure.reason}` : measure.reason
 
+/** Marks a value whose usage was only partly recorded. */
+export const minimum = (text: string) => `Min ${text}`
+export const isMinimum = (text: string) => text.startsWith(minimum(''))
+
 export const reading = <T>(measure: Bounded<T>, format: (value: T) => string): Reading =>
   measure.kind === 'available' ? { text: format(measure.value), reason: null }
-    : measure.kind === 'atLeast' ? { text: `≥ ${format(measure.value)}`, reason: measure.reason } : { text: 'Unavailable', reason: measure.reason }
+    : measure.kind === 'atLeast' ? { text: minimum(format(measure.value)), reason: measure.reason } : { text: 'Unavailable', reason: measure.reason }
 
 export function reasonCounts(reasons: (string | null)[]) {
   const counts = new Map<string, number>()

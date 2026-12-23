@@ -5,7 +5,7 @@ import { ChevronRight } from 'lucide-react'
 import ReactMarkdown from 'react-markdown'
 import type { Components } from 'react-markdown'
 import remarkGfm from 'remark-gfm'
-import { money, peerLabel, reasonCounts } from '../lib/metrics'
+import { isMinimum, minimum, money, peerLabel, reasonCounts } from '../lib/metrics'
 import type { Configuration, Task } from '../lib/data'
 import type { Reading } from '../lib/metrics'
 
@@ -39,7 +39,7 @@ export const costNote = (shown: Configuration[]) => !shown.some(listPriced) ? nu
   : shown.every(listPriced) ? `Every cost is ${listPriceMeaning}.` : `* ${listPriceMeaning.replace(/^./, letter => letter.toUpperCase())}.`
 export const costScaleNote = (shown: Configuration[]) => shown.length && shown.every(listPriced) ? 'list prices, log scale' : 'log scale'
 
-const lowerBound = (cell: Cell) => typeof cell !== 'string' && cell.text.startsWith('≥ ')
+const lowerBound = (cell: Cell) => typeof cell !== 'string' && isMinimum(cell.text)
 
 // A lower bound already says what it is; its reason stays on the value instead of adding a numbered note.
 export const notesFor = (cells: Cell[]): Note[] => {
@@ -63,7 +63,7 @@ export function Value({ cell, notes = [] }: { cell: Cell; notes?: Note[] }) {
   const index = notes.findIndex(item => item.reason === note || item.covers?.includes(note))
   if (index < 0 && !cell.reason && !lowerBound(cell))
     return <Tooltip multiline w={300} withArrow label={note}><span className="annotated" tabIndex={0}>{cell.text}</span></Tooltip>
-  return <span className={lowerBound(cell) ? 'bounded' : cell.reason ? 'unavailable' : undefined} title={note}>{cell.text}{index >= 0 && <sup aria-hidden="true">{index + 1}</sup>}<VisuallyHidden>: {note}</VisuallyHidden></span>
+  return <span className={lowerBound(cell) ? 'bounded' : cell.reason ? 'unavailable' : undefined} title={note}>{lowerBound(cell) ? <><span className="minimum">{minimum('')}</span>{cell.text.slice(minimum('').length)}</> : cell.text}{index >= 0 && <sup aria-hidden="true">{index + 1}</sup>}<VisuallyHidden>: {note}</VisuallyHidden></span>
 }
 
 export function Notes({ notes }: { notes: Note[] }) {
@@ -93,7 +93,7 @@ export const glossary: { term: string; definition: string; match?: RegExp }[] = 
   { term: 'Problems or PRs weighted equally', definition: 'Each reference problem counts the same, or each PR counts the same however many problems it has.', match: /weighted equally|per problem|per PR\b/i },
   { term: 'Matched PRs', definition: 'The selected PRs on which every selected setup has admitted, assessed reviews, so each setup is measured on the same PRs.', match: /matched PRs?/i },
   { term: 'Cross-model peer', definition: 'A second review by a model from another provider, which some skills can run. Off: the run used a single provider, so the skill ran without it.', match: /cross-model peer|peer off/i },
-  { term: '≥ value', definition: 'A lower bound. Usage was only partly recorded, so the true value is at least this.' },
+  { term: 'Min', definition: 'The minimum known value. Usage was only partly recorded, so the actual value may be higher.' },
 ]
 
 const definition = (entry: (typeof glossary)[number]) => <span className="term-tip"><b>{entry.term}</b> {entry.definition}</span>
@@ -195,7 +195,7 @@ export function DataTable<Row>({ label, rows, columns, rowKey, minWidth, empty =
   const column = (position: number) => cells.map(row => row[position] ?? '')
   // Columns that hold the same value for every setup say more as one line than as a repeated column.
   const constant = columns.map((_, position) => foldShared && position > 0 && rows.length >= 5 && column(position).every(cell => sameCell(cell, cells[0]?.[position] ?? '')))
-  const numeric = columns.map((_, position) => position > 0 && column(position).every(cell => /^(≥ |At least )?[$\d.,/ %KM*+-]+$|^[\d.]+% to [\d.]+%$|^[\d.]+\s(s|min)(\sto\s[\d.]+\s(s|min))?$|^Unavailable$|^None$/.test(text(cell))))
+  const numeric = columns.map((_, position) => position > 0 && column(position).every(cell => /^(Min )?[$\d.,/ %KM*+-]+$|^[\d.]+% to [\d.]+%$|^[\d.]+\s(s|min)(\sto\s[\d.]+\s(s|min))?$|^Unavailable$|^None$/.test(text(cell))))
   const shown = columns.flatMap((item, position) => constant[position] ? [] : [{ item, position }])
   const shared = columns.flatMap((item, position) => constant[position] ? [{ item, cell: cells[0]?.[position] ?? '' }] : [])
   const barred = shown.find(({ position }) => position > 0 && cells.some(row => { const cell = row[position]; return typeof cell === 'object' && cell.fraction !== undefined }))?.position
