@@ -748,6 +748,8 @@ function Scatter({ emphasis, pick, letters, paired, onClearGroup, grouping, poin
       })}
       {labels.map(({ id, box }) => <rect key={`backing-${id}`} x={box.left} y={box.top} width={box.right - box.left} height={box.bottom - box.top}
         fill="var(--panel)" pointerEvents="none" />)}
+      {zeroBand > 0 && labels.filter(({ box }) => box.left < plot.left + zeroBand && box.right > plot.left).map(({ id, box }) => { const left = Math.max(box.left, plot.left)
+        return <rect key={`band-${id}`} x={left} y={box.top} width={Math.min(box.right, plot.left + zeroBand) - left} height={box.bottom - box.top} fill="var(--brand-tint)" pointerEvents="none" /> })}
       {ordered.filter(point => point !== markedPoint && !spotlight && groupOf(point) === active).map(point => <circle key={point.summary.configuration.id} cx={sx(point)} cy={py(point.y)} r={8} className="mark-ring peer-ring" />)}
       {ordered.filter(point => letter(point) && point !== markedPoint).map(point =>
         <circle key={point.summary.configuration.id} cx={sx(point)} cy={py(point.y)} r={8} className="mark-ring" style={{ stroke: color(point) }} />)}
