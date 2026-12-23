@@ -101,16 +101,20 @@ describe('scorecard page on the fixture', () => {
     expect(gap('selective', 'steady')).toContain('−100.0 points')
   })
 
-  test('preserves the pair in a shared comparison and replaces unavailable or duplicate setups', () => {
-    const setupNames = (compareA: string, compareB: string) => {
-      const html = markup(fixture, 'scorecard', { dimension: 'comparison', setups: 'steady,risky', compareA, compareB })
-      return text(html.split('aria-label="Setup comparison"')[1]?.split('</thead>')[0] ?? '')
+  test('a shared comparison keeps its pair and never shows a gap for a setup the link did not name', () => {
+    const shared = (compareA?: string, compareB?: string) => text(markup(fixture, 'scorecard', { dimension: 'comparison', setups: 'steady,risky', compareA, compareB })
+      .split('class="pair-details')[1] ?? '')
+    expect(shared()).toContain('Detection gap')
+    expect(shared('steady', 'risky')).toContain('Detection gap')
+    expect(shared('steady', 'risky')).not.toBe(shared('risky', 'steady'))
+    for (const [a, b, notice] of [['steady', 'gone', 'setup B isn’t in these results'], ['gone', 'risky', 'setup A isn’t in these results'],
+      ['steady', 'waiting', 'Filters hide setup B'], ['risky', 'risky', 'Choose setup B'], ['steady', undefined, 'Choose setup B']] as const) {
+      const page = shared(a, b)
+      expect(page).toContain(notice)
+      expect(page).toContain('Choose a setup')
+      expect(page).not.toContain('Detection gap')
+      expect(page).not.toContain('Swap A/B')
     }
-    const first = setupNames('steady', 'risky')
-    const second = setupNames('risky', 'steady')
-    expect(first).not.toBe(second)
-    expect(setupNames('risky', 'risky')).toBe(second)
-    expect(setupNames('steady', 'waiting')).toBe(first)
   })
 
   test('shows both averages for every band, serious-caught rates and repeated serious misses without a blended score', () => {
@@ -374,6 +378,9 @@ describe('overview', () => {
     const keys = stacked.match(/<aside class="method-key".*?<\/aside>/g) ?? []
     expect(keys).toHaveLength(2)
     expect(text(keys[0]!)).toContain('Found Cost Affected')
+    expect(keys[0]).toContain('aria-label="Found, sort ascending"')
+    expect(keys[0]).toContain('aria-label="Cost, sort ascending"')
+    expect(keys[1]).not.toContain('class="key-sort"')
     expect(keys[0]).toContain('aria-label="What are affected reviews?"')
     expect(keys[0]).toContain('aria-label="Compare A/B"')
     expect(keys[0]?.match(/from comparison"/g)).toHaveLength(2)
@@ -394,7 +401,7 @@ describe('overview', () => {
     const main = markup(fixture, 'scorecard')
     expect(main).toContain('checked="" value="model"')
     expect(main).toContain('aria-label="Lines connect methods tested with the same model"')
-    expect(text(main)).toContain('Each row shows the highest detection rate for that model.')
+    expect(text(main)).toContain('Values are for each model’s highest-detection setup.')
     expect(text(main)).toContain('Affected reviews contain a refuted or unproven claim.')
     expect(text(main)).toMatch(/Models · (\d+) plotted .*?\1 of 4 models plotted/)
     expect(text(main)).not.toContain('By setup')
@@ -418,7 +425,7 @@ describe('overview', () => {
     expect(text(methods)).toContain('Find method Values')
     expect(text(methods)).toContain('Press Escape to clear the group.')
     expect(text(methods)).toContain('2 methods plotted')
-    expect(text(methods)).toContain('Each row shows the highest detection rate for that method.')
+    expect(text(methods)).toContain('Values are for each method’s highest-detection setup.')
     expect(text(methods)).toContain('Lines connect tested models for the same method')
     for (const rendered of [main, methods]) {
       expect(rendered).toContain('Cost vs Serious problems found')

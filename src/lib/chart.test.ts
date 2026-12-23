@@ -103,6 +103,9 @@ describe('tooltip placement', () => {
     expect(tipPlace(rect(0, 0, 800, 600), rect(400, 100, 10, 10), 160, 170).below).toBe(true)
     expect(tipPlace(rect(0, -500, 800, 900), rect(400, 60, 10, 10), 160, 170).below).toBe(true)
     expect(tipPlace(rect(0, 500, 800, 400), rect(400, 760, 10, 10), 160, 300, 900).below).toBe(false)
+    const shortScreen = (height: number) => tipPlace(rect(0, 200, 320, 900), rect(230, 410, 10, 10), 160, 320, 640, 200, height).below
+    expect(shortScreen(150)).toBe(true)
+    expect(shortScreen(230)).toBe(false)
   })
   const shell = rect(0, 0, 960, 600)
   const size = { width: 320, height: 210 }

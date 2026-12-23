@@ -2,11 +2,12 @@ import { createContext, Fragment, useContext, useId, useLayoutEffect, useRef, us
 import type { CSSProperties, DOMAttributes, FocusEvent, MouseEvent, ReactNode } from 'react'
 import { Button, Menu, Modal, Popover } from '@mantine/core'
 import { useElementSize } from '@mantine/hooks'
-import { ArrowDown, ArrowLeftRight, ArrowUp, ArrowUpLeft, ChevronDown, ChevronRight, Info, X } from 'lucide-react'
+import { ArrowDown, ArrowLeftRight, ArrowUp, ArrowUpDown, ArrowUpLeft, ChevronDown, ChevronRight, Info, Search, X } from 'lucide-react'
 import { groupPaths, joinedLabel, nearbyMarks, spacedTicks, logScale, overlaps, paretoFrontier, placeLabels, position, plotTip, sqrtScale, ticks, tipPlace } from '../lib/chart'
 import type { Scale } from '../lib/chart'
 import { compact, detectionLabel, duration, lowerFirst, money, percent, reasonCounts, share } from '../lib/metrics'
 import type { Axis, DetectionView, Summary } from '../lib/metrics'
+import { overviewOrder, type OverviewSort } from '../lib/scoring'
 import type { Configuration } from '../lib/data'
 import { skillReleaseLabel } from '../lib/data'
 import { ChartGuide, costNote, costStarred, Disclosure, Glossed, GuideItem } from './Reading'
@@ -113,6 +114,8 @@ export function Chart({ chosen = [], onPick, onCompare, highlightMinimums, publi
 }) {
   const measure = detectionLabel(detection)
   const keyRef = useRef<HTMLElement>(null)
+  const menuRef = useRef<HTMLButtonElement>(null)
+  const [keySort, setKeySort] = useState<OverviewSort>({ column: 'detection', direction: 'descending' })
   const [inlineKey, setInlineKey] = useState<'all' | 'selected' | null>(null)
   const byModel = grouping === 'model'
   const other = byModel ? 'method' : 'model'
@@ -207,31 +210,45 @@ export function Chart({ chosen = [], onPick, onCompare, highlightMinimums, publi
   const canCompare = onCompare && summaries.length > 1
   const nextPick = chosen.length === 0 ? 'Pick A' : 'Pick B'
   const removePick = (id: string) => onPick?.(chosen.filter(setup => setup.id !== id).map(setup => setup.id))
-  const compare = canCompare && <button type="button" className="text-button chart-compare" aria-label={chosen.length === 2 ? 'Compare A/B' : 'Compare setups'}
-    disabled={chosen.length === 1} onClick={() => {
-      if (chosen.length === 2) {
-        onCompare(chosen[0]!.id, chosen[1]!.id)
+  const compareLabel = ['Compare setups', 'Find setup B', 'Compare A/B'][chosen.length]
+  const CompareIcon = chosen.length === 1 ? Search : ArrowLeftRight
+  const compare = canCompare && <button type="button" className="text-button chart-compare" aria-label={compareLabel}
+    onClick={() => {
+      if (chosen.length) {
+        onCompare(chosen[0]!.id, chosen[1]?.id)
         onPick?.([])
       } else onCompare(pinnedSetup?.id, pinned ? alternatives.get(pinned)?.[0]?.summary.configuration.id : undefined)
     }}>
-    <ArrowLeftRight size={14} aria-hidden="true" />{chosen.length === 2 ? 'Compare A/B' : phoneKey ? 'Compare' : 'Compare setups'}
+    <CompareIcon size={14} aria-hidden="true" />{phoneKey ? ['Compare', 'Find B', 'Compare A/B'][chosen.length] : compareLabel}
   </button>
   const menuLabel = pinned ? `Pick B from another ${grouping}` : `Find ${grouping}`
-  const groupMenu = phoneKey && <Menu position="top-start" width={248} returnFocus>
-    <Menu.Target><button type="button" className="find-group" aria-label={menuLabel}>
+  const groupMenu = phoneKey && <Menu position="top-start" width="min(358px, 100vw - 24px)" returnFocus={false} middlewares={{ flip: true, shift: true, size: { padding: 12, apply: ({ availableHeight, elements }) => {
+    elements.floating.style.maxHeight = `${Math.min(availableHeight, 500)}px`
+  } } }} onClose={() => menuRef.current?.focus({ preventScroll: true })}>
+    <Menu.Target><button ref={menuRef} type="button" className="find-group" aria-label={menuLabel}>
       {!pinned && lineKey}{menuLabel}<ChevronDown size={14} aria-hidden="true" />
     </button></Menu.Target>
     <Menu.Dropdown className="group-list">
+      <Menu.Label>Most found per {grouping} · cost per trial</Menu.Label>
       {[...tops].filter(([group]) => group !== pinned).sort(([, a], [, b]) => groupName(a.summary.configuration).localeCompare(groupName(b.summary.configuration), 'en', { ignorePunctuation: true, numeric: true })).map(([group, top]) => {
         const { configuration } = top.summary
-        return <Menu.Item key={group} leftSection={<Mark configuration={configuration} color={seriesColor(configuration, grouping)} />}
+        const price = formatMetric('cost', top.x, top.starred)
+        return <Menu.Item key={group} aria-label={groupName(configuration)}
+          aria-description={`${percent(top.y)} found, ${top.bounded ? 'at least ' : ''}${price} per trial with ${setupParts(configuration)[other]}`}
+          leftSection={<Mark configuration={configuration} color={seriesColor(configuration, grouping)} />}
           onClick={() => {
             setPinnedGroup(group)
             setInlineKey('selected')
-            const heading = document.getElementById('measure-lead')
-            heading?.focus({ preventScroll: true })
-            heading?.scrollIntoView({ block: 'start' })
-          }}>{groupName(configuration)}</Menu.Item>
+            requestAnimationFrame(() => {
+              document.getElementById('measure-lead')?.scrollIntoView({ block: 'start' })
+              keyRef.current?.focus({ preventScroll: true })
+              keyRef.current?.querySelector('.key-entry')?.scrollIntoView({ block: 'nearest' })
+            })
+          }}>
+          <span className="group-option"><span>{groupName(configuration)}</span><b>{percent(top.y)}</b>
+            <span>{top.bounded && <small>Min </small>}{price}</span>
+          </span>
+        </Menu.Item>
       })}
     </Menu.Dropdown>
   </Menu>
@@ -262,6 +279,20 @@ export function Chart({ chosen = [], onPick, onCompare, highlightMinimums, publi
     const affected = 'Affected reviews contain a refuted or unproven claim.'
     const costKey = axes.includes('cost')
     const costDetails = costKey && !sharedKey
+    const sortable = costKey && !selectedOnly && tops.size > 1
+    const rows = sortable ? overviewOrder([...tops], ([, point]) => ({
+      card: point.summary.card, name: groupName(point.summary.configuration),
+    }), keySort, detection.band, detection.estimator) : [...tops]
+    const sortHeading = (column: 'cost' | 'detection', label: string) => {
+      if (!sortable) return label
+      const active = keySort.column === column
+      const ascending = active ? keySort.direction === 'descending' : column === 'cost'
+      const direction = ascending ? 'ascending' : 'descending'
+      const Icon = active ? (ascending ? ArrowDown : ArrowUp) : ArrowUpDown
+      return <button type="button" className="key-sort" aria-pressed={active}
+        aria-label={`${label}, sort ${direction}`} aria-description={active ? `Sorted ${keySort.direction}` : undefined}
+        onClick={() => setKeySort({ column, direction })}>{label}<Icon size={13} aria-hidden="true" /></button>
+    }
     const jump = pinned && !sharedKey && !!comparison
     return <aside ref={sharedKey ? keyRef : undefined} tabIndex={sharedKey ? -1 : undefined} className="method-key" data-group={grouping} data-shared={sharedKey || undefined}
       data-cost-details={costDetails || undefined} data-selection={selectedOnly || undefined} aria-label={selectedOnly ? `Setups for ${pinnedName}` : `Most problems found by ${grouping}, ${axes.map(on => shortAxis[on]).join(' and ')}`}>
@@ -270,15 +301,15 @@ export function Chart({ chosen = [], onPick, onCompare, highlightMinimums, publi
           <a href="#measure-lead" aria-label="Back to cost chart">Cost chart<ArrowUp size={14} aria-hidden="true" /></a>
           <details className="key-help">
             <summary>How to read values<Info size={14} aria-hidden="true" /></summary>
-            One dot per setup. {rowGuide} Select a {grouping} to see its setups.
+            One dot per setup. Select a {grouping} to see its setups.
             {pair === 'doubt' && <> {affected}</>}
             {boundNote}
           </details>
         </> : <div>
           <div className="key-links">
             {axes.length === 1 && (axes[0] === 'doubt' || axes[0] === 'refuted')
-              ? <strong>Highlight a {grouping} to connect its setups</strong> : !(costKey && jump) && lineKey}
-            {costKey && compare}
+              ? <strong>Highlight a {grouping} to connect its setups</strong> : !(costKey && jump && !chosen.length) && lineKey}
+            {costKey && !chosen.length && compare}
             {jump && <a className="chart-jump" href={costKey ? '#measure-comparison' : '#measure-lead'}>
               {costKey ? <>{pair === 'doubt' ? 'Reviews affected' : shortAxis[pair]}<ArrowDown size={14} aria-hidden="true" /></> : <>Cost chart<ArrowUp size={14} aria-hidden="true" /></>}
             </a>}
@@ -286,10 +317,12 @@ export function Chart({ chosen = [], onPick, onCompare, highlightMinimums, publi
           <span>One dot per setup. {rowGuide}</span>
         </div>}
       </div>}
-      {costKey && !phoneKey && choices}
+      {phoneKey && !selectedOnly && <p className="key-scope">Values are for each {grouping}’s highest-detection setup.</p>}
+      {costKey && !phoneKey && chosen.length > 0 && <div className="compare-bar">{choices}{compare}</div>}
       {paired && boundNote}
-      <div className="key-heading"><span>{groupLabel}</span>{sharedKey && <span className="key-secondary">{byModel ? 'Method' : 'Model'}</span>}<span>Found</span>
-        {axes.map(on => <span key={on} title={axisLabels[on]}>{on === 'doubt' && (selectedOnly || costDetails)
+      <div className="key-heading"><span>{groupLabel}</span>{sharedKey && <span className="key-secondary">{byModel ? 'Method' : 'Model'}</span>}<span>{sortHeading('detection', 'Found')}</span>
+        {axes.map(on => <span key={on} title={axisLabels[on]}>{on === 'cost' ? sortHeading('cost', paired ? shortAxis.cost : lowValueHeads.cost)
+          : on === 'doubt' && (selectedOnly || costDetails)
           ? <Popover width={240} position="top-end" withArrow trapFocus returnFocus>
             <Popover.Target><button type="button" className="affected-info" aria-label="What are affected reviews?">Affected<Info size={14} aria-hidden="true" /></button></Popover.Target>
             <Popover.Dropdown>{affected} The percentage is out of admitted reviews.
@@ -297,7 +330,7 @@ export function Chart({ chosen = [], onPick, onCompare, highlightMinimums, publi
             </Popover.Dropdown>
           </Popover>
           : on === 'doubt' ? 'Reviews affected' : paired || (!phoneKey && on === 'refuted') ? shortAxis[on] : lowValueHeads[on]}</span>)}</div>
-      {[...tops].map(([group, top]) => {
+      {rows.map(([group, top]) => {
         if (selectedOnly && group !== pinned) return null
         const { configuration } = top.summary
         const { method, model, effort } = setupParts(configuration)
@@ -368,13 +401,13 @@ export function Chart({ chosen = [], onPick, onCompare, highlightMinimums, publi
                   keyRef.current?.scrollIntoView({ block: 'start' })
                 })
               }}>{showAll ? 'Hide values' : selectedOnly ? 'All values' : 'Values'}<ChevronDown size={14} aria-hidden="true" /></button>
-              {compare}
-              {choices}
+              {!chosen.length && compare}
               {!pinnedSetup && !showAll && <span className="phone-label-note">One dot per setup. Labels appear where they fit.{lineKey && <> Lines connect the same {grouping}.</>}</span>}
             </div>}
             {index === 0 && belowCost && keyFor(shownAxes)}
           </div>
         </div>)}{sharedKey && !belowCost && keyFor(shownAxes)}</div>}
+    {phoneKey && view === 'tradeoff' && chosen.length > 0 && <div className="compare-bar compare-tray">{choices}{compare}</div>}
     {hoveredPoint && hovered && <Tooltip pinned={!!pinned && !highlightMinimums} point={hoveredPoint} measure={view === 'tradeoff' ? 'Found' : measure} axes={view === 'tradeoff' ? shownAxes : [axis]} element={hovered.element} />}
     {view === 'tradeoff' && tops.size > 0 && <Disclosure title={minimumOnly ? 'Compare detection and recorded costs' : 'Compare top and lowest-cost setups'}><div className={lowsAreTops ? 'method-strip lows-are-tops' : 'method-strip'}>
       {minimumOnly && <p className="strip-note">A minimum marked ≥ may cost more than another setup in the same group.</p>}
@@ -603,6 +636,7 @@ function Scatter({ letters, paired, onClearGroup, grouping, points, found, dimen
     if (near) clusters.get(near)!.push(point)
     else clusters.set(point, [point])
   }
+  const shortLabelIds = new Set<string>()
   const labelText = (point: Plotted) => {
     const group = clusters.get(point)
     if (group && group.length > 1) return joinedLabel(group.map(member => letter(member) ?? restingText(member.summary.configuration)))
@@ -613,6 +647,8 @@ function Scatter({ letters, paired, onClearGroup, grouping, points, found, dimen
       const other = points.find(peer => peer !== point && letter(peer))?.summary.configuration
       const sameModel = other && seriesId(other, 'model') === seriesId(configuration, 'model')
       const variant = other?.method === configuration.method && effort ? effort : shortMethods[configuration.method] ?? method
+      const full = `${choice} · ${compactSetupLabel(configuration)}`
+      if (!shortLabelIds.has(configuration.id) && textWidth(full, labelSize) <= width * .68) return full
       const name = sameModel ? variant : model
       return name && textWidth(name, labelSize) < width * .4 ? `${choice} · ${name}` : choice
     }
@@ -631,6 +667,12 @@ function Scatter({ letters, paired, onClearGroup, grouping, points, found, dimen
   const fallback = { ...bounds, left: plot.left - 6, right: width - 3 }
   const forced = width ? placeLabels(remaining.map(request), marks, fallback, distances, clear) : []
   const placed = [...clear, ...forced]
+  for (const point of remaining) {
+    const id = point.summary.configuration.id
+    if (!width || !letter(point) || forced.some(label => label.id === id)) continue
+    shortLabelIds.add(id)
+    placed.push(...placeLabels([request(point)], marks, fallback, distances, placed))
+  }
   const markedRequest = markedPoint && request(markedPoint)
   const lifted = markedPoint && markedRequest && width && !spotlight && !placed.some(label => label.id === marked)
     ? placeLabels([markedRequest], marks, bounds, distances)[0] : undefined
@@ -720,7 +762,7 @@ function ChartPoints({ letters, onClearGroup, found, color, points, axis, x, y, 
     return { point, index, id, short, cx: x(point), cy: y(point.y) }
   })
   const targetRadius = 14
-  const navigable = onClearGroup ? marks.filter(mark => !muted?.(mark.point)) : marks
+  const navigable = onClearGroup ? marks.filter(mark => letters?.has(mark.id) || !muted?.(mark.point)) : marks
   const tabStop = navigable.find(mark => mark.id === focused) ?? navigable[0]
   const hovered = useRef<string | null>(null)
   // Mobile Chrome can snap a synthesized click to a nearby circle, even between two dots.
@@ -796,7 +838,7 @@ function Tooltip({ pinned, point, measure, axes, element }: { pinned: boolean; p
       peers: boxes('.peer-ring'), dots: boxes('.chart-point:not(.muted), .better-hint, .zero-count, .axis-title'),
     })
     const place = placed || tipPlace(shell, box, 160, 320, window.innerHeight,
-      element.closest('.leaderboard-paper, .measure-card')?.getBoundingClientRect().top ?? shell.top)
+      element.closest('.leaderboard-paper, .measure-card')?.getBoundingClientRect().top ?? shell.top, size.height)
     tip.style.left = `${place.left}px`
     tip.style.top = `${place.top}px`
     tip.classList.toggle('positioned', !!placed)

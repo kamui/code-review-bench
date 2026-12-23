@@ -11,10 +11,16 @@ export type DrawerTab = (typeof drawerTabs)[number]
 export type Section = 'scorecard' | 'review-setups' | 'dimensions' | 'serious-misses'
 export type Inspection = { kind: 'task' | 'configuration'; id: string; attemptId?: string; tab?: DrawerTab }
 
-export function comparisonPair<Row extends { configuration: { id: string } }>(rows: Row[], first?: string, second?: string) {
-  const a = rows.find(row => row.configuration.id === first) ?? rows[0]
-  const b = rows.find(row => row !== a && row.configuration.id === second) ?? rows.find(row => row !== a)
-  return { a, b }
+export type ComparisonSide<Row> = { kind: 'chosen'; id: string; row: Row } | { kind: 'missing'; id: string } | { kind: 'unset'; id?: undefined }
+
+export function comparisonPair<Row extends { configuration: { id: string } }>(rows: Row[], first?: string, second?: string): { a: ComparisonSide<Row>; b: ComparisonSide<Row> } {
+  const side = (id: string | undefined): ComparisonSide<Row> => {
+    if (id === undefined) return { kind: 'unset' }
+    const row = rows.find(item => item.configuration.id === id)
+    return row ? { kind: 'chosen', id, row } : { kind: 'missing', id }
+  }
+  if (first === undefined && second === undefined) return { a: side(rows[0]?.configuration.id), b: side(rows[1]?.configuration.id) }
+  return { a: side(first), b: side(second === first ? undefined : second) }
 }
 
 // A hand-edited or outdated link should fall back to the default view, not fail the page.
