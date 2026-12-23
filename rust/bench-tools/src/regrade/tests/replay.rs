@@ -64,7 +64,7 @@ impl Effects for Replay<'_> {
         match words[1].as_str() {
             "preflight" => self.take(self.preflight_seconds(&after("--target"))),
             "prepare" | "prepare-empty" => self.take(seconds(steps, "prepare")),
-            "map" | "map-empty" => self.take(seconds(steps, "map")),
+            "map" | "map-empty" => self.take(seconds(steps, &words[1])),
             "dispatch" => {
                 let attempt = Path::new(after("--key")[0]).parent().unwrap();
                 let target = attempt.parent().unwrap().file_name().unwrap();

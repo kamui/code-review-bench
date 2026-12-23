@@ -96,6 +96,7 @@ struct Fake {
     preflight_together: usize,
     prepare_together: usize,
     archive_overlap: Option<(Mutex<[bool; 2]>, Condvar)>,
+    dispatch_before_mapping: Option<PathBuf>,
     step_started: Condvar,
     /// This target's preflight ends only once this many preflights have started.
     preflight_outlasts: Option<(&'static str, usize)>,
@@ -292,6 +293,19 @@ impl Fake {
 
 impl Effects for Fake {
     fn step(&self, args: &[OsString], log: &Path, path: &OsStr) -> std::io::Result<i32> {
+        if args[1] == "map"
+            && let Some(dispatch) = &self.dispatch_before_mapping
+        {
+            assert!(dispatch.with_file_name("reservation.json").exists());
+            let started = Instant::now();
+            while !dispatch.exists() {
+                assert!(
+                    started.elapsed() < Duration::from_secs(5),
+                    "the replacement dispatch must start before the first map"
+                );
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
         std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -587,6 +601,7 @@ impl Bench {
                 preflight_together: 1,
                 prepare_together: 1,
                 archive_overlap: None,
+                dispatch_before_mapping: None,
                 step_started: Condvar::new(),
                 preflight_outlasts: None,
                 running: Mutex::new(0),
@@ -2000,11 +2015,11 @@ fn four_workers_prepare_dispatch_and_archive_at_once_with_one_mapper() {
 
 #[test]
 fn a_free_slot_is_refilled_before_the_finished_batch_is_mapped() {
-    let bench = Bench::new(&["t1", "t2", "t3", "t4"], CLAUDE);
+    let mut bench = Bench::new(&["t1", "t2", "t3", "t4"], CLAUDE);
+    bench.fake.together = 2;
+    bench.fake.dispatch_before_mapping = Some(bench.attempt("t3", 1).join("dispatch.log"));
     bench.script().hold = Duration::from_millis(300);
-    bench.script().map_hold = Duration::from_millis(100);
     assert_eq!(bench.run_with(None, 2, None), Ok(0));
-    assert!(bench.fake.beside_mapping.lock().unwrap()[0] >= 1);
     assert_eq!(bench.fake.peaks.lock().unwrap()["dispatch"], 2);
     assert_eq!(bench.fake.peaks.lock().unwrap()["map"], 1);
 }
