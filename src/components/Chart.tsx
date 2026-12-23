@@ -606,9 +606,16 @@ function Scatter({ letters, paired, onClearGroup, grouping, points, found, dimen
   const labelText = (point: Plotted) => {
     const group = clusters.get(point)
     if (group && group.length > 1) return joinedLabel(group.map(member => letter(member) ?? restingText(member.summary.configuration)))
-    const choice = letter(point)
-    if (choice) return choice
     const { configuration } = point.summary
+    const choice = letter(point)
+    if (choice) {
+      const { model, method, effort } = setupParts(configuration)
+      const other = points.find(peer => peer !== point && letter(peer))?.summary.configuration
+      const sameModel = other && seriesId(other, 'model') === seriesId(configuration, 'model')
+      const variant = other?.method === configuration.method && effort ? effort : shortMethods[configuration.method] ?? method
+      const name = sameModel ? variant : model
+      return name && textWidth(name, labelSize) < width * .4 ? `${choice} · ${name}` : choice
+    }
     const text = restingText(configuration)
     return selected && focusLabel === 'method' && width < 350 && textWidth(text, labelSize) > width * .45
       ? shortMethods[configuration.method] ?? text : text
@@ -796,12 +803,21 @@ function Tooltip({ pinned, point, measure, axes, element }: { pinned: boolean; p
   const { summary, range } = point
   const row = (key: string, label: string, value: ReactNode, note?: ReactNode) =>
     <span key={key} className="tip-row"><span className="tip-label">{label}</span><b>{value}</b>{note && <span className="tip-note">{note}</span>}</span>
+  const cost = summary.card.cost.perTrial
+  const showMetrics = axes[0] === 'cost' && axes[1] === 'doubt' && summary.cost !== null && summary.doubt !== null
+  const spread = range && `${percent(range.low)}–${percent(range.high)} leaving one PR out`
   const lines: ReactNode[] = [
-    row('score', measure, percent(summary.detection), range && `${percent(range.low)} to ${percent(range.high)} leaving one PR out`),
+    showMetrics ? <span key="metrics" className="tip-metrics">
+      <span>{measure}<b>{percent(summary.detection)}</b></span>
+      <span>Cost per trial<b>{cost.kind === 'atLeast' && 'Min '}{formatMetric('cost', summary.cost, point.starred)}</b></span>
+      <span>Affected<b>{percent(summary.doubt)}</b></span>
+    </span> : row('score', measure, percent(summary.detection), spread),
+    showMetrics && spread && <span className="tip-note" key="spread">Found {spread}</span>,
+    showMetrics && cost.kind === 'atLeast' && <span className="tip-note" key="reason">{cost.reason}</span>,
     summary.detectionNote && <span key="zero-credit" className="tip-note">{summary.detectionNote}</span>,
-    ...axes.map(axis => {
+    ...(showMetrics ? [] : axes).map(axis => {
       const metric = metricOf(summary, axis), bounded = boundedOn(summary, axis)
-      const note = axis === 'cost' && summary.card.cost.perTrial.kind === 'atLeast' ? summary.card.cost.perTrial.reason
+      const note = axis === 'cost' && cost.kind === 'atLeast' ? cost.reason
         : metric === null || bounded ? summary.reasons[axis]
         : axis === 'doubt' ? 'At least one refuted or unproven claim' : undefined
       const label = axis === 'doubt' ? 'Reviews affected' : bounded && axis === 'cost' ? 'Minimum cost per trial' : shortAxis[axis]
@@ -810,7 +826,7 @@ function Tooltip({ pinned, point, measure, axes, element }: { pinned: boolean; p
     axes.includes('time') && summary.time && <span key="time-distribution" className="tip-note">Mean {duration(summary.time.mean)} · middle 50% {duration(summary.time.q1)} to {duration(summary.time.q3)} · {summary.time.reviews} timed trials</span>,
     row('count', `Trials admitted, ${summary.tasks} PRs`, `${summary.admitted} of ${summary.trials}`, summary.completed < summary.trials && `${summary.completed} complete`),
     !summary.configuration.builtin && row('skill', 'Skill', skillReleaseLabel([summary.configuration])),
-    <span className="tip-keys" key="keys">{pinned ? 'Arrows move within the group. Esc clears it. Enter opens evidence.' : 'Arrows move · Enter opens evidence · Esc hides'}</span>,
+    <span className="tip-keys" key="keys">{pinned ? 'Arrows move within the group. Esc clears it. Enter opens evidence.' : 'Arrows · Enter for evidence · Esc to hide'}</span>,
   ]
-  return <div ref={ref} className="chart-tip" role="presentation"><strong><SetupName configuration={summary.configuration} /></strong>{lines}</div>
+  return <div ref={ref} className="chart-tip" data-compact={showMetrics || undefined} role="presentation"><strong><SetupName configuration={summary.configuration} /></strong>{lines}</div>
 }
