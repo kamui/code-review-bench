@@ -2,7 +2,7 @@ import { createContext, Fragment, useContext, useId, useLayoutEffect, useRef, us
 import type { CSSProperties, DOMAttributes, FocusEvent, MouseEvent, ReactNode } from 'react'
 import { Button, Menu, Modal, Popover } from '@mantine/core'
 import { useElementSize } from '@mantine/hooks'
-import { ArrowDown, ArrowUp, ArrowUpLeft, ChevronDown, ChevronRight, Info, X } from 'lucide-react'
+import { ArrowDown, ArrowLeftRight, ArrowUp, ArrowUpLeft, ChevronDown, ChevronRight, Info, X } from 'lucide-react'
 import { groupPaths, joinedLabel, nearbyMarks, spacedTicks, logScale, overlaps, paretoFrontier, placeLabels, position, plotTip, sqrtScale, ticks, tipPlace } from '../lib/chart'
 import type { Scale } from '../lib/chart'
 import { compact, detectionLabel, duration, lowerFirst, money, percent, reasonCounts, share } from '../lib/metrics'
@@ -104,7 +104,8 @@ export function EmptySelection({ onRestore }: { onRestore?: () => void }) {
   </div>
 }
 
-export function Chart({ highlightMinimums, publishedCount, onRestore, summaries, detection, matching, axis, beside, view, onSelect, guide, height, linked, comparison, paired, grouping = 'model', sharedKey = paired }: {
+export function Chart({ onCompare, highlightMinimums, publishedCount, onRestore, summaries, detection, matching, axis, beside, view, onSelect, guide, height, linked, comparison, paired, grouping = 'model', sharedKey = paired }: {
+  onCompare?: (first?: string, second?: string) => void
   highlightMinimums?: boolean; publishedCount?: number; grouping?: Grouping; sharedKey?: boolean; onRestore?: () => void
   summaries: Summary[]; detection: DetectionView; matching: { included: number; excluded: number }; axis: Axis; beside?: Axis; view: ChartView; onSelect: (id: string) => void
   paired?: boolean; comparison?: ReactNode; guide?: ReactNode; height?: number; linked?: { id: string | null; point: (id: string | null) => void; pin: (id: string) => void }
@@ -201,6 +202,10 @@ export function Chart({ highlightMinimums, publishedCount, onRestore, summaries,
     </svg>
     {!phoneKey && <>Same {grouping}</>}
   </span>
+  const compare = onCompare && summaries.length > 1 && <button type="button" className="text-button chart-compare" aria-label="Compare setups"
+    onClick={() => onCompare(pinnedSetup?.id, pinned ? alternatives.get(pinned)?.[0]?.summary.configuration.id : undefined)}>
+    <ArrowLeftRight size={14} aria-hidden="true" />{phoneKey ? 'Compare' : 'Compare setups'}
+  </button>
   const keyFor = (axes: Axis[]) => {
     if (!tops.size) return null
     const bounds = panels.filter(panel => axes.includes(panel.on) && panel.points.some(point => point.bounded && (!selectedOnly || groupOf(point) === pinned)))
@@ -219,6 +224,7 @@ export function Chart({ highlightMinimums, publishedCount, onRestore, summaries,
     const rowGuide = `Each row shows the highest detection rate for that ${grouping}.`
     const affected = 'Affected reviews contain a refuted or unproven claim.'
     const costKey = axes.includes('cost')
+    const jump = pinned && !sharedKey && !!comparison
     return <aside ref={sharedKey ? keyRef : undefined} tabIndex={sharedKey ? -1 : undefined} className="method-key" data-group={grouping} data-shared={sharedKey || undefined}
       data-selection={selectedOnly || undefined} aria-label={selectedOnly ? `Setups for ${pinnedName}` : `Most problems found by ${grouping}, ${axes.map(on => shortAxis[on]).join(' and ')}`}>
       {!selectedOnly && <div className="key-intro">
@@ -233,8 +239,9 @@ export function Chart({ highlightMinimums, publishedCount, onRestore, summaries,
         </> : <div>
           <div className="key-links">
             {axes.length === 1 && (axes[0] === 'doubt' || axes[0] === 'refuted')
-              ? <strong>Highlight a {grouping} to connect its setups</strong> : lineKey}
-            {pinned && !sharedKey && comparison && <a className="chart-jump" href={costKey ? '#measure-comparison' : '#measure-lead'}>
+              ? <strong>Highlight a {grouping} to connect its setups</strong> : !(costKey && jump) && lineKey}
+            {costKey && compare}
+            {jump && <a className="chart-jump" href={costKey ? '#measure-comparison' : '#measure-lead'}>
               {costKey ? <>{pair === 'doubt' ? 'Reviews affected' : shortAxis[pair]}<ArrowDown size={14} aria-hidden="true" /></> : <>Cost chart<ArrowUp size={14} aria-hidden="true" /></>}
             </a>}
           </div>
@@ -327,7 +334,8 @@ export function Chart({ highlightMinimums, publishedCount, onRestore, summaries,
                   keyRef.current?.focus({ preventScroll: true })
                   keyRef.current?.scrollIntoView({ block: 'start' })
                 })
-              }}>{showAll ? 'Hide values' : selectedOnly ? 'All values' : byModel ? 'Model values' : 'Method values'}<ChevronDown size={14} aria-hidden="true" /></button>
+              }}>{showAll ? 'Hide values' : selectedOnly ? 'All values' : 'Values'}<ChevronDown size={14} aria-hidden="true" /></button>
+              {compare}
               {!pinnedSetup && !showAll && <span className="phone-label-note">One dot per setup. Labels appear where they fit.{lineKey && <> Lines connect the same {grouping}.</>}</span>}
             </div>}
             {index === 0 && belowCost && keyFor(shownAxes)}
@@ -475,6 +483,11 @@ function textWidth(text: string, size = 13) {
 
 const shortMethods: Record<string, string> = {
   'claude-builtin': 'Claude', codex: 'Codex', 'ce-code-review': 'CE', 'thermo-nuclear-review': 'Thermo', 'code-review-plugin': 'Plugin',
+}
+
+export function compactSetupLabel(configuration: Configuration) {
+  const { method, model, effort } = setupParts(configuration)
+  return [shortMethods[configuration.method] ?? method, model, effort].filter(Boolean).join(' · ')
 }
 
 const labelOf = (points: Point[], style: Grouping | 'short') => {
@@ -725,11 +738,11 @@ function Tooltip({ pinned, point, measure, axes, element }: { pinned: boolean; p
     const size = tip.getBoundingClientRect()
     const boxes = (selector: string) => Array.from(chart?.querySelectorAll(selector) ?? [], item => item.getBoundingClientRect())
     const placed = chart && shell.width >= 720 && plotTip(shell, box, size, window.innerHeight, {
-      plot: chart.getBoundingClientRect(), labels: boxes('.point-label'),
+      plot: chart.getBoundingClientRect(), ceiling: chart.closest('.leaderboard-paper')?.getBoundingClientRect().top, labels: boxes('.point-label'),
       peers: boxes('.peer-ring'), dots: boxes('.chart-point:not(.muted), .better-hint, .zero-count, .axis-title'),
     })
-    const frame = element.closest('.leaderboard-paper, .measure-card')?.getBoundingClientRect()
-    const place = placed || tipPlace(shell, box, 160, 320, window.innerHeight, frame?.top ?? shell.top)
+    const place = placed || tipPlace(shell, box, 160, 320, window.innerHeight,
+      element.closest('.leaderboard-paper, .measure-card')?.getBoundingClientRect().top ?? shell.top)
     tip.style.left = `${place.left}px`
     tip.style.top = `${place.top}px`
     tip.classList.toggle('positioned', !!placed)
@@ -752,7 +765,7 @@ function Tooltip({ pinned, point, measure, axes, element }: { pinned: boolean; p
     axes.includes('time') && summary.time && <span key="time-distribution" className="tip-note">Mean {duration(summary.time.mean)} · middle 50% {duration(summary.time.q1)} to {duration(summary.time.q3)} · {summary.time.reviews} timed trials</span>,
     row('count', `Trials admitted, ${summary.tasks} PRs`, `${summary.admitted} of ${summary.trials}`, summary.completed < summary.trials && `${summary.completed} complete`),
     !summary.configuration.builtin && row('skill', 'Skill', skillReleaseLabel([summary.configuration])),
-    <span className="tip-keys" key="keys">{pinned ? 'Arrows move within the group. Esc clears it.' : 'Arrows move. Esc hides details.'} Enter opens evidence.</span>,
+    <span className="tip-keys" key="keys">{pinned ? 'Arrows move within the group. Esc clears it. Enter opens evidence.' : 'Arrows move · Enter opens evidence · Esc hides'}</span>,
   ]
   return <div ref={ref} className="chart-tip" role="presentation"><strong><SetupName configuration={summary.configuration} /></strong>{lines}</div>
 }

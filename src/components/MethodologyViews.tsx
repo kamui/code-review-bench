@@ -1,16 +1,18 @@
 import { useContext, useState } from 'react'
 import type { ReactNode } from 'react'
-import { ArrowLeftRight, ChartNoAxesCombined, ChevronDown, CircleCheck, ScanSearch, TableProperties } from 'lucide-react'
+import { useMediaQuery } from '@mantine/hooks'
+import { ArrowLeftRight, ArrowUp, ChartNoAxesCombined, ChevronDown, CircleCheck, ScanSearch, TableProperties } from 'lucide-react'
+import type { OptionsFilter } from '@mantine/core'
 import { Group, Menu, Paper, Select, Stack, Switch, Table, Tabs, Text, Title } from '@mantine/core'
 import type { Configuration, Dataset } from '../lib/data'
 import { bandLabels, compact, conditionDifferences, detectionLabel, foundLabels, duration, estimatorLabels, lowerFirst, measured, percent, perReview, points, reading, scaled, share } from '../lib/metrics'
 import type { DetectionView, Reading } from '../lib/metrics'
 import { bands, candidates as pendingFamilies, conditionalMetrics, estimators, matched, orderingConflicts, overviewOrder, pairwise, pendingCandidates, preExistingLabels, recommend, referenceCoverage } from '../lib/scoring'
 import type { ConditionalMetric, Estimator, PreExistingLabel, Scorecard, Selection } from '../lib/scoring'
-import { scorecardTabs } from '../lib/view'
+import { comparisonPair, scorecardTabs } from '../lib/view'
 import type { Inspection, ScorecardTab, Section } from '../lib/view'
 import { ClaimLabels } from './ClaimLabels'
-import { seriesColor, SeriesGrouping, SetupName, setupLabel, setupParts } from './Chart'
+import { compactSetupLabel, seriesColor, SeriesGrouping, SetupName, setupLabel, setupParts } from './Chart'
 import { costNote, costText, DataTable, Disclosure, Referenced, Rich, Value } from './Reading'
 import { SeriousMisses } from './SeriousMisses'
 import type { Column } from './Reading'
@@ -66,8 +68,15 @@ export function MethodologyViews({ fullTable, dataset, configurations, cards, se
     .flatMap(item => pendingFamilies(item, selection.concern).map(family => ({ taskId: item.id, family })))
   const samples = rows.flatMap(row => row.card.advice.dossiers).flatMap(dossier => dossier.sample ?? [])
     .filter((sample, index, all) => all.findIndex(other => JSON.stringify(other) === JSON.stringify(sample)) === index)
-  const a = rows.find(row => row.configuration.id === compareA) ?? rows[0]
-  const b = rows.find(row => row.configuration.id === compareB && row.configuration.id !== a?.configuration.id) ?? rows.find(row => row.configuration.id !== a?.configuration.id)
+  const smallScreen = useMediaQuery('(max-width: 420px)')
+  const choices = byName.map(({ configuration }) => ({
+    value: configuration.id, label: smallScreen ? compactSetupLabel(configuration) : setupLabel(configuration),
+  }))
+  const filterChoices: OptionsFilter = ({ options, search }) => {
+    const query = search.trim().toLowerCase()
+    return options.filter(option => 'value' in option && (option.label.toLowerCase().includes(query) || short(option.value).toLowerCase().includes(query)))
+  }
+  const { a, b } = comparisonPair(rows, compareA, compareB)
   const comparison = a && b ? pairwise(a.card, b.card, band) : null
   const omissionRange = comparison ? measured(comparison.omissionRange[estimator]) : null
   const differences = a && b ? conditionDifferences([a.configuration, b.configuration]) : []
@@ -100,6 +109,7 @@ export function MethodologyViews({ fullTable, dataset, configurations, cards, se
   }
   return <Paper withBorder radius="lg" className="methodology-panel" id="dimensions">
     <div className="dimension-head"><Title order={3}>Full numbers</Title>
+      {tab === 'comparison' && rows.length > 0 && <a className="measure-link" href="#measure-lead">Charts<ArrowUp size={14} aria-hidden="true" /></a>}
       {tab !== 'comparison' && <Text className="subsection-lede">Rows start with the setup that found the most known problems. Numbered notes appear below each table.</Text>}</div>
     <Tabs value={tab} onChange={changeTab} className="dimension-tabs">
       <Select className="dimension-select" aria-label="Measure" size="sm" maxDropdownHeight={316} allowDeselect={false} value={tab} onChange={changeTab}
@@ -276,11 +286,11 @@ export function MethodologyViews({ fullTable, dataset, configurations, cards, se
 
       <Tabs.Panel value="comparison" ><Stack>
         <div className="comparison-pickers" id="comparison-pickers" tabIndex={-1} role="group" aria-label="Compare setups">
-          <Select label="Setup A" searchable spellCheck={false} allowDeselect={false} value={a?.configuration.id ?? null}
-            data={byName.map(({ configuration }) => ({ value: configuration.id, label: setupLabel(configuration) }))}
+          <Select label="Setup A" searchable filter={filterChoices} nothingFoundMessage="No matching setup" spellCheck={false} allowDeselect={false} value={a?.configuration.id ?? null}
+            data={choices}
             onChange={id => { if (id && a && b) onCompare(id, id === key(b) ? key(a) : key(b)) }} />
-          <Select id="comparison-b" label="Setup B" searchable spellCheck={false} allowDeselect={false} value={b?.configuration.id ?? null}
-            data={byName.filter(row => key(row) !== a?.configuration.id).map(({ configuration }) => ({ value: configuration.id, label: setupLabel(configuration) }))}
+          <Select id="comparison-b" label="Setup B" searchable filter={filterChoices} nothingFoundMessage="No matching setup" spellCheck={false} allowDeselect={false} value={b?.configuration.id ?? null}
+            data={choices.filter(choice => choice.value !== a?.configuration.id)}
             onChange={id => { if (id && a) onCompare(key(a), id) }} />
         </div>
         {!comparison || !a || !b ? <Text>Select at least two setups.</Text> : <>

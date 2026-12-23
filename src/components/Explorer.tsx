@@ -11,7 +11,7 @@ import type { Configuration, Dataset, Task } from '../lib/data'
 import { bandLabels, compact, conditionDifferences, datasetStatus, estimatorLabels, foundLabels, heroCounts, lowerBound, lowerFirst, measured, percent, reading, reasonCounts, share, summarize, upperFirst } from '../lib/metrics'
 import type { Axis, Reading } from '../lib/metrics'
 import { estimators, leaderboard, matched, meanTaskRecall, overviewOrder, pendingCandidates, referenceCoverage } from '../lib/scoring'
-import { axes, clearedSearch, inspectionOf, inspectionParams, listParam, listValue, unlessDefault } from '../lib/view'
+import { axes, clearedSearch, comparisonPair, inspectionOf, inspectionParams, listParam, listValue, unlessDefault } from '../lib/view'
 import type { ExplorerSearch, Inspection, Section } from '../lib/view'
 import { Chart, Mark, seriesColor, SeriesGrouping, setupParts } from './Chart'
 import { EvidenceDrawer } from './EvidenceDrawer'
@@ -81,7 +81,7 @@ function withoutSharedEffort(dataset: Dataset) {
 }
 
 export function Dashboard({ dataset: recorded, page, search, onSearch, now = new Date() }: {
-  dataset: Dataset; page: Page; search: ExplorerSearch; onSearch: (patch: ExplorerSearch, section?: Section) => void; now?: Date
+  dataset: Dataset; page: Page; search: ExplorerSearch; onSearch: (patch: ExplorerSearch, section?: Section) => void | Promise<void>; now?: Date
 }) {
   const { dataset, effort } = useMemo(() => withoutSharedEffort(recorded), [recorded])
   const hash = useLocation({ select: location => location.hash })
@@ -157,6 +157,16 @@ export function Dashboard({ dataset: recorded, page, search, onSearch, now = new
   })
   const summaries = overviewOrder(comparisonSummaries.filter(row => activeIds.includes(row.configuration.id)),
     row => ({ name: row.configuration.short, card: row.card }), { column: 'detection', direction: 'descending' }, band, estimator)
+  const openComparison = async (first = search.compareA, second = search.compareB) => {
+    const { a, b } = comparisonPair(summaries, first, second)
+    if (!a || !b) return
+    await onSearch({ ...inspectionParams(null), chart: legacySetups ? undefined : search.chart, dimension: 'comparison',
+      compareA: a.configuration.id, compareB: b.configuration.id }, 'dimensions')
+    if (!inspection) requestAnimationFrame(() => {
+      document.getElementById('dimensions')?.scrollIntoView()
+      document.getElementById('comparison-pickers')?.focus({ preventScroll: true })
+    })
+  }
   const plottedModels = new Set(summaries.flatMap(row => row.detection !== null && row.cost !== null ? row.configuration.models : []))
   const topFound = (group: Pick<Configuration, 'method' | 'reviewEdition'>) => Math.max(-1, ...summaries
     .filter(row => row.configuration.method === group.method && row.configuration.reviewEdition === group.reviewEdition).map(row => row.detection ?? -1))
@@ -266,7 +276,7 @@ export function Dashboard({ dataset: recorded, page, search, onSearch, now = new
                 { value: 'method', label: <span className="switch-label"><LayoutGrid size={15} aria-hidden="true" />By method</span> }]} />
             <Button variant="default" size="xs" className="filters-toggle" aria-label={`Filters · ${setupCount}`} leftSection={<SlidersHorizontal size={14} aria-hidden="true" />} rightSection={<ChevronDown size={14} aria-hidden="true" />}
               aria-expanded={optionsOpen} onClick={() => setOptionsOpen(open => !open)}>{!narrow && 'Filters · '}{setupCount}</Button>
-            <Switch size="sm" withThumbIndicator={false} className="pair-switch" label="Side by side" checked={paired}
+            <Switch size="sm" withThumbIndicator={false} className="pair-switch" label="Charts side by side" checked={paired}
               onChange={event => setPaired(event.currentTarget.checked)} />
           </div>
           <div className="filter-bar" data-open={optionsOpen || undefined}>
@@ -306,7 +316,7 @@ export function Dashboard({ dataset: recorded, page, search, onSearch, now = new
               {activeFilters.map(item => <button type="button" key={item.label} className="filter-chip" onClick={item.clear} aria-label={`Remove filter ${item.label}`}>{item.label}<X size={12} aria-hidden="true" /></button>)}
               <Link className="filter-link" to="/tasks">Edit filters</Link>
             </div>}
-            <Overview publishedCount={grouping === 'model' ? hero.models : hero.methods} onRestore={restoreSelection} grouping={grouping} summaries={summaries} detection={detection} axis={plotted} paired={paired}
+            <Overview onCompare={openComparison} publishedCount={grouping === 'model' ? hero.models : hero.methods} onRestore={restoreSelection} grouping={grouping} summaries={summaries} detection={detection} axis={plotted} paired={paired}
               comparison={<Select size="sm" aria-label="Second chart measure" allowDeselect={false} value={plotted} onChange={plotAgainst} data={plotChoices} />} onTable={tab => { onSearch({ chart: legacySetups ? undefined : search.chart, dimension: unlessDefault(tab, 'detection') }, 'dimensions'); document.getElementById('dimensions')?.scrollIntoView() }} matching={{ included: matchedRefuted.included.length, excluded: matchedRefuted.excluded.length }}
               basis={{ problems: coverage.bands[band], known: coverage.bands.all, prs: shared.length, awaiting: candidateCount }} onSelect={id => inspect('scorecard')({ kind: 'configuration', id })} />
           </div>
@@ -431,12 +441,7 @@ export function Dashboard({ dataset: recorded, page, search, onSearch, now = new
     </Container>
     <EvidenceDrawer dataset={dataset} results={summaries} band={band} estimator={estimator} inspection={inspection} now={now} onChange={inspect()}
       onCompare={page === 'scorecard' && summaries.length > 1 && inspection?.kind === 'configuration' && activeIds.includes(inspection.id)
-        ? () => {
-          const others = summaries.filter(row => row.configuration.id !== inspection.id)
-          const second = others.find(row => row.configuration.id === search.compareB) ?? others[0]
-          onSearch({ ...inspectionParams(null), chart: legacySetups ? undefined : search.chart, dimension: 'comparison',
-            compareA: inspection.id, compareB: second?.configuration.id }, 'dimensions')
-        } : undefined} />
+        ? () => openComparison(inspection.id) : undefined} />
   </SeriesGrouping.Provider>
 }
 

@@ -11,6 +11,12 @@ export type DrawerTab = (typeof drawerTabs)[number]
 export type Section = 'scorecard' | 'review-setups' | 'dimensions' | 'serious-misses'
 export type Inspection = { kind: 'task' | 'configuration'; id: string; attemptId?: string; tab?: DrawerTab }
 
+export function comparisonPair<Row extends { configuration: { id: string } }>(rows: Row[], first?: string, second?: string) {
+  const a = rows.find(row => row.configuration.id === first) ?? rows[0]
+  const b = rows.find(row => row !== a && row.configuration.id === second) ?? rows.find(row => row !== a)
+  return { a, b }
+}
+
 // A hand-edited or outdated link should fall back to the default view, not fail the page.
 const lenient = <T extends z.ZodType>(schema: T) => schema.optional().catch(undefined)
 
