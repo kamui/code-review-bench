@@ -217,8 +217,6 @@ export function DataTable<Row>({ label, rows: given, columns, rowKey, minWidth, 
   }
   const grouped = groups.some(({ group }) => group !== null)
   return <>
-    {shared.length > 0 && <p className="shared-values"><span className="shared-title">Same for every setup</span>
-      {shared.map(({ item, cell }) => <span key={item.label} className="shared-value"><span>{item.label}</span><b><Value cell={cell} notes={notes} /></b></span>)}</p>}
     {shown.length > 3 && <p className="scroll-hint" aria-hidden="true">Swipe sideways for all {shown.length} columns</p>}
     <StickyTable><Table.ScrollContainer minWidth={Math.min(minWidth, 180 + shown.length * 84)} className="data-scroll"
       scrollAreaProps={{ viewportProps: { tabIndex: 0, role: 'region', 'aria-label': `${label}, scroll for more columns` } }}>
@@ -236,6 +234,8 @@ export function DataTable<Row>({ label, rows: given, columns, rowKey, minWidth, 
             {position === barred && typeof cell !== 'string' && cell.fraction !== undefined && <span className="cell-bar" aria-hidden="true"><span style={{ width: `${cell.fraction * 100}%` }} /></span>}</Table.Td>
       })}</Table.Tr>)}</Table.Tbody>
     </Table></Table.ScrollContainer></StickyTable>
+    {shared.length > 0 && <p className="shared-values"><span className="shared-title">Same for every setup</span>
+      {shared.map(({ item, cell }) => <span key={item.label} className="shared-value"><span>{item.label}</span><b><Value cell={cell} notes={notes} /></b></span>)}</p>}
     <Notes notes={notes} />
   </>
 }

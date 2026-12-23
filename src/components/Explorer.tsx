@@ -60,9 +60,12 @@ function EditionExplorer({ search }: { search: ExplorerSearch }) {
     if (state.kind !== 'ready' || !section) return
     const scroll = () => document.getElementById(section)?.scrollIntoView()
     scroll()
-    // Charts take their height after the first paint, which moves the section.
-    const settled = setTimeout(scroll, 400)
-    return () => clearTimeout(settled)
+    // Charts take their height after the first paint, which moves the section. Stop once the reader takes over.
+    const timers = [400, 1000].map(delay => setTimeout(scroll, delay))
+    const stop = () => timers.forEach(clearTimeout)
+    const events = ['wheel', 'touchstart', 'keydown', 'pointerdown'] as const
+    for (const event of events) window.addEventListener(event, stop, { once: true, passive: true })
+    return () => { stop(); for (const event of events) window.removeEventListener(event, stop) }
   }, [state.kind])
   useEffect(() => {
     let cancelled = false
@@ -319,7 +322,7 @@ export function Dashboard({ dataset: recorded, page, search, onSearch, now = new
             </div>}
             {candidates.length === 0 && activeTaskFilters > 0 ? <div className="plot-empty" role="status"><span>No PR matches your task filters, so there is nothing to plot.</span>
               <Button variant="default" size="sm" onClick={resetFilters}>Clear task filters</Button></div> : <Overview ref={overview} onCompare={openComparison} publishedCount={grouping === 'model' ? hero.models : hero.methods} onRestore={restoreSelection} grouping={grouping} summaries={summaries} detection={detection} axis={plotted} paired={paired}
-              comparison={<Select size="sm" aria-label="Second chart measure" allowDeselect={false} value={plotted} onChange={plotAgainst} data={plotChoices} />} onTable={tab => { onSearch({ chart: legacySetups ? undefined : search.chart, dimension: unlessDefault(tab, 'detection') }, 'dimensions'); document.getElementById('dimensions')?.scrollIntoView() }} matching={{ included: matchedRefuted.included.length, excluded: matchedRefuted.excluded.length }}
+              comparison={<Select size="sm" aria-label="Second chart measure" allowDeselect={false} value={plotted} onChange={plotAgainst} data={plotChoices} />} onTable={tab => { onSearch({ chart: legacySetups ? undefined : search.chart, dimension: unlessDefault(tab, 'detection') }, 'dimensions'); const section = document.getElementById('dimensions'); section?.scrollIntoView(); section?.focus({ preventScroll: true }) }} matching={{ included: matchedRefuted.included.length, excluded: matchedRefuted.excluded.length }}
               basis={{ problems: coverage.bands[band], withProblems, known: coverage.bands.all, prs: shared.length, awaiting: candidateCount }} onSelect={id => inspect('scorecard')({ kind: 'configuration', id })} />}
           </div>
           <div className="edition-notes" aria-label="Review method editions">
@@ -465,7 +468,7 @@ function StatusNotice({ label, limits, unresolved, children }: { label: string; 
   return <aside className="status-notice" aria-label="Result status">
     {limits.length ? <details ref={outside} className="status-details" open={open} onToggle={event => setOpen(event.currentTarget.open)}
       onKeyDown={event => { if (event.key === 'Escape') setOpen(false) }}><summary>{icon}<span className="status-title">{title}</span><span className="status-more"><span className="visually-hidden">What is still open ({limits.length})</span><ChevronDown size={14} aria-hidden="true" /></span></summary>
-      <div className="status-body"><strong>{label} · {plural(limits.length, 'open check')}</strong>{summary}<ul>{limits.map(limit => <Limit key={limit} text={limit} />)}</ul>{children}</div></details>
+      <div className="status-body"><strong>{label} · {plural(limits.length, 'open check')}</strong><ul>{limits.map(limit => <Limit key={limit} text={limit} />)}</ul>{children}{summary}</div></details>
       : <div className="status-line">{icon}<span className="status-title"><span className="status-label">{label}</span>{title}</span>{summary}{children}</div>}
   </aside>
 }

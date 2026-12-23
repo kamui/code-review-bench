@@ -120,7 +120,7 @@ export function MethodologyViews({ fullTable, dataset, configurations, cards, se
     const next = scorecardTabs.find(item => item === value)
     if (next) onTab(next)
   }
-  return <Paper withBorder radius="lg" className="methodology-panel" id="dimensions">
+  return <Paper withBorder radius="lg" className="methodology-panel" id="dimensions" tabIndex={-1}>
     <div className="dimension-head"><Title order={3}>Full numbers</Title>
       {tab === 'comparison' && rows.length > 0 && <a className="measure-link" href="#measure-lead" onClick={event => {
         if (!event.metaKey && !event.ctrlKey && !event.shiftKey && !event.altKey) plotPair?.()
@@ -145,12 +145,12 @@ export function MethodologyViews({ fullTable, dataset, configurations, cards, se
       <Tabs.Panel value="table">{fullTable}</Tabs.Panel>
       <Tabs.Panel value="detection" ><Stack>
         <TabIntro lede="How many known problems each setup caught, averaged over its repeated runs on each PR.">Recovery of each reference problem is averaged over the PR's scheduled trials; a resolved trial without an admitted review counts as not caught. Unresolved recoveries also receive zero credit and stay in the denominator, with an annotation counting affected problems and detection decisions. Both averages are shown. Problems weighted equally is the primary average for the serious and other-material bands; the unknown and all-reference bands have no preferred average. A serious reference is one the implementer had to be made aware of before release. An other-material reference earns credit when a review raises it but did not have to be raised.</TabIntro>
-        <Text size="sm">Approved references on the selected PRs: {bands.map(item => `${coverage.bands[item]} ${bandLabels[item].toLowerCase()}`).join(' · ')}.{coverage.pendingFamilies > 0 && ` ${coverage.pendingFamilies} more ${coverage.pendingFamilies === 1 ? 'awaits' : 'await'} an eligibility ruling.`}{novel.length > 0 && ` ${novel.length} new candidate${novel.length === 1 ? ' awaits' : 's await'} a ruling.`}</Text>
         <Title order={4}>Detection by impact band and average</Title>
         <DataTable label="Detection by impact band and average" rows={rows} rowKey={key} tint={tint} minWidth={1120} columns={[setup,
           ...bands.flatMap(item => estimators.map((average): Column<Row> => ({ label: `${bandLabels[item]}, ${averages[average]}`, value: row => share(row.card.detection[item][average], row.card.detection[item].zeroCredit.reason) }))),
           { label: 'All labelled serious caught', value: row => share(row.card.seriousCaught.equalPr, row.card.detection.serious.zeroCredit.reason) },
           { label: 'Repeated serious misses', value: row => reading(row.card.seriousMisses.repeated, String) }]} />
+        <Text size="sm" className="footnote">Approved references on the selected PRs: {bands.map(item => `${coverage.bands[item]} ${bandLabels[item].toLowerCase()}`).join(' · ')}.{coverage.pendingFamilies > 0 && ` ${coverage.pendingFamilies} more ${coverage.pendingFamilies === 1 ? 'awaits' : 'await'} an eligibility ruling.`}{novel.length > 0 && ` ${novel.length} new candidate${novel.length === 1 ? ' awaits' : 's await'} a ruling.`}</Text>
         <Text size="xs" c="dimmed" className="footnote">All labelled serious caught is the share of scheduled trials that caught every serious reference of a PR, averaged over PRs with one. A repeated serious miss is a serious reference not caught in two or more scheduled trials.</Text>
         {conflicts.length > 0 && <Disclosure title={`The two averages order ${conflicts.length === 1 ? 'one pair' : `${conflicts.length} pairs`} of setups differently`}>
           <Text size="sm" mb={8}>In the {bandLabels[band].toLowerCase()} band, which of these setups finds more depends on the average chosen.</Text>
