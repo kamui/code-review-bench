@@ -941,7 +941,7 @@ fn admitted_as(repo: &Repo, before: &Value, decisions: &[Value]) -> Py<bool> {
     Ok(false)
 }
 
-fn under_v4(repo: &Repo, before: &Value) -> Py<bool> {
+pub(crate) fn under_v4(repo: &Repo, before: &Value) -> Py<bool> {
     let Some(pin) = round_pin(repo, before) else {
         return Ok(false);
     };

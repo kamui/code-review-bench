@@ -928,21 +928,27 @@ fn under_v3(repo: &Repo, pair: &Pair, known: &mut Vec<(Value, bool)>) -> Py<bool
     Ok(under)
 }
 
-/// The before-records of the owner's audit calls among the reconciliations at `selected`. A round under policy v3
-/// takes the five its audit's seed ranks first among the disputed units of the comparison its records pin. Other
-/// rounds keep the earlier rule: the five decided records at `decided` with the lowest before-record hashes. A record
-/// of a round under policy v3 whose call cannot be told is listed with the reason, never left out.
+/// The before-records of the owner's audit calls among the decisions at `selected`. A reconciliation under policy v3
+/// takes the five its audit's seed ranks first among the disputed units of the comparison its records pin. A round
+/// under policy v4 takes the ones its opening's seed ranks first in the roster. Other rounds keep the earlier rule:
+/// the five decided records at `decided` with the lowest before-record hashes. A record of a round under policy v3 or
+/// v4 whose call cannot be told is listed with the reason, never left out.
 fn audit_calls(
     repo: &Repo,
     pairs: &[Pair],
     decided: &[usize],
     selected: &[usize],
-) -> Py<Vec<String>> {
+    reconciliation: bool,
+) -> Py<Option<AuditCalls>> {
     let mut known = Vec::new();
     let mut earlier = Vec::new();
-    for position in decided {
-        if !under_v3(repo, &pairs[*position], &mut known)? {
-            earlier.push(*position);
+    let under_v4 =
+        |position: usize| delegation::under_v4(repo, &pairs[position].before).unwrap_or(false);
+    if reconciliation {
+        for position in decided {
+            if !under_v3(repo, &pairs[*position], &mut known)? && !under_v4(*position) {
+                earlier.push(*position);
+            }
         }
     }
     earlier.sort_by(|left, right| pairs[*left].hash.cmp(&pairs[*right].hash));
@@ -953,8 +959,22 @@ fn audit_calls(
         .collect();
     let mut filed: Vec<(usize, Value)> = Vec::new();
     let mut undetermined = Vec::new();
+    let mut has_v4 = false;
     for position in selected {
-        if !under_v3(repo, &pairs[*position], &mut known)? {
+        if under_v4(*position) {
+            has_v4 = true;
+            match delegation::live::reserved(repo, &pairs[*position].before) {
+                Ok(true) => calls.push(pairs[*position].path.clone()),
+                Ok(false) => {}
+                Err(raised) => undetermined.push(format!(
+                    "{} (undetermined: {})",
+                    pairs[*position].path,
+                    raised.describe()
+                )),
+            }
+            continue;
+        }
+        if !reconciliation || !under_v3(repo, &pairs[*position], &mut known)? {
             continue;
         }
         match get(&pairs[*position].before, "filing")? {
@@ -999,7 +1019,14 @@ fn audit_calls(
         }
     }
     calls.extend(undetermined);
-    Ok(calls)
+    Ok((reconciliation || has_v4).then_some(AuditCalls {
+        heading: if has_v4 {
+            "Blind audit calls:"
+        } else {
+            "Five audit calls:"
+        },
+        paths: calls,
+    }))
 }
 
 fn settled_by_agents(pair: &Pair, kind: &Value) -> Py<bool> {
@@ -1148,11 +1175,16 @@ fn v3_digest(
     }))
 }
 
+struct AuditCalls {
+    heading: &'static str,
+    paths: Vec<String>,
+}
+
 struct Trust {
     earned: Earned,
     round_level: Option<u64>,
     effective_round_level: Option<u64>,
-    audit_calls: Option<Vec<String>>,
+    audit_calls: Option<AuditCalls>,
 }
 
 pub struct Summary {
@@ -1523,11 +1555,13 @@ fn entry(
                 );
             }
         }
-        let audit_calls = if kind == "reconciliation" {
-            Some(audit_calls(repo, pairs, &group, &selected_pairs)?)
-        } else {
-            None
-        };
+        let audit_calls = audit_calls(
+            repo,
+            pairs,
+            &group,
+            &selected_pairs,
+            kind == "reconciliation",
+        )?;
         trust = Some(Trust {
             earned: earned_now,
             round_level,
@@ -1623,7 +1657,7 @@ impl Entry {
             if let Some(calls) = &trust.audit_calls {
                 members.push((
                     "audit_calls",
-                    Value::Array(calls.iter().map(|path| pyvalue::text(path)).collect()),
+                    Value::Array(calls.paths.iter().map(|path| pyvalue::text(path)).collect()),
                 ));
             }
         }
@@ -1867,8 +1901,8 @@ impl Summary {
                     .as_ref()
                     .and_then(|trust| trust.audit_calls.as_ref())
                 {
-                    lines.extend([String::new(), "Five audit calls:".into()]);
-                    lines.extend(calls.iter().map(|path| format!("- {path}")));
+                    lines.extend([String::new(), calls.heading.into()]);
+                    lines.extend(calls.paths.iter().map(|path| format!("- {path}")));
                 }
                 lines.push(String::new());
             }

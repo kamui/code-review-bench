@@ -399,6 +399,8 @@ fn provisional_round(target: &str, subject: &str) -> R<(Pipeline, String, String
     save(
         &opening,
         &indented(&obj([
+            ("round", s("fixture")),
+            ("closed_rounds", Value::Array(vec![])),
             ("seed", s("seed")),
             ("rulings", Value::Array(names.iter().map(s).collect())),
         ])),
@@ -508,7 +510,10 @@ fn v4_empty_roster_distinguishes_grading_from_adjudication() -> R<()> {
     let mut auth = fixture()?;
     let root = Path::new("docs/research/fixture");
     let opening = root.join("opening.json");
-    save(&opening, r#"{"seed":"seed","rulings":[]}"#)?;
+    save(
+        &opening,
+        r#"{"round":"fixture","closed_rounds":[],"seed":"seed","rulings":[]}"#,
+    )?;
     put(&mut auth, "opening", pin(&opening)?)?;
     let mut pipeline = Pipeline {
         dir: ".local/test".into(),

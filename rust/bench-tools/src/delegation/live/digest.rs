@@ -21,7 +21,10 @@ pub(crate) fn verify_markdown(
     round: &str,
     manifest: &Value,
 ) -> Result<(), String> {
-    if list(manifest, "entries")?.is_empty() && optional(manifest, "activity").is_none() {
+    if optional(manifest, "render_version").is_none()
+        && list(manifest, "entries")?.is_empty()
+        && optional(manifest, "activity").is_none()
+    {
         return Ok(());
     }
     let path = format!("{folder}/digest.md");
@@ -81,7 +84,30 @@ pub fn render_digest(
             );
         }
     }
-    if paused.is_empty() {
+    let held = match optional(manifest, "render_version") {
+        None => BTreeSet::new(),
+        Some(Value::Int(version)) if version == "2" => {
+            let pin = field(manifest, "opening")?;
+            if text(pin, "path")? != format!("{folder}/opening.json") {
+                return Err("digest must pin its round opening".into());
+            }
+            let opening = super::load(repo, pin).map_err(|e| e.describe())?;
+            if text(&opening, "round")? != round {
+                return Err("digest opening names another round".into());
+            }
+            super::breaker::inherited(repo, &opening).map_err(|e| e.describe())?
+        }
+        Some(_) => return Err("unsupported digest render version".into()),
+    };
+    for (kind, source) in &held {
+        let _ = writeln!(
+            report,
+            "- {} still paused after two vetoes in {}.",
+            inline(kind),
+            inline(source)
+        );
+    }
+    if paused.is_empty() && held.is_empty() {
         report += "\nNo types paused.\n"
     }
     let (mut queue, mut full, mut audit, mut sample) =
