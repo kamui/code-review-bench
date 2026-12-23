@@ -939,7 +939,7 @@ fn audit_calls(
     decided: &[usize],
     selected: &[usize],
     reconciliation: bool,
-) -> Py<Option<Vec<String>>> {
+) -> Py<Option<AuditCalls>> {
     let mut known = Vec::new();
     let mut earlier = Vec::new();
     let under_v4 =
@@ -1019,7 +1019,14 @@ fn audit_calls(
         }
     }
     calls.extend(undetermined);
-    Ok((reconciliation || has_v4).then_some(calls))
+    Ok((reconciliation || has_v4).then_some(AuditCalls {
+        heading: if has_v4 {
+            "Blind audit calls:"
+        } else {
+            "Five audit calls:"
+        },
+        paths: calls,
+    }))
 }
 
 fn settled_by_agents(pair: &Pair, kind: &Value) -> Py<bool> {
@@ -1168,11 +1175,16 @@ fn v3_digest(
     }))
 }
 
+struct AuditCalls {
+    heading: &'static str,
+    paths: Vec<String>,
+}
+
 struct Trust {
     earned: Earned,
     round_level: Option<u64>,
     effective_round_level: Option<u64>,
-    audit_calls: Option<Vec<String>>,
+    audit_calls: Option<AuditCalls>,
 }
 
 pub struct Summary {
@@ -1645,7 +1657,7 @@ impl Entry {
             if let Some(calls) = &trust.audit_calls {
                 members.push((
                     "audit_calls",
-                    Value::Array(calls.iter().map(|path| pyvalue::text(path)).collect()),
+                    Value::Array(calls.paths.iter().map(|path| pyvalue::text(path)).collect()),
                 ));
             }
         }
@@ -1889,13 +1901,8 @@ impl Summary {
                     .as_ref()
                     .and_then(|trust| trust.audit_calls.as_ref())
                 {
-                    let label = if *kind == "reconciliation" {
-                        "Five audit calls:"
-                    } else {
-                        "Blind audit calls:"
-                    };
-                    lines.extend([String::new(), label.into()]);
-                    lines.extend(calls.iter().map(|path| format!("- {path}")));
+                    lines.extend([String::new(), calls.heading.into()]);
+                    lines.extend(calls.paths.iter().map(|path| format!("- {path}")));
                 }
                 lines.push(String::new());
             }

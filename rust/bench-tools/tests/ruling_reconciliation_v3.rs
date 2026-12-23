@@ -1124,7 +1124,7 @@ fn the_summary_lists_the_blind_calls_a_v4_opening_reserves() {
     let summary = root.run(&["ruling", "summary", "--round", "current"]);
     let mut listed: Vec<&str> = summary
         .lines()
-        .skip_while(|line| *line != "Five audit calls:")
+        .skip_while(|line| *line != "Blind audit calls:")
         .skip(1)
         .take_while(|line| line.starts_with("- "))
         .collect();

@@ -1,5 +1,20 @@
 use super::*;
 
+fn check_owner_only(repo: &Repo, sheet_pin: &Value) -> Py<()> {
+    let directory = repo.join(summary::parent(&item(sheet_pin, "path")?.py_str()));
+    let os_error = |error: std::io::Error| Raised::Os(error.to_string());
+    for entry in std::fs::read_dir(directory.to_path_buf()).map_err(os_error)? {
+        let name = entry.map_err(os_error)?.file_name();
+        if name.as_encoded_bytes().ends_with(b".after.json") {
+            let after = repo.load(&directory.join(name.as_encoded_bytes()))?;
+            if pyvalue::is(get(&after, "settled_by")?, "agents") {
+                return Err(Raised::Value("missing v4 ratification".into()));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// A reopening names the round whose vetoes paused the type. Match it to that pinned round
 /// even when the reopening round itself had no rulings or the closed-round pins are unordered.
 pub(super) fn inherited(repo: &Repo, opening: &Value) -> Py<BTreeSet<(String, String)>> {
@@ -20,14 +35,20 @@ pub(super) fn inherited(repo: &Repo, opening: &Value) -> Py<BTreeSet<(String, St
         if get(&sheet, "replaced_by")?.truthy() {
             continue;
         }
+        let ratification = get(&sheet, "ratification")?;
         let prior_opening = get(&sheet, "opening")?;
         if prior_opening.truthy() {
             let prior = load(repo, prior_opening)?;
+            if !ratification.truthy()
+                && let Some(policy) = get(&prior, "policy")?.as_object()
+                && policy.get("path").and_then(Value::as_str) == Some(POLICY)
+            {
+                check_owner_only(repo, pin)?;
+            }
             if get(&prior, "reopen")?.truthy() {
                 earlier_openings.push(prior);
             }
         }
-        let ratification = get(&sheet, "ratification")?;
         if !ratification.truthy() {
             continue;
         }

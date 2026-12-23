@@ -513,12 +513,10 @@ fn history(
     let last = previous_setup(history.iter(), kind, tier)?;
     let mut readings = BTreeMap::new();
     let mut previous_round = None;
-    let mut owner_only = false;
     for (i, prior) in history.iter().enumerate() {
         if previous_round != prior.round.as_str() {
             previous_round = prior.round.as_str();
             readings.clear();
-            owner_only = false;
             if prior.opening.truthy()
                 && let Some(policy) = load(repo, &prior.opening)?
                     .as_object()
@@ -528,7 +526,6 @@ fn history(
                 let sheet =
                     repo.load(&repo.join(&format!("{}/round.json", summary::parent(&prior.path))))?;
                 let ratification = get(&sheet, "ratification")?;
-                owner_only = !ratification.truthy();
                 if ratification.truthy() {
                     let receipt = load(repo, ratification)?;
                     readings = reviewed(repo, &prior.opening, &receipt, pairs)?;
@@ -539,9 +536,6 @@ fn history(
             continue;
         }
         let agents = v3::settled_by_agents(prior)?;
-        if owner_only && agents {
-            return Err(Raised::Value("missing v4 ratification".into()));
-        }
         if !item(&prior.before, "decision_type")?.py_eq(kind) {
             continue;
         }
@@ -882,6 +876,34 @@ mod tests {
     }
 
     #[test]
+    fn empty_digest_requires_ratification_only_for_prior_agent_settlements() {
+        let f = Fixture::new();
+        let prior = f.save(
+            "old/opening.json",
+            &format!(r#"{{"round":"old","policy":{{"path":"{POLICY}"}}}}"#),
+        );
+        let sheet = f.save(
+            "old/rulings/round.json",
+            &format!(r#"{{"round":"old","closed":true,"opening":{prior}}}"#),
+        );
+        let opening = f.save(
+            "next/opening.json",
+            &format!(r#"{{"round":"next","closed_rounds":[{sheet}]}}"#),
+        );
+        let empty = json(&format!(
+            r#"{{"render_version":2,"opening":{opening},"activity":{{"batches":0,"spentUpperUsd":0}},"entries":[],"vetoes":[]}}"#
+        ));
+        f.save("old/rulings/one.after.json", r#"{"settled_by":"owner"}"#);
+        let (report, _) = render_digest(&f.0, "next", "next", &empty).unwrap();
+        assert!(report.contains("No types paused."));
+        f.save("old/rulings/two.after.json", r#"{"settled_by":"agents"}"#);
+        assert_eq!(
+            render_digest(&f.0, "next", "next", &empty).unwrap_err(),
+            "value error: missing v4 ratification"
+        );
+    }
+
+    #[test]
     fn reopening_does_not_restore_vetoed_standing() {
         let f = Fixture::new();
         let repo = &f.0;
@@ -1109,7 +1131,10 @@ mod tests {
             &format!(
                 r#"{{"round":"next","source_commit":"{}","closed_rounds":[{}]}}"#,
                 "c".repeat(40),
-                f.save("old/rulings/round.json", r#"{"round":"old","closed":true}"#)
+                f.save(
+                    "old/rulings/round.json",
+                    &format!(r#"{{"round":"old","closed":true,"opening":{opening}}}"#)
+                )
             ),
         );
         cases[last].opening = json(&unratified);
