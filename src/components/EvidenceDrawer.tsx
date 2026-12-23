@@ -45,7 +45,7 @@ export function EvidenceDrawer({ dataset, results, band, estimator, inspection, 
       comparing.current = false
       const pickers = document.getElementById('comparison-pickers')
       pickers?.focus({ preventScroll: true })
-      pickers?.scrollIntoView({ block: 'start', behavior: 'instant' })
+      document.getElementById('dimensions')?.scrollIntoView({ block: 'start', behavior: 'instant' })
     }} classNames={{ title: 'drawer-title' }}>
     {inspection && <InspectionBody key={`${inspection.kind}:${inspection.id}`} dataset={dataset} results={results} band={band} estimator={estimator}
       onCompare={onCompare && (() => { comparing.current = true; onCompare() })}

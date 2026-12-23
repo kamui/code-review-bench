@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import type { ReactNode } from 'react'
 import { ActionIcon, Alert, Anchor, Badge, Button, Checkbox, Container, Group, Loader, Paper, Popover,
   SegmentedControl, Select, Stack, Switch, Table, Tabs, Text, TextInput, Title, Tooltip, VisuallyHidden, useComputedColorScheme, useMantineColorScheme } from '@mantine/core'
@@ -16,7 +16,7 @@ import type { ExplorerSearch, Inspection, Section } from '../lib/view'
 import { Chart, Mark, seriesColor, SeriesGrouping, setupParts } from './Chart'
 import { EvidenceDrawer } from './EvidenceDrawer'
 import { MethodologyViews } from './MethodologyViews'
-import { Overview } from './Overview'
+import { Overview, type OverviewHandle } from './Overview'
 import { costNote, costText, Disclosure, glossary, Notes, notesFor, PeerNote, Tag, Value } from './Reading'
 import { VendorMark } from './VendorMark'
 
@@ -115,6 +115,7 @@ export function Dashboard({ dataset: recorded, page, search, onSearch, now = new
   const plotted = axis === 'cost' ? 'doubt' : axis
   const legacySetups = search.chart === 'setups'
   const [setupAxis, setSetupAxis] = useState<Axis>(legacySetups ? axis : 'cost')
+  const overview = useRef<OverviewHandle>(null)
   const [paired, setPaired] = useState(false)
   const plotAgainst = (value: string | null) => {
     const next = axes.find(item => item === value)
@@ -321,7 +322,7 @@ export function Dashboard({ dataset: recorded, page, search, onSearch, now = new
               {activeFilters.map(item => <button type="button" key={item.label} className="filter-chip" onClick={item.clear} aria-label={`Remove filter ${item.label}`}>{item.label}<X size={12} aria-hidden="true" /></button>)}
               <Link className="filter-link" to="/tasks">Edit filters</Link>
             </div>}
-            <Overview onCompare={openComparison} publishedCount={grouping === 'model' ? hero.models : hero.methods} onRestore={restoreSelection} grouping={grouping} summaries={summaries} detection={detection} axis={plotted} paired={paired}
+            <Overview ref={overview} onCompare={openComparison} publishedCount={grouping === 'model' ? hero.models : hero.methods} onRestore={restoreSelection} grouping={grouping} summaries={summaries} detection={detection} axis={plotted} paired={paired}
               comparison={<Select size="sm" aria-label="Second chart measure" allowDeselect={false} value={plotted} onChange={plotAgainst} data={plotChoices} />} onTable={tab => { onSearch({ chart: legacySetups ? undefined : search.chart, dimension: unlessDefault(tab, 'detection') }, 'dimensions'); document.getElementById('dimensions')?.scrollIntoView() }} matching={{ included: matchedRefuted.included.length, excluded: matchedRefuted.excluded.length }}
               basis={{ problems: coverage.bands[band], known: coverage.bands.all, prs: shared.length, awaiting: candidateCount }} onSelect={id => inspect('scorecard')({ kind: 'configuration', id })} />
           </div>
@@ -337,7 +338,7 @@ export function Dashboard({ dataset: recorded, page, search, onSearch, now = new
               {differing.length > 0 && <li>Setups also differ in {differing.join(', ')}, so a gap between two setups includes those. Compare setups, below, lists the values.</li>}</ul></Disclosure></div>
           </div>
         </Paper>
-        <MethodologyViews compareA={search.compareA} compareB={search.compareB}
+        <MethodologyViews onPlotPair={(a, b) => overview.current?.plotPair(a, b)} compareA={search.compareA} compareB={search.compareB}
           onCompare={(compareA, compareB) => onSearch({ compareA, compareB }, 'dimensions')}
           fullTable={<div id="review-setups" className="full-table">
         <details className="chart-guide setup-comparison" open={legacySetups || undefined}>

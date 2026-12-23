@@ -657,6 +657,8 @@ function Scatter({ letters, paired, onClearGroup, grouping, points, found, dimen
       {labels.map(({ id, box }) => <rect key={`backing-${id}`} x={box.left} y={box.top} width={box.right - box.left} height={box.bottom - box.top}
         fill="var(--panel)" pointerEvents="none" />)}
       {ordered.filter(point => point !== markedPoint && !spotlight && groupOf(point) === active).map(point => <circle key={point.summary.configuration.id} cx={sx(point)} cy={py(point.y)} r={8} className="mark-ring peer-ring" />)}
+      {ordered.filter(point => letter(point) && point !== markedPoint).map(point =>
+        <circle key={point.summary.configuration.id} cx={sx(point)} cy={py(point.y)} r={8} className="mark-ring" style={{ stroke: color(point) }} />)}
       {markedPoint && <circle cx={sx(markedPoint)} cy={py(markedPoint.y)} r={9} className="mark-ring" style={{ stroke: color(markedPoint) }} />}
       <ChartPoints letters={letters} onClearGroup={selected ? onClearGroup : undefined} found={found} onOverlap={setChoices} color={color} points={ordered} axis={axis} x={sx} y={py} muted={outside} onSelect={onSelect} interactions={interactions} />
       {labels.map(label => {

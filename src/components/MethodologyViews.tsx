@@ -1,18 +1,16 @@
 import { useContext, useState } from 'react'
 import type { ReactNode } from 'react'
-import { useMediaQuery } from '@mantine/hooks'
-import { ArrowLeftRight, ArrowUp, ChartNoAxesCombined, ChevronDown, CircleCheck, ScanSearch, TableProperties } from 'lucide-react'
-import type { OptionsFilter } from '@mantine/core'
-import { Group, Menu, Paper, Select, Stack, Switch, Table, Tabs, Text, Title } from '@mantine/core'
+import { ArrowLeftRight, ArrowUp, ChartNoAxesCombined, ChevronDown, ChevronRight, CircleCheck, ScanSearch, TableProperties } from 'lucide-react'
+import { Combobox, Group, Menu, Paper, Select, Stack, Switch, Table, Tabs, Text, Title, VisuallyHidden, useCombobox } from '@mantine/core'
 import type { Configuration, Dataset } from '../lib/data'
 import { bandLabels, compact, conditionDifferences, detectionLabel, foundLabels, duration, estimatorLabels, lowerFirst, measured, percent, perReview, points, reading, scaled, share } from '../lib/metrics'
 import type { DetectionView, Reading } from '../lib/metrics'
 import { bands, candidates as pendingFamilies, conditionalMetrics, estimators, matched, orderingConflicts, overviewOrder, pairwise, pendingCandidates, preExistingLabels, recommend, referenceCoverage } from '../lib/scoring'
-import type { ConditionalMetric, Estimator, PreExistingLabel, Scorecard, Selection } from '../lib/scoring'
+import type { ConditionalMetric, Estimator, Pairwise, PreExistingLabel, Scorecard, Selection } from '../lib/scoring'
 import { comparisonPair, scorecardTabs } from '../lib/view'
 import type { Inspection, ScorecardTab, Section } from '../lib/view'
 import { ClaimLabels } from './ClaimLabels'
-import { compactSetupLabel, seriesColor, SeriesGrouping, SetupName, setupLabel, setupParts } from './Chart'
+import { compactSetupLabel, Mark, seriesColor, SeriesGrouping, SetupName, setupLabel, setupParts } from './Chart'
 import { costNote, costText, DataTable, Disclosure, Referenced, Rich, Value } from './Reading'
 import { SeriousMisses } from './SeriousMisses'
 import type { Column } from './Reading'
@@ -33,7 +31,8 @@ function harm(card: Scorecard): Reading {
   return { text: 'Unavailable', reason: bound.kind === 'observed' ? `${unsafe} unsafe among ${safe + unsafe} assessed remedies so far. ${bound.reason}` : bound.reason }
 }
 
-export function MethodologyViews({ fullTable, dataset, configurations, cards, selection, detection, now, onInspect, tab, onTab, compareA, compareB, onCompare }: {
+export function MethodologyViews({ fullTable, dataset, configurations, cards, selection, detection, now, onInspect, tab, onTab, compareA, compareB, onPlotPair, onCompare }: {
+  onPlotPair?: (a: string, b: string) => void
   compareA?: string; compareB?: string; onCompare: (a: string, b: string) => void
   fullTable?: ReactNode; dataset: Dataset; configurations: Configuration[]; cards: Scorecard[]; selection: Selection; detection: DetectionView; now: Date
   onInspect: (inspection: Inspection, section?: Section) => void; tab: ScorecardTab; onTab: (tab: ScorecardTab) => void
@@ -68,16 +67,14 @@ export function MethodologyViews({ fullTable, dataset, configurations, cards, se
     .flatMap(item => pendingFamilies(item, selection.concern).map(family => ({ taskId: item.id, family })))
   const samples = rows.flatMap(row => row.card.advice.dossiers).flatMap(dossier => dossier.sample ?? [])
     .filter((sample, index, all) => all.findIndex(other => JSON.stringify(other) === JSON.stringify(sample)) === index)
-  const smallScreen = useMediaQuery('(max-width: 420px)')
-  const choices = byName.map(({ configuration }) => ({
-    value: configuration.id, label: smallScreen ? compactSetupLabel(configuration) : setupLabel(configuration),
-  }))
-  const filterChoices: OptionsFilter = ({ options, search }) => {
-    const query = search.trim().toLowerCase()
-    return options.filter(option => 'value' in option && (option.label.toLowerCase().includes(query) || short(option.value).toLowerCase().includes(query)))
-  }
+  const choices = byName.map(row => row.configuration)
   const { a, b } = comparisonPair(rows, compareA, compareB)
+  const plotPair = a && b && onPlotPair && [a, b].every(row =>
+    row.card.cost.perTrial.kind !== 'unavailable' && row.card.detection[band][estimator].kind === 'available')
+    ? () => onPlotPair(key(a), key(b)) : undefined
   const comparison = a && b ? pairwise(a.card, b.card, band) : null
+  const gap = comparison && reading(comparison.full[estimator].delta, value => signed(value * 100))
+  const pairProblems = comparison && referenceCoverage(dataset, { ...selection, taskIds: comparison.taskIds }).bands[band]
   const omissionRange = comparison ? measured(comparison.omissionRange[estimator]) : null
   const differences = a && b ? conditionDifferences([a.configuration, b.configuration]) : []
   const advice = a && b ? recommend(dataset, a.card, b.card, selection) : null
@@ -109,7 +106,9 @@ export function MethodologyViews({ fullTable, dataset, configurations, cards, se
   }
   return <Paper withBorder radius="lg" className="methodology-panel" id="dimensions">
     <div className="dimension-head"><Title order={3}>Full numbers</Title>
-      {tab === 'comparison' && rows.length > 0 && <a className="measure-link" href="#measure-lead">Charts<ArrowUp size={14} aria-hidden="true" /></a>}
+      {tab === 'comparison' && rows.length > 0 && <a className="measure-link" href="#measure-lead" onClick={event => {
+        if (!event.metaKey && !event.ctrlKey && !event.shiftKey && !event.altKey) plotPair?.()
+      }}>{plotPair ? 'Plot A/B' : 'Charts'}<ArrowUp size={14} aria-hidden="true" /></a>}
       {tab !== 'comparison' && <Text className="subsection-lede">Rows start with the setup that found the most known problems. Numbered notes appear below each table.</Text>}</div>
     <Tabs value={tab} onChange={changeTab} className="dimension-tabs">
       <Select className="dimension-select" aria-label="Measure" size="sm" maxDropdownHeight={316} allowDeselect={false} value={tab} onChange={changeTab}
@@ -284,19 +283,21 @@ export function MethodologyViews({ fullTable, dataset, configurations, cards, se
         </Table></Table.ScrollContainer> : <div className="empty-state" role="status">Every reference family on the selected PRs has an eligibility ruling.</div>}
       </Stack></Tabs.Panel>
 
-      <Tabs.Panel value="comparison" ><Stack>
-        <div className="comparison-pickers" id="comparison-pickers" tabIndex={-1} role="group" aria-label="Compare setups">
-          <Select label="Setup A" searchable filter={filterChoices} nothingFoundMessage="No matching setup" spellCheck={false} allowDeselect={false} value={a?.configuration.id ?? null}
-            data={choices}
-            onChange={id => { if (id && a && b) onCompare(id, id === key(b) ? key(a) : key(b)) }} />
-          <Select id="comparison-b" label="Setup B" searchable filter={filterChoices} nothingFoundMessage="No matching setup" spellCheck={false} allowDeselect={false} value={b?.configuration.id ?? null}
-            data={choices.filter(choice => choice.value !== a?.configuration.id)}
-            onChange={id => { if (id && a) onCompare(key(a), id) }} />
-        </div>
-        {!comparison || !a || !b ? <Text>Select at least two setups.</Text> : <>
+      <Tabs.Panel value="comparison"><Stack className="pair-details">
+        {!comparison || !gap || !a || !b ? <Text>Include at least two setups in Filters to compare them.</Text> : <>
+          <div className="pair-actions">
+            <span>{pairProblems} {band === 'all' ? 'known' : scope} problem{pairProblems === 1 ? '' : 's'} in {comparison.taskIds.length} of {selection.taskIds.length} PRs</span>
+            <button type="button" className="text-button" onClick={() => onCompare(key(b), key(a))}>
+              <ArrowLeftRight size={14} aria-hidden="true" />Swap A/B
+            </button>
+          </div>
+          <VisuallyHidden role="status" aria-atomic="true">A, {setupLabel(a.configuration)}. B, {setupLabel(b.configuration)}. Detection gap, A minus B, {gap.text}. {gap.reason}</VisuallyHidden>
           <Table className="comparison-summary" aria-label="Setup comparison">
-            <Table.Thead><Table.Tr><Table.Th scope="col">Measure</Table.Th>
-              {[a, b].map(side => <Table.Th scope="col" key={key(side)}><SetupName configuration={side.configuration} /></Table.Th>)}
+            <Table.Thead id="comparison-pickers" tabIndex={-1}><Table.Tr><Table.Th scope="col">Measure</Table.Th>
+              <Table.Th scope="col"><SetupPicker side="A" current={a.configuration} other={key(b)} options={choices}
+                onSelect={id => onCompare(id, key(b))} /></Table.Th>
+              <Table.Th scope="col"><SetupPicker side="B" current={b.configuration} other={key(a)} options={choices}
+                onSelect={id => onCompare(key(a), id)} /></Table.Th>
             </Table.Tr></Table.Thead>
             <Table.Tbody>
               <Table.Tr><Table.Th scope="row">{foundLabels[band]}<small>{estimatorLabels[estimator]}</small></Table.Th>
@@ -319,21 +320,17 @@ export function MethodologyViews({ fullTable, dataset, configurations, cards, se
           <Text size="xs" c="dimmed" className="footnote">{[a, b].some(side => side.card.cost.perTrial.kind === 'atLeast') && 'Min means actual cost may be higher. '}{costNote([a.configuration, b.configuration])}</Text>
           <div className="comparison-gap">
             <strong>Detection gap</strong>
-            <span>{setupLabel(a.configuration)} minus {setupLabel(b.configuration)}</span>
-            <b><Value cell={reading(comparison.full[estimator].delta, value => signed(value * 100))} /></b>
+            <span>A minus B</span>
+            <b><Value cell={gap} /></b>
           </div>
-          <Text size="sm" c="dimmed">Across shared PRs with {scope} references, setup A found a higher share on {comparison.wins}, tied on {comparison.ties} and found a lower share on {comparison.losses}.
-            {comparison.pending > 0 && ` Pending comparisons on ${comparison.pending} PRs.`}
-            {comparison.aggregationSensitive.kind === 'available' && comparison.aggregationSensitive.value && ' The two averages order these setups differently.'}</Text>
+          <DeltaPlot comparison={comparison} name={name} colorA={tint(a)} colorB={tint(b)} onInspect={id => onInspect({ kind: 'task', id })} />
+          {comparison.pending > 0 && <Text size="sm">Pending comparisons on {comparison.pending} PRs.</Text>}
+          {comparison.aggregationSensitive.kind === 'available' && comparison.aggregationSensitive.value && <Text size="sm">The two averages order these setups differently.</Text>}
           <Disclosure title="How weighting and individual PRs affect the gap">
             {estimators.map(average => <Text size="sm" key={average}>{detectionLabel({ band, estimator: average })} · <Value cell={reading(comparison.full[average].delta, value => signed(value * 100))} /></Text>)}
             {omissionRange && <Text size="sm" c="dimmed">Leaving one PR out at a time gives a range of {signed(omissionRange.low * 100)} to {signed(omissionRange.high * 100)}. This measures sensitivity to these PRs, not a confidence interval.</Text>}
           </Disclosure>
           {[a, b].map(side => side.card.detection[band].zeroCredit.reason && <Text size="sm" key={side.configuration.id}>{side.configuration.short}: {side.card.detection[band].zeroCredit.reason}</Text>)}
-          <DeltaPlot rows={comparison.rows.flatMap(row => {
-            const value = points(row.delta)
-            return value === null ? [] : [{ id: row.taskId, label: name(row.taskId), delta: value }]
-          })} a={setupLabel(a.configuration)} b={setupLabel(b.configuration)} />
           {advice && <div className="compare-block"><Text size="sm" fw={700}>What the evidence supports</Text>{recommendation('Serious-impact preference', advice.impact)}{recommendation('Claim-reliability preference', advice.reliability)}
             <Text size="xs" c="dimmed" className="footnote">A preference is limited to its own dimension. Nothing here names a best setup overall.</Text></div>}
           <div className="compare-block"><Text size="sm" fw={700}>Comparison conditions</Text>
@@ -370,20 +367,89 @@ export function MethodologyViews({ fullTable, dataset, configurations, cards, se
   </Paper>
 }
 
-function DeltaPlot({ rows, a, b }: { rows: { id: string; label: string; delta: number }[]; a: string; b: string }) {
+function SetupPicker({ side, current, other, options, onSelect }: {
+  side: 'A' | 'B'; current: Configuration; other: string; options: Configuration[]; onSelect: (id: string) => void
+}) {
+  const grouping = useContext(SeriesGrouping)
+  const [search, setSearch] = useState('')
+  const picker = useCombobox({
+    onDropdownOpen: () => {
+      picker.focusSearchInput()
+      picker.updateSelectedOptionIndex('active', { scrollIntoView: true })
+    },
+    onDropdownClose: () => {
+      picker.resetSelectedOption()
+      setSearch('')
+    },
+  })
+  const terms = search.trim().toLowerCase().split(/\s+/)
+  const matches = options.filter(option => {
+    const name = `${setupLabel(option)} ${compactSetupLabel(option)}`.toLowerCase()
+    return terms.every(term => name.includes(term))
+  })
+  return <Combobox store={picker} width="min(340px, calc(100vw - 24px))" returnFocus onOptionSubmit={id => {
+    onSelect(id)
+    picker.closeDropdown()
+  }}>
+    <Combobox.Target targetType="button" aria-expanded={picker.dropdownOpened}>
+      <button type="button" className="setup-picker" onClick={() => picker.toggleDropdown()}>
+        <span className="picker-heading"><Mark configuration={current} color={seriesColor(current, grouping)} size={8} />Setup {side}<ChevronDown size={14} aria-hidden="true" /></span>
+        <SetupName configuration={current} mark={false} />
+      </button>
+    </Combobox.Target>
+    <Combobox.Dropdown className="setup-options">
+      <section aria-label={`Choose setup ${side}`}>
+        <Combobox.Search aria-label={`Search for setup ${side}`} placeholder="Search methods and models" spellCheck={false}
+          value={search} onChange={event => { setSearch(event.currentTarget.value); picker.updateSelectedOptionIndex() }}
+          onKeyDown={event => {
+            if (event.key === 'Tab') {
+              picker.closeDropdown()
+              picker.targetRef.current?.focus()
+            }
+          }} />
+        <Combobox.Options aria-label={`Setup ${side}`}>
+          {matches.length ? matches.map(option =>
+            <Combobox.Option key={option.id} value={option.id} active={option.id === current.id} disabled={option.id === other}>
+              <SetupName configuration={option} />
+              {option.id === other && <span>Already {side === 'A' ? 'B' : 'A'}</span>}
+            </Combobox.Option>) : <Combobox.Empty>No matching setup</Combobox.Empty>}
+        </Combobox.Options>
+      </section>
+    </Combobox.Dropdown>
+  </Combobox>
+}
+
+function DeltaPlot({ comparison, name, colorA, colorB, onInspect }: {
+  comparison: Pairwise; name: (id: string) => string; colorA: string; colorB: string; onInspect: (id: string) => void
+}) {
+  const rows = comparison.rows.flatMap(row => {
+    const delta = points(row.delta)
+    return delta === null ? [] : [{ id: row.taskId, delta }]
+  }).sort((left, right) => right.delta - left.delta)
   if (!rows.length) return null
   const limit = Math.max(25, ...rows.map(row => Math.abs(row.delta)))
-  const at = (value: number) => 50 + value / limit * 50
-  return <div className="delta-plot" role="list" aria-label="A minus B detection difference per PR">
-    <div className="delta-head" aria-hidden="true"><span /><span className="delta-sides"><span><b>← B higher</b>{b}</span><span><b>A higher →</b>{a}</span></span></div>
-    {[...rows].sort((left, right) => right.delta - left.delta).map(row => <div role="listitem" key={row.id} className="delta-row"
-      aria-label={`${row.label}: ${signed(row.delta)}`}>
-      <span className="delta-label">{row.label}</span>
-      <span className="delta-track" aria-hidden="true"><span className="delta-zero" />
-        <span className="delta-bar" style={{ left: `${Math.min(50, at(row.delta))}%`, width: `${Math.abs(at(row.delta) - 50)}%` }} />
-        <span className={row.delta > 1e-9 ? 'delta-dot positive' : row.delta < -1e-9 ? 'delta-dot negative' : 'delta-dot'} style={{ left: `${at(row.delta)}%` }} /></span>
-      <span className="delta-value">{signed(row.delta)}</span>
-    </div>)}
+  return <div className="delta-plot">
+    <div className="delta-head"><span>Pull request</span><span className="delta-sides">
+      <span><b style={{ color: colorB }}>B higher</b> {comparison.losses} PR{comparison.losses === 1 ? '' : 's'}</span>
+      <span>Tied {comparison.ties}</span>
+      <span><b style={{ color: colorA }}>A higher</b> {comparison.wins} PR{comparison.wins === 1 ? '' : 's'}</span>
+    </span><span>Gap</span></div>
+    <ul aria-label="A minus B detection difference per PR">
+      {rows.map(({ id, delta }) => {
+        const offset = delta / limit * 50
+        const color = delta > 0 ? colorA : colorB
+        return <li key={id}>
+          <button type="button" className="text-button delta-row" onClick={() => onInspect(id)} aria-description="Inspect pull request evidence">
+            <span className="delta-label">{name(id)}<ChevronRight size={14} aria-hidden="true" /></span>
+            <span className="delta-track" aria-hidden="true">
+              <span className="delta-bar" style={{ left: `${50 + Math.min(0, offset)}%`, width: `${Math.abs(offset)}%`, background: color }} />
+              <span className="delta-dot" style={{ left: `${50 + offset}%`, background: delta ? color : undefined }} />
+            </span>
+            <span className="delta-value">{delta ? signed(delta) : 'Tie'}</span>
+          </button>
+        </li>
+      })}
+    </ul>
   </div>
 }
 

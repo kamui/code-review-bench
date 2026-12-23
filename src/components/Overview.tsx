@@ -1,7 +1,7 @@
-import { useState } from 'react'
+import { useImperativeHandle, useState } from 'react'
 import { VisuallyHidden } from '@mantine/core'
 import { useMediaQuery } from '@mantine/hooks'
-import type { CSSProperties, FocusEvent, MouseEvent, ReactNode } from 'react'
+import type { CSSProperties, FocusEvent, MouseEvent, ReactNode, Ref } from 'react'
 import { ArrowDown, ArrowRight, ArrowUp, ChevronDown, ChevronUp } from 'lucide-react'
 import type { ScorecardTab } from '../lib/view'
 import { linearScale, logScale, position, ticks, tipPlace } from '../lib/chart'
@@ -61,7 +61,10 @@ const weight = ({ band, estimator }: DetectionView, { problems, prs }: Basis) =>
 const tables: Record<Column, ScorecardTab> = { detection: 'detection', claims: 'reliability', doubt: 'reliability', cost: 'usage', time: 'usage' }
 const orderText: Record<Column, string> = { detection: 'Most first', claims: 'Most first', doubt: 'Fewest first', cost: 'Lowest first', time: 'Shortest first' }
 
-export function Overview({ onCompare, publishedCount, onRestore, summaries, detection, axis, matching, basis, onSelect, onTable, grouping = 'model', paired, comparison }: {
+export type OverviewHandle = { plotPair: (a: string, b: string) => void }
+
+export function Overview({ ref, onCompare, publishedCount, onRestore, summaries, detection, axis, matching, basis, onSelect, onTable, grouping = 'model', paired, comparison }: {
+  ref?: Ref<OverviewHandle>
   onCompare?: (first?: string, second?: string) => void
   publishedCount?: number; onRestore?: () => void; grouping?: 'model' | 'method'; paired?: boolean; comparison?: ReactNode
   summaries: Summary[]; detection: DetectionView; axis: ChartAxis; matching: { included: number; excluded: number }; basis: Basis; onSelect: (id: string) => void; onTable?: (tab: ScorecardTab) => void
@@ -72,6 +75,16 @@ export function Overview({ onCompare, publishedCount, onRestore, summaries, dete
   const [focus, setFocus] = useState<string | null>(null)
   const [pinned, setPinned] = useState<string | null>(null)
   const [opened, setOpened] = useState<Column[]>([])
+  const [plotRevision, setPlotRevision] = useState(0)
+  useImperativeHandle(ref, () => ({
+    plotPair(a, b) {
+      setPicks([a, b])
+      setShowMinimums(false)
+      setPinned(null)
+      setFocus(null)
+      setPlotRevision(revision => revision + 1)
+    },
+  }), [])
   const phone = useMediaQuery('(max-width: 700px)')
   const wide = useMediaQuery('(min-width: 1001px)')
   const tall = useMediaQuery('(min-height: 840px)')
@@ -179,7 +192,7 @@ export function Overview({ onCompare, publishedCount, onRestore, summaries, dete
             <div className="panel-title"><div className="panel-measure"><h4>{secondLabel}</h4>{comparison}</div>{reviewShare}</div>
           </>}
         </header>
-        <Chart key={grouping} onCompare={onCompare} chosen={chosen} onPick={setPicks} highlightMinimums={canHighlight && showMinimums} publishedCount={publishedCount} grouping={grouping} sharedKey={wide === false || sideBySide} summaries={summaries} detection={detection} matching={matching} axis="cost" beside={second} paired={sideBySide} view="tradeoff"
+        <Chart key={`${grouping}-${plotRevision}`} onCompare={onCompare} chosen={chosen} onPick={setPicks} highlightMinimums={canHighlight && showMinimums} publishedCount={publishedCount} grouping={grouping} sharedKey={wide === false || sideBySide} summaries={summaries} detection={detection} matching={matching} axis="cost" beside={second} paired={sideBySide} view="tradeoff"
           comparison={!sideBySide && <header className="comparison-head"><div><h3 id="measure-comparison" tabIndex={-1}>{secondLabel} vs {foundLabels[detection.band]}</h3>{reviewShare}</div>{comparison}</header>} height={chartHeight} onSelect={onSelect} linked={{ id: active, point: setFocus, pin }}
           guide={<><GuideItem label="Terms"><KeyTerms terms={['Review setup', 'Known problem', 'Impact band', 'Problems or PRs weighted equally', 'Refuted or unproven', 'Admitted review']} /></GuideItem>
             <GuideItem label="Comparison">{basis.known} known problems across the shared PRs.{basis.awaiting > 0 && ` ${basis.awaiting} pending candidate${basis.awaiting === 1 ? '' : 's'}.`}</GuideItem>

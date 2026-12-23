@@ -80,6 +80,27 @@ describe('scorecard page on the fixture', () => {
     expect(markup(fixture, 'scorecard', { dimension: 'comparison' })).toContain('class="measure-link" href="#measure-lead"')
   })
 
+  test('places the setup pickers over the values and only offers to plot a measurable pair', () => {
+    const pair = (compareB: string) => markup(fixture, 'scorecard', { dimension: 'comparison', compareA: 'steady', compareB })
+    const available = pair('risky')
+    const header = available.split('aria-label="Setup comparison"')[1]?.split('</thead>')[0] ?? ''
+    expect(text(header)).toMatch(/Setup A .*Fixture A.*Setup B .*Fixture A/)
+    expect(available).toContain('Plot A/B')
+    expect(pair('waiting')).not.toContain('Plot A/B')
+    expect(text(markup(fixture, 'scorecard', { setups: 'steady', dimension: 'comparison' }))).toContain('Include at least two setups')
+  })
+
+  test('shows per-PR evidence in the same direction as the selected pair', () => {
+    const gap = (compareA: string, compareB: string) => {
+      const html = markup(fixture, 'scorecard', { dimension: 'comparison', compareA, compareB })
+      const plot = html.split('class="delta-plot"')[1]?.split('</ul>')[0] ?? ''
+      expect(plot.match(/aria-description="Inspect pull request evidence"/g)).toHaveLength(2)
+      return text(plot)
+    }
+    expect(gap('steady', 'selective')).toContain('+100.0 points')
+    expect(gap('selective', 'steady')).toContain('−100.0 points')
+  })
+
   test('preserves the pair in a shared comparison and replaces unavailable or duplicate setups', () => {
     const setupNames = (compareA: string, compareB: string) => {
       const html = markup(fixture, 'scorecard', { dimension: 'comparison', setups: 'steady,risky', compareA, compareB })
