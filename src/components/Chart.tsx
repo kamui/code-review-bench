@@ -749,7 +749,7 @@ function Tooltip({ pinned, point, measure, axes, element }: { pinned: boolean; p
       const label = axis === 'doubt' ? 'Reviews affected' : bounded && axis === 'cost' ? 'Minimum cost per trial' : shortAxis[axis]
       return row(axis, label, formatMetric(axis, metric, point.starred, bounded && axis !== 'cost'), note)
     }),
-    axes.includes('time') && summary.time && <span key="time" className="tip-note">Mean {duration(summary.time.mean)} · middle 50% {duration(summary.time.q1)} to {duration(summary.time.q3)} · {summary.time.reviews} timed trials</span>,
+    axes.includes('time') && summary.time && <span key="time-distribution" className="tip-note">Mean {duration(summary.time.mean)} · middle 50% {duration(summary.time.q1)} to {duration(summary.time.q3)} · {summary.time.reviews} timed trials</span>,
     row('count', `Trials admitted, ${summary.tasks} PRs`, `${summary.admitted} of ${summary.trials}`, summary.completed < summary.trials && `${summary.completed} complete`),
     !summary.configuration.builtin && row('skill', 'Skill', skillReleaseLabel([summary.configuration])),
     <span className="tip-keys" key="keys">{pinned ? 'Arrows move within the group. Esc clears it.' : 'Arrows move. Esc hides details.'} Enter opens evidence.</span>,
