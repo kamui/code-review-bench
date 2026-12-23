@@ -67,6 +67,7 @@ export function Overview({ onCompare, publishedCount, onRestore, summaries, dete
   summaries: Summary[]; detection: DetectionView; axis: ChartAxis; matching: { included: number; excluded: number }; basis: Basis; onSelect: (id: string) => void; onTable?: (tab: ScorecardTab) => void
 }) {
   const [tipState, setTip] = useState<Tip | null>(null)
+  const [picks, setPicks] = useState<string[]>([])
   const [showMinimums, setShowMinimums] = useState(false)
   const [focus, setFocus] = useState<string | null>(null)
   const [pinned, setPinned] = useState<string | null>(null)
@@ -82,6 +83,8 @@ export function Overview({ onCompare, publishedCount, onRestore, summaries, dete
   const limit = phone ? firstRows.phone : firstRows.wide
   const active = focus ?? pinned
   const pin = (id: string) => setPinned(current => current === id ? null : id)
+  const chosen = picks.flatMap(id => summaries.find(summary => summary.configuration.id === id && summary.detection !== null)?.configuration ?? [])
+  if (chosen.length !== picks.length) setPicks(chosen.map(setup => setup.id))
   if (!summaries.length) return <EmptySelection onRestore={onRestore} />
   const shown = summaries.map(summary => summary.configuration)
   const ordered = (column: Column) => overviewOrder(summaries, summary => ({ name: summary.configuration.short, card: summary.card }),
@@ -176,7 +179,7 @@ export function Overview({ onCompare, publishedCount, onRestore, summaries, dete
             <div className="panel-title"><div className="panel-measure"><h4>{secondLabel}</h4>{comparison}</div>{reviewShare}</div>
           </>}
         </header>
-        <Chart key={grouping} onCompare={onCompare} highlightMinimums={canHighlight && showMinimums} publishedCount={publishedCount} grouping={grouping} sharedKey={wide === false || sideBySide} summaries={summaries} detection={detection} matching={matching} axis="cost" beside={second} paired={sideBySide} view="tradeoff"
+        <Chart key={grouping} onCompare={onCompare} chosen={chosen} onPick={setPicks} highlightMinimums={canHighlight && showMinimums} publishedCount={publishedCount} grouping={grouping} sharedKey={wide === false || sideBySide} summaries={summaries} detection={detection} matching={matching} axis="cost" beside={second} paired={sideBySide} view="tradeoff"
           comparison={!sideBySide && <header className="comparison-head"><div><h3 id="measure-comparison" tabIndex={-1}>{secondLabel} vs {foundLabels[detection.band]}</h3>{reviewShare}</div>{comparison}</header>} height={chartHeight} onSelect={onSelect} linked={{ id: active, point: setFocus, pin }}
           guide={<><GuideItem label="Terms"><KeyTerms terms={['Review setup', 'Known problem', 'Impact band', 'Problems or PRs weighted equally', 'Refuted or unproven', 'Admitted review']} /></GuideItem>
             <GuideItem label="Comparison">{basis.known} known problems across the shared PRs.{basis.awaiting > 0 && ` ${basis.awaiting} pending candidate${basis.awaiting === 1 ? '' : 's'}.`}</GuideItem>

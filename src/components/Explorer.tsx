@@ -222,6 +222,10 @@ export function Dashboard({ dataset: recorded, page, search, onSearch, now = new
     change && { label: `Change: ${change}`, clear: () => setChange(null) }, technology && { label: `Technology: ${technology}`, clear: () => setTechnology(null) },
     concern && { label: `Task concern: ${concern}`, clear: () => setConcern(null) }, findingConcern && { label: `Findings: ${findingConcern}`, clear: () => setFindingConcern(null) },
   ].flatMap(item => item ? [item] : [])
+  const experimentSwitch = experiments.ids.size > 0 && <Switch size="sm" withThumbIndicator={false} className="experiments-switch" checked={includeExperiments}
+    onChange={event => toggleExperiments(event.currentTarget.checked)}
+    label={compactTotals ? 'Skill experiments' : 'Include skill experiments'}
+    description={`${experiments.methods} · ${plural(experiments.ids.size, 'setup')} · ${plural(experiments.graded, 'graded review')}`} />
   const hero = heroCounts(dataset)
   const excluded = grouping === 'model' ? experimentOnly.map(model => model.label)
     : [...new Set(dataset.configurations.filter(item => item.experimental && !configurations.some(other => other.method === item.method)).map(methodName))]
@@ -254,10 +258,7 @@ export function Dashboard({ dataset: recorded, page, search, onSearch, now = new
             </dl>
           </div>
           <div className="edition-actions">
-            {experiments.ids.size > 0 && <Switch size="sm" withThumbIndicator={false} className="experiments-switch" checked={includeExperiments}
-              onChange={event => toggleExperiments(event.currentTarget.checked)}
-              label={compactTotals ? 'Skill experiments' : 'Include skill experiments'}
-              description={`${experiments.methods} · ${plural(experiments.ids.size, 'setup')} · ${plural(experiments.graded, 'graded review')}`} />}
+            {!narrow && experimentSwitch}
             {!status.complete || unresolved
               ? <div className="intro-meta"><StatusNotice label={status.label} limits={status.limits} unresolved={unresolved}>
                 <p className="status-summary">Claude Opus 5.5 graded these reviews, including those written by Claude models.{dataset.evidence.audit.state !== 'assessed' && ' The audit of its grades has not passed yet.'} <Link to="/methodology">How the benchmark is run and judged</Link></p>
@@ -280,6 +281,7 @@ export function Dashboard({ dataset: recorded, page, search, onSearch, now = new
               onChange={event => setPaired(event.currentTarget.checked)} />
           </div>
           <div className="filter-bar" data-open={optionsOpen || undefined}>
+            {narrow && experimentSwitch}
             <div className="measure-controls">
               <Select label="Impact band" size="sm" styles={{ wrapper: { width: 200 } }} allowDeselect={false} value={band} data={bands.filter(value => coverage.bands[value] > 0 || value === band).map(value => ({ value, label: `${bandLabels[value]} (${coverage.bands[value]})` }))}
                 onChange={value => { const next = bands.find(item => item === value); if (next) onSearch({ band: unlessDefault(next, 'serious') }, 'scorecard') }} />
@@ -312,6 +314,9 @@ export function Dashboard({ dataset: recorded, page, search, onSearch, now = new
             </div>
           </div>
           <div className="chart-main">
+            {narrow && includeExperiments && experiments.ids.size > 0 && <div className="chart-context">
+              <button type="button" className="filter-chip" onClick={() => toggleExperiments(false)} aria-label="Remove skill experiments">Skill experiments<X size={12} aria-hidden="true" /></button>
+            </div>}
             {activeFilters.length > 0 && <div className="chart-context">
               {activeFilters.map(item => <button type="button" key={item.label} className="filter-chip" onClick={item.clear} aria-label={`Remove filter ${item.label}`}>{item.label}<X size={12} aria-hidden="true" /></button>)}
               <Link className="filter-link" to="/tasks">Edit filters</Link>

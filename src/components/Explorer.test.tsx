@@ -346,6 +346,20 @@ describe('overview', () => {
     expect(linked.match(/class="comparison-head".*?<\/header>/)?.[0]).not.toContain('Share of admitted reviews')
   })
 
+  test('the desktop cost key shows affected reviews even when the second chart shows time', () => {
+    const stacked = renderToStaticMarkup(<MantineProvider><Chart summaries={summaries} detection={{ band: 'all', estimator: 'equalProblem' }}
+      axis="cost" beside="time" view="tradeoff" sharedKey={false} matching={{ included: 0, excluded: 0 }} onSelect={() => {}}
+      chosen={selected.slice(0, 2)} onPick={() => {}} onCompare={() => {}} /></MantineProvider>)
+    const keys = stacked.match(/<aside class="method-key".*?<\/aside>/g) ?? []
+    expect(keys).toHaveLength(2)
+    expect(text(keys[0]!)).toContain('Found Cost Affected')
+    expect(keys[0]).toContain('aria-label="What are affected reviews?"')
+    expect(keys[0]).toContain('aria-label="Compare A/B"')
+    expect(keys[0]?.match(/from comparison"/g)).toHaveLength(2)
+    expect(text(keys[1]!)).toContain('Found Time')
+    expect(keys[1]).not.toContain('Compare A/B')
+  })
+
   test('side by side shares one model key with both measures', () => {
     const paired = renderToStaticMarkup(<MantineProvider><Chart summaries={summaries} detection={{ band: 'all', estimator: 'equalProblem' }}
       axis="cost" view="tradeoff" paired matching={{ included: 0, excluded: 0 }} onSelect={() => {}} /></MantineProvider>)
