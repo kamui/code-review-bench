@@ -1,8 +1,8 @@
-import { useEffect, useState } from 'react'
+import { useContext, useEffect, useRef, useState } from 'react'
 import type { CSSProperties } from 'react'
 import { Accordion, Alert, Badge, Button, Code, CopyButton, Drawer, Group, Loader, Paper, Select, Stack, Tabs, Text, Title } from '@mantine/core'
-import { Download, ExternalLink, FileCheck2, FileClock, FileCode, FileJson, FileSearch, FileText } from 'lucide-react'
-import { reviewColor, SetupName, setupLabel } from './Chart'
+import { ArrowLeftRight, Download, ExternalLink, FileCheck2, FileClock, FileCode, FileJson, FileSearch, FileText } from 'lucide-react'
+import { seriesColor, SeriesGrouping, SetupName, setupLabel } from './Chart'
 import { costText, Disclosure, firstLine, humanize, Markdown, Referenced, Rich, Tag, Value } from './Reading'
 import { fetchDetail, skillReleaseLabel } from '../lib/data'
 import type { Attempt, AttemptDetail, Configuration, Dataset, Task } from '../lib/data'
@@ -30,20 +30,31 @@ const controlText: Record<Task['control'], string> = {
 
 export type SetupResult = { configuration: Configuration; card: Scorecard }
 
-export function EvidenceDrawer({ dataset, results, band, estimator, inspection, now, onChange }: {
+export function EvidenceDrawer({ dataset, results, band, estimator, inspection, now, onChange, onCompare }: {
+  onCompare?: () => void
   dataset: Dataset; results: SetupResult[]; band: Band; estimator: Estimator; inspection: Inspection | null; now: Date; onChange: (inspection: Inspection | null) => void
 }) {
+  const comparing = useRef(false)
   const configuration = inspection?.kind === 'configuration' ? dataset.configurations.find(item => item.id === inspection.id) : undefined
   const task = inspection?.kind === 'task' ? dataset.tasks.find(item => item.id === inspection.id) : undefined
   return <Drawer opened={inspection !== null} onClose={() => onChange(null)} position="right" size="xl"
+    closeButtonProps={{ 'aria-label': 'Close evidence' }} attributes={{ header: { role: 'presentation' } }}
     title={task ? <span className="setup-name"><span className="setup-name-text"><span className="setup-method">{task.repo} #{task.pr}</span><span className="setup-model">{upperFirst(task.shape)}</span></span></span> : configuration ? <SetupName configuration={configuration} /> : 'Evidence'}
-    classNames={{ title: 'drawer-title' }}>
+    onExitTransitionEnd={() => {
+      if (!comparing.current) return
+      comparing.current = false
+      const pickers = document.getElementById('comparison-pickers')
+      pickers?.focus({ preventScroll: true })
+      pickers?.scrollIntoView({ block: 'start', behavior: 'instant' })
+    }} classNames={{ title: 'drawer-title' }}>
     {inspection && <InspectionBody key={`${inspection.kind}:${inspection.id}`} dataset={dataset} results={results} band={band} estimator={estimator}
+      onCompare={onCompare && (() => { comparing.current = true; onCompare() })}
       configuration={configuration} task={task} inspection={inspection} onChange={onChange} now={now} />}
   </Drawer>
 }
 
-function InspectionBody({ dataset, results, band, estimator, configuration, task, inspection, onChange, now }: {
+function InspectionBody({ dataset, results, band, estimator, configuration, task, inspection, onChange, now, onCompare }: {
+  onCompare?: () => void
   dataset: Dataset; results: SetupResult[]; band: Band; estimator: Estimator; configuration?: Configuration; task?: Task; inspection: Inspection; onChange: (inspection: Inspection) => void; now: Date
 }) {
   const outcomes = dataset.outcomes.filter(outcome => configuration ? outcome.configurationId === configuration.id : outcome.taskId === task?.id)
@@ -87,6 +98,9 @@ function InspectionBody({ dataset, results, band, estimator, configuration, task
   const novel = currentTask ? pendingCandidates(dataset, [currentTask.id], now) : []
   return <Stack gap="lg">
     {configuration && <><SetupResults result={results.find(item => item.configuration.id === configuration.id)} band={band} estimator={estimator} />
+      {onCompare && <button type="button" className="text-button compare-setup" onClick={onCompare}>
+        <ArrowLeftRight size={16} aria-hidden="true" />Compare this setup
+      </button>}
       <Stack gap={4}>{!configuration.builtin && <Group gap="xs"><Tag>{skillReleaseLabel([configuration])}</Tag></Group>}<Disclosure title="Run notes"><div className="disclosure-body">
         <Text size="sm">{configuration.note}</Text>
         <ul className="source-links">
@@ -209,18 +223,23 @@ export function PreExistingCatalog({ task }: { task: Task }) {
 function SetupResults({ result, band, estimator }: { result?: SetupResult; band: Band; estimator: Estimator }) {
   if (!result) return null
   const { card, configuration } = result
+  const cost = card.cost.perTrial
+  const price = costText(configuration, [configuration])
   const items = [
-    { label: foundLabels[band], cell: share(card.detection[band][estimator], card.detection[band].zeroCredit.reason, 0) },
+    { label: foundLabels[band], cell: share(card.detection[band][estimator], card.detection[band].zeroCredit.reason) },
     { label: 'Problem claims per review', cell: perReview(card.reliability.problemClaimsPerReview) },
-    { label: 'Refuted or unproven', cell: share(card.reliability.reviewsWithDoubt.refutedOrUnproven, null, 0) },
-    { label: 'Cost per trial', cell: reading(card.cost.perTrial, costText(configuration, [configuration])) },
+    { label: 'Reviews affected', cell: share(card.reliability.reviewsWithDoubt.refutedOrUnproven) },
+    { label: cost.kind === 'atLeast' ? 'Minimum cost per trial' : 'Cost per trial',
+      cell: cost.kind === 'atLeast' ? price(cost.value) : reading(cost, price) },
     { label: 'Median time', cell: reading(card.time.summary, value => duration(value.median)) },
   ]
   return <><dl className="setup-results">{items.map(item => <div key={item.label}><dt>{item.label}</dt><dd><Value cell={item.cell} /></dd></div>)}</dl>
-    <Text size="xs" c="dimmed">{foundLabels[band]} with {estimatorLabels[estimator]}; refuted or unproven is the share of admitted reviews with such a claim.</Text></>
+    <Text size="xs" c="dimmed">{foundLabels[band]} with {estimatorLabels[estimator]}. “Reviews affected” is the share of admitted reviews with a refuted or unproven claim.
+      {cost.kind === 'atLeast' && <> {cost.reason}</>}</Text></>
 }
 
 function TaskResults({ task, results, band, onOpen }: { task: Task; results: SetupResult[]; band: Band; onOpen: (attemptId: string) => void }) {
+  const grouping = useContext(SeriesGrouping)
   const rows = results.flatMap(({ configuration, card }) => {
     const row = card.tasks.find(item => item.taskId === task.id)
     return row ? [{ configuration, row }] : []
@@ -232,7 +251,7 @@ function TaskResults({ task, results, band, onOpen }: { task: Task; results: Set
       const first = row.trials.find(trial => trial.attemptId)?.attemptId
       const cell = share(row.bands[band].recall, row.bands[band].zeroCredit.reason)
       return <li key={configuration.id}><SetupName configuration={configuration} />
-        <span className="task-result-value"><Value cell={cell} />{typeof cell !== 'string' && cell.fraction !== undefined && <span className="cell-bar" aria-hidden="true"><span style={{ width: `${cell.fraction * 100}%`, background: reviewColor(configuration) }} /></span>}</span>
+        <span className="task-result-value"><Value cell={cell} />{typeof cell !== 'string' && cell.fraction !== undefined && <span className="cell-bar" aria-hidden="true"><span style={{ width: `${cell.fraction * 100}%`, background: seriesColor(configuration, grouping) }} /></span>}</span>
         <span className="task-result-trials">{row.trials.filter(trial => trial.state === 'admitted').length} of {row.trials.length} trials admitted</span>
         {first && <Button variant="subtle" size="compact-xs" onClick={() => onOpen(first)}>Reviews</Button>}</li>
     })}</ul>

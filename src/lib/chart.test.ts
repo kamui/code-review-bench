@@ -1,5 +1,22 @@
 import { describe, expect, test } from 'bun:test'
-import { groupPaths, linearScale, logScale, paretoFrontier, placeLabels, position, sideTip, ticks, tipPlace } from './chart'
+import { groupPaths, joinedLabel, linearScale, logScale, nearbyMarks, paretoFrontier, placeLabels, position, plotTip, spacedTicks, ticks, tipPlace } from './chart'
+
+test('names overlapping models without repeating the same family', () => {
+  expect(joinedLabel(['Fable 5.1', 'Fable 5.2'])).toBe('Fable 5.1 / 5.2')
+  expect(joinedLabel(['Opus 5.5', 'Sonnet 5.5'])).toBe('Opus 5.5 / Sonnet 5.5')
+  expect(joinedLabel(['A', 'B'])).toBe('A / B')
+})
+
+test('offers choices for overlapping dots and taps between nearby targets, keeping direct hits precise', () => {
+  const first = { cx: 0, cy: 0 }, second = { cx: 18, cy: 0 }, third = { cx: 0, cy: 12 }
+  const choices = (x: number) => nearbyMarks([first, second, third], first, mark => Math.hypot(mark.cx - x, mark.cy), 4.5, 14)
+  expect(choices(0)).toEqual([])
+  expect(choices(4)).toEqual([])
+  expect(choices(9)).toEqual([second])
+  expect(choices(-10)).toEqual([])
+  third.cy = 8
+  expect(choices(0)).toEqual([third])
+})
 
 describe('scales', () => {
   test('spans wide ranges in whole decades and narrow ranges on a 1-2-5 grid', () => {
@@ -13,6 +30,13 @@ describe('scales', () => {
   test('starts linear scales at zero with round ticks', () => {
     expect(ticks(linearScale([0, 0.07, 0.6]))).toEqual([0, 0.2, 0.4, 0.6])
     expect(linearScale([0, 0])).toEqual({ kind: 'linear', min: 0, max: 1 })
+  })
+  test('keeps the outer ticks and drops crowded labels without moving them', () => {
+    const values = [0, 2, 10, 20, 50]
+    const width = (tick: number) => tick < 10 ? 19 : 28
+    expect(spacedTicks(values, tick => Math.sqrt(tick) * 24, width)).toEqual([0, 2, 10, 50])
+    expect(spacedTicks(values, tick => Math.sqrt(tick) * 36, width)).toEqual(values)
+    expect(spacedTicks([0, 1, 2], tick => tick * 25, width)).toEqual([0, 2])
   })
   test('places log values proportionally and clamps outside the domain', () => {
     const scale = logScale([0.01, 1])
@@ -34,6 +58,13 @@ describe('pareto frontier', () => {
 })
 
 describe('label placement', () => {
+  test('keeps leader lines clear of labels placed in a previous pass', () => {
+    const bounds = { left: 0, top: 0, right: 200, bottom: 100 }
+    const previous = placeLabels([{ id: 'a', x: 45, y: 40, width: 80, height: 12 }], [], bounds)
+    const [label] = placeLabels([{ id: 'b', x: 100, y: 80, width: 160, height: 12 }], [], bounds, [60, 20], previous)
+    expect(label?.y).toBe(58)
+  })
+
   test('never overlaps marks or other labels and drops labels with no free position', () => {
     const bounds = { left: 0, top: 0, right: 200, bottom: 100 }
     const marks = [{ left: 44, top: 44, right: 56, bottom: 56 }, { left: 52, top: 44, right: 64, bottom: 56 }]
@@ -63,9 +94,30 @@ describe('tooltip placement', () => {
     expect(tipPlace(rect(0, -500, 800, 900), rect(400, 60, 10, 10), 160, 170).below).toBe(true)
     expect(tipPlace(rect(0, 500, 800, 400), rect(400, 760, 10, 10), 160, 300, 900).below).toBe(false)
   })
-  test('beside a mark, opens toward the middle of the shell and stays clear of the viewport edges', () => {
-    expect(sideTip(rect(0, 0, 800, 400), rect(100, 200, 10, 10), 900)).toMatchObject({ side: 'right', left: 110, top: 205 })
-    expect(sideTip(rect(0, 0, 800, 400), rect(700, 20, 10, 10), 900)).toMatchObject({ side: 'left', left: 700, top: 160 })
-    expect(sideTip(rect(0, 0, 800, 400), rect(100, 120, 10, 10), 900, 160, 100)).toMatchObject({ top: 260 })
+  const shell = rect(0, 0, 960, 600)
+  const size = { width: 320, height: 210 }
+  const empty = { plot: shell, labels: [], dots: [], peers: [] }
+  test('places the measured tooltip below a mark when labels block both sides', () => {
+    const labels = [rect(120, 130, 340, 28), rect(500, 130, 350, 28)]
+    const tip = plotTip(shell, rect(475, 140, 10, 10), size, 650, { ...empty, labels })
+    expect(tip).toEqual({ left: 320, top: 162 })
+  })
+  test('keeps the highlighted series clear when an adjacent placement is available', () => {
+    const peers = [rect(220, 265, 9, 9)]
+    const tip = plotTip(shell, rect(475, 260, 10, 10), size, 600, { ...empty, peers, labels: [rect(400, 100, 110, 440)] })
+    expect(tip?.left).toBeGreaterThan(510)
+  })
+  test('keeps a tooltip near its mark even when distant space has fewer dots', () => {
+    const dots = [rect(180, 265, 9, 9), rect(790, 265, 9, 9)]
+    const tip = plotTip(shell, rect(475, 260, 10, 10), size, 600, { ...empty, dots })!
+    expect(Math.hypot(Math.max(0, tip.left - 480, 480 - tip.left - size.width),
+      Math.max(0, tip.top - 265, 265 - tip.top - size.height))).toBeLessThan(48)
+  })
+  test('keeps tooltips on screen when scrolled and falls back if there is no space', () => {
+    const plot = rect(25, -300, 800, 800)
+    const tip = plotTip(plot, rect(725, 16, 10, 10), size, 480, { ...empty, plot })
+    expect(tip?.top).toBe(338)
+    expect(tip?.left).toBeLessThanOrEqual(plot.width - size.width)
+    expect(plotTip(shell, shell, size, 300, empty)).toBeNull()
   })
 })

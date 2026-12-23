@@ -1,7 +1,7 @@
-import { useEffect, useRef, useState } from 'react'
+import { useContext, useState } from 'react'
 import type { ReactNode } from 'react'
-import { ArrowLeftRight } from 'lucide-react'
-import { Group, Paper, Select, Stack, Switch, Table, Tabs, Text, Title } from '@mantine/core'
+import { ArrowLeftRight, ChartNoAxesCombined, ChevronDown, CircleCheck, ScanSearch, TableProperties } from 'lucide-react'
+import { Group, Menu, Paper, Select, Stack, Switch, Table, Tabs, Text, Title } from '@mantine/core'
 import type { Configuration, Dataset } from '../lib/data'
 import { bandLabels, compact, conditionDifferences, detectionLabel, foundLabels, duration, estimatorLabels, lowerFirst, measured, percent, perReview, points, reading, scaled, share } from '../lib/metrics'
 import type { DetectionView, Reading } from '../lib/metrics'
@@ -10,7 +10,7 @@ import type { ConditionalMetric, Estimator, PreExistingLabel, Scorecard, Selecti
 import { scorecardTabs } from '../lib/view'
 import type { Inspection, ScorecardTab, Section } from '../lib/view'
 import { ClaimLabels } from './ClaimLabels'
-import { reviewColor, SetupName, setupLabel, setupParts } from './Chart'
+import { seriesColor, SeriesGrouping, SetupName, setupLabel, setupParts } from './Chart'
 import { costNote, costText, DataTable, Disclosure, Referenced, Rich, Value } from './Reading'
 import { SeriousMisses } from './SeriousMisses'
 import type { Column } from './Reading'
@@ -31,18 +31,11 @@ function harm(card: Scorecard): Reading {
   return { text: 'Unavailable', reason: bound.kind === 'observed' ? `${unsafe} unsafe among ${safe + unsafe} assessed remedies so far. ${bound.reason}` : bound.reason }
 }
 
-export function MethodologyViews({ fullTable, dataset, configurations, cards, selection, detection, now, onInspect, tab, onTab }: {
+export function MethodologyViews({ fullTable, dataset, configurations, cards, selection, detection, now, onInspect, tab, onTab, compareA, compareB, onCompare }: {
+  compareA?: string; compareB?: string; onCompare: (a: string, b: string) => void
   fullTable?: ReactNode; dataset: Dataset; configurations: Configuration[]; cards: Scorecard[]; selection: Selection; detection: DetectionView; now: Date
   onInspect: (inspection: Inspection, section?: Section) => void; tab: ScorecardTab; onTab: (tab: ScorecardTab) => void
 }) {
-  const tabList = useRef<HTMLDivElement>(null)
-  // A deep link to a later tab must not leave it scrolled out of the strip; scrolling the strip alone keeps the page still.
-  useEffect(() => {
-    const list = tabList.current, active = list?.querySelector<HTMLElement>('[data-active]')
-    if (list && active) list.scrollLeft = Math.max(0, active.offsetLeft - (list.clientWidth - active.offsetWidth) / 2)
-  }, [tab])
-  const [left, setLeft] = useState<string | null>(null)
-  const [right, setRight] = useState<string | null>(null)
   const [metric, setMetric] = useState<ConditionalMetric>('refuted')
   const [showTables, setShowTables] = useState(false)
   const { band, estimator } = detection
@@ -53,7 +46,8 @@ export function MethodologyViews({ fullTable, dataset, configurations, cards, se
   const rows = overviewOrder(byName, row => ({ name: row.configuration.short, card: row.card }), { column: 'detection', direction: 'descending' }, band, estimator)
   type Row = (typeof rows)[number]
   const key = (row: Row) => row.configuration.id
-  const tint = (row: Row) => reviewColor(row.configuration)
+  const grouping = useContext(SeriesGrouping)
+  const tint = (row: Row) => seriesColor(row.configuration, grouping)
   const setup: Column<Row> = { label: 'Setup', value: row => row.configuration.short, render: row => <SetupName configuration={row.configuration} /> }
   const short = (id: string) => {
     const configuration = configurations.find(item => item.id === id)
@@ -72,8 +66,8 @@ export function MethodologyViews({ fullTable, dataset, configurations, cards, se
     .flatMap(item => pendingFamilies(item, selection.concern).map(family => ({ taskId: item.id, family })))
   const samples = rows.flatMap(row => row.card.advice.dossiers).flatMap(dossier => dossier.sample ?? [])
     .filter((sample, index, all) => all.findIndex(other => JSON.stringify(other) === JSON.stringify(sample)) === index)
-  const a = rows.find(row => row.configuration.id === left) ?? rows[0]
-  const b = rows.find(row => row.configuration.id === right && row.configuration.id !== a?.configuration.id) ?? rows.find(row => row.configuration.id !== a?.configuration.id)
+  const a = rows.find(row => row.configuration.id === compareA) ?? rows[0]
+  const b = rows.find(row => row.configuration.id === compareB && row.configuration.id !== a?.configuration.id) ?? rows.find(row => row.configuration.id !== a?.configuration.id)
   const comparison = a && b ? pairwise(a.card, b.card, band) : null
   const omissionRange = comparison ? measured(comparison.omissionRange[estimator]) : null
   const differences = a && b ? conditionDifferences([a.configuration, b.configuration]) : []
@@ -86,26 +80,47 @@ export function MethodologyViews({ fullTable, dataset, configurations, cards, se
     { label: 'Sampled: unresolved', value: row => String(row.card.advice.unresolved) },
     { label: 'Reviews sampled / usable', value: row => `${row.card.advice.sampledReviews} / ${row.card.advice.admitted}` },
     { label: 'Generic advisory dossiers, benefit unmeasured', value: row => String(row.card.advice.generic) }]} />
-  const groups: { group: string; tabs: { value: ScorecardTab; label: string }[] }[] = [
-    { group: 'What it finds', tabs: [{ value: 'detection', label: 'Detection' }, { value: 'misses', label: 'Serious misses' }, { value: 'pre-existing', label: 'Pre-existing problems' }] },
-    { group: 'How right it is', tabs: [{ value: 'reliability', label: 'Claim reliability' }, { value: 'remedies', label: 'Remedies' }, { value: 'advice', label: 'Advice benefit' }, { value: 'controls', label: 'Controls' }] },
-    { group: 'What it takes', tabs: [{ value: 'delivery', label: 'Delivery' }, { value: 'usage', label: 'Cost and time' }] },
-    { group: 'Tools', tabs: [{ value: 'candidates', label: `Pending candidates (${novel.length + awaiting.length})` }, { value: 'comparison', label: 'Compare setups' }, { value: 'table', label: 'Full table' }] },
+  const primary: { value: ScorecardTab; label: string; icon: typeof ScanSearch }[] = [
+    { value: 'detection', label: 'Detection', icon: ScanSearch },
+    { value: 'reliability', label: 'Reliability', icon: CircleCheck },
+    { value: 'usage', label: 'Cost and time', icon: ChartNoAxesCombined },
+    { value: 'comparison', label: 'Compare setups', icon: ArrowLeftRight },
+    { value: 'table', label: 'Full table', icon: TableProperties },
   ]
+  const more: { value: ScorecardTab; label: string }[] = [
+    { value: 'misses', label: 'Serious misses' }, { value: 'pre-existing', label: 'Pre-existing' },
+    { value: 'remedies', label: 'Remedies' }, { value: 'advice', label: 'Advice benefit' },
+    { value: 'controls', label: 'Controls' }, { value: 'delivery', label: 'Delivery' },
+    { value: 'candidates', label: `Pending candidates (${novel.length + awaiting.length})` },
+  ]
+  const extra = more.find(item => item.value === tab)
+  const changeTab = (value: string | null) => {
+    const next = scorecardTabs.find(item => item === value)
+    if (next) onTab(next)
+  }
   return <Paper withBorder radius="lg" className="methodology-panel" id="dimensions">
     <div className="dimension-head"><Title order={3}>Full numbers</Title>
-      <Text className="subsection-lede">Each measure stands on its own, for the selected setups and PRs; no single score combines them. Rows start with the setup that finds the most known problems. A small number beside a value points to a note under its table.</Text></div>
-    <Tabs value={tab} onChange={value => { const next = scorecardTabs.find(item => item === value); if (next) onTab(next) }} className="dimension-tabs">
-      <Select className="dimension-select" aria-label="Measure" size="sm" allowDeselect={false} value={tab} onChange={value => { const next = scorecardTabs.find(item => item === value); if (next) onTab(next) }}
-        data={groups.map(group => ({ group: group.group, items: group.tabs }))} />
-      <Tabs.List ref={tabList}>
-        {groups.flatMap((group, groupIndex) => group.tabs.map((item, index) => <Tabs.Tab key={item.value} value={item.value} data-group={index === 0 ? group.group : undefined}
-          className={index > 0 || groupIndex === 0 ? undefined : group.group === 'Tools' ? 'tab-group-start tab-tools-start' : 'tab-group-start'}>{item.label}</Tabs.Tab>))}</Tabs.List>
+      {tab !== 'comparison' && <Text className="subsection-lede">Rows start with the setup that found the most known problems. Numbered notes appear below each table.</Text>}</div>
+    <Tabs value={tab} onChange={changeTab} className="dimension-tabs">
+      <Select className="dimension-select" aria-label="Measure" size="sm" maxDropdownHeight={316} allowDeselect={false} value={tab} onChange={changeTab}
+        data={[{ group: 'Overview', items: primary.map(({ value, label }) => ({ value, label })) }, { group: 'More measures', items: more }]} />
+      <div className="dimension-nav">
+        <Tabs.List aria-label="Full numbers">
+          {primary.map(({ value, label, icon: Icon }) => <Tabs.Tab key={value} value={value} leftSection={<Icon size={15} aria-hidden="true" />}>{label}</Tabs.Tab>)}
+          {extra && <Tabs.Tab value={extra.value}>{extra.label}</Tabs.Tab>}
+        </Tabs.List>
+        <Menu position="bottom-end" width={228} returnFocus>
+          <Menu.Target><button className="text-button dimension-more" type="button">More measures<ChevronDown size={15} aria-hidden="true" /></button></Menu.Target>
+          <Menu.Dropdown className="dimension-menu">
+            {more.map(item => <Menu.Item key={item.value} aria-current={item.value === tab || undefined} onClick={() => onTab(item.value)}>{item.label}</Menu.Item>)}
+          </Menu.Dropdown>
+        </Menu>
+      </div>
 
       <Tabs.Panel value="table">{fullTable}</Tabs.Panel>
       <Tabs.Panel value="detection" ><Stack>
         <TabIntro lede="How many known problems each setup caught, averaged over its repeated runs on each PR.">Recovery of each reference problem is averaged over the PR's scheduled trials; a resolved trial without an admitted review counts as not caught. Unresolved recoveries also receive zero credit and stay in the denominator, with an annotation counting affected problems and detection decisions. Both averages are shown. Problems weighted equally is the primary average for the serious and other-material bands; the unknown and all-reference bands have no preferred average. A serious reference is one the implementer had to be made aware of before release. An other-material reference earns credit when a review raises it but did not have to be raised.</TabIntro>
-        <Text size="sm">Approved references on the selected PRs: {bands.map(item => `${coverage.bands[item]} ${bandLabels[item].toLowerCase()}`).join(' · ')}. {coverage.pendingFamilies} more {coverage.pendingFamilies === 1 ? 'awaits' : 'await'} an eligibility ruling.</Text>
+        <Text size="sm">Approved references on the selected PRs: {bands.map(item => `${coverage.bands[item]} ${bandLabels[item].toLowerCase()}`).join(' · ')}.{coverage.pendingFamilies > 0 && ` ${coverage.pendingFamilies} more ${coverage.pendingFamilies === 1 ? 'awaits' : 'await'} an eligibility ruling.`}{novel.length > 0 && ` ${novel.length} new candidate${novel.length === 1 ? ' awaits' : 's await'} a ruling.`}</Text>
         <Title order={4}>Detection by impact band and average</Title>
         <DataTable label="Detection by impact band and average" rows={rows} rowKey={key} tint={tint} minWidth={1120} columns={[setup,
           ...bands.flatMap(item => estimators.map((average): Column<Row> => ({ label: `${bandLabels[item]}, ${averages[average]}`, value: row => share(row.card.detection[item][average], row.card.detection[item].zeroCredit.reason) }))),
@@ -260,18 +275,50 @@ export function MethodologyViews({ fullTable, dataset, configurations, cards, se
       </Stack></Tabs.Panel>
 
       <Tabs.Panel value="comparison" ><Stack>
-        <TabIntro lede="Pick two setups to see how their detection differs, PR by PR." />
-        <Group><Select label="Comparison A" aria-label="Comparison A" value={a?.configuration.id ?? null} data={configurations.map(c => ({ value: c.id, label: setupLabel(c) }))} onChange={setLeft} w={330} />
-          <Select label="Comparison B" aria-label="Comparison B" value={b?.configuration.id ?? null} data={configurations.filter(c => c.id !== a?.configuration.id).map(c => ({ value: c.id, label: setupLabel(c) }))} onChange={setRight} w={330} /></Group>
+        <div className="comparison-pickers" id="comparison-pickers" tabIndex={-1} role="group" aria-label="Compare setups">
+          <Select label="Setup A" searchable spellCheck={false} allowDeselect={false} value={a?.configuration.id ?? null}
+            data={byName.map(({ configuration }) => ({ value: configuration.id, label: setupLabel(configuration) }))}
+            onChange={id => { if (id && a && b) onCompare(id, id === key(b) ? key(a) : key(b)) }} />
+          <Select id="comparison-b" label="Setup B" searchable spellCheck={false} allowDeselect={false} value={b?.configuration.id ?? null}
+            data={byName.filter(row => key(row) !== a?.configuration.id).map(({ configuration }) => ({ value: configuration.id, label: setupLabel(configuration) }))}
+            onChange={id => { if (id && a) onCompare(key(a), id) }} />
+        </div>
         {!comparison || !a || !b ? <Text>Select at least two setups.</Text> : <>
-          <div className="compare-figures">
-            <div className="compare-figure"><span className="compare-label">A minus B, {estimatorLabels[estimator]}</span><span className="compare-value"><Value cell={reading(comparison.full[estimator].delta, value => signed(value * 100))} /></span></div>
-            <div className="compare-figure"><span className="compare-label">A minus B, {estimatorLabels[estimator === 'equalPr' ? 'equalProblem' : 'equalPr']}</span><span className="compare-value"><Value cell={reading(comparison.full[estimator === 'equalPr' ? 'equalProblem' : 'equalPr'].delta, value => signed(value * 100))} /></span></div>
-            <div className="compare-figure"><span className="compare-label">Shared PRs with {scope} references, A against B</span><span className="compare-value">{comparison.wins} higher · {comparison.ties} tied · {comparison.losses} lower</span>
-              {comparison.pending > 0 && <span className="compare-note">{comparison.pending} without a final comparison</span>}</div>
+          <Table className="comparison-summary" aria-label="Setup comparison">
+            <Table.Thead><Table.Tr><Table.Th scope="col">Measure</Table.Th>
+              {[a, b].map(side => <Table.Th scope="col" key={key(side)}><SetupName configuration={side.configuration} /></Table.Th>)}
+            </Table.Tr></Table.Thead>
+            <Table.Tbody>
+              <Table.Tr><Table.Th scope="row">{foundLabels[band]}<small>{estimatorLabels[estimator]}</small></Table.Th>
+                {[a, b].map(({ card }) => <Table.Td key={card.configurationId}><Value cell={share(card.detection[band][estimator])} /></Table.Td>)}
+              </Table.Tr>
+              <Table.Tr><Table.Th scope="row">Cost per trial</Table.Th>
+                {[a, b].map(side => {
+                  const cost = side.card.cost.perTrial
+                  const price = costText(side.configuration, [a.configuration, b.configuration])
+                  return <Table.Td key={key(side)}>{cost.kind === 'atLeast'
+                    ? <span className="bounded" title={cost.reason}>Min {price(cost.value)}</span>
+                    : <Value cell={reading(cost, price)} />}</Table.Td>
+                })}
+              </Table.Tr>
+              <Table.Tr><Table.Th scope="row">Reviews affected<small>Refuted or unproven claims</small></Table.Th>
+                {[a, b].map(({ card }) => <Table.Td key={card.configurationId}><Value cell={share(card.reliability.reviewsWithDoubt.refutedOrUnproven)} /></Table.Td>)}
+              </Table.Tr>
+            </Table.Tbody>
+          </Table>
+          <Text size="xs" c="dimmed" className="footnote">{[a, b].some(side => side.card.cost.perTrial.kind === 'atLeast') && 'Min means actual cost may be higher. '}{costNote([a.configuration, b.configuration])}</Text>
+          <div className="comparison-gap">
+            <strong>Detection gap</strong>
+            <span>{setupLabel(a.configuration)} minus {setupLabel(b.configuration)}</span>
+            <b><Value cell={reading(comparison.full[estimator].delta, value => signed(value * 100))} /></b>
           </div>
-          <Text size="sm" c="dimmed">{lowerFirst(detectionLabel(detection)).replace(/^./, first => first.toUpperCase())}, in percentage points.{omissionRange && ` Leaving any one whole PR out, A minus B ranges from ${signed(omissionRange.low * 100)} to ${signed(omissionRange.high * 100)}; this is sensitivity to these PRs, not a confidence interval.`}
-            {comparison.aggregationSensitive.kind === 'available' && comparison.aggregationSensitive.value && ' The two averages order these setups differently, so this comparison depends on the average chosen.'}</Text>
+          <Text size="sm" c="dimmed">Across shared PRs with {scope} references, setup A found a higher share on {comparison.wins}, tied on {comparison.ties} and found a lower share on {comparison.losses}.
+            {comparison.pending > 0 && ` Pending comparisons on ${comparison.pending} PRs.`}
+            {comparison.aggregationSensitive.kind === 'available' && comparison.aggregationSensitive.value && ' The two averages order these setups differently.'}</Text>
+          <Disclosure title="How weighting and individual PRs affect the gap">
+            {estimators.map(average => <Text size="sm" key={average}>{detectionLabel({ band, estimator: average })} · <Value cell={reading(comparison.full[average].delta, value => signed(value * 100))} /></Text>)}
+            {omissionRange && <Text size="sm" c="dimmed">Leaving one PR out at a time gives a range of {signed(omissionRange.low * 100)} to {signed(omissionRange.high * 100)}. This measures sensitivity to these PRs, not a confidence interval.</Text>}
+          </Disclosure>
           {[a, b].map(side => side.card.detection[band].zeroCredit.reason && <Text size="sm" key={side.configuration.id}>{side.configuration.short}: {side.card.detection[band].zeroCredit.reason}</Text>)}
           <DeltaPlot rows={comparison.rows.flatMap(row => {
             const value = points(row.delta)

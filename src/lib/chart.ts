@@ -58,6 +58,21 @@ export function ticks(scale: Scale, dense = false): number[] {
   return values
 }
 
+export function spacedTicks(values: number[], x: (tick: number) => number, width: (tick: number) => number) {
+  const last = values.at(-1)
+  if (last === undefined || values.length < 3) return values
+  const gap = 8
+  const end = x(last) - width(last) / 2 - gap
+  let start = -Infinity
+  return values.filter((tick, index) => {
+    if (tick === last) return true
+    const center = x(tick), half = width(tick) / 2
+    if (index > 0 && (center - half < start || center + half > end)) return false
+    start = center + half + gap
+    return true
+  })
+}
+
 export function position(scale: Scale, value: number, from: number, to: number) {
   const clamped = Math.min(scale.max, Math.max(scale.min, value))
   const fraction = scale.kind === 'log' ? Math.log(clamped / scale.min) / Math.log(scale.max / scale.min)
@@ -83,8 +98,8 @@ export type LabelPlacement = { id: string; x: number; y: number; anchor: 'start'
 export const overlaps = (a: Box, b: Box) => a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom
 
 /** Greedy placement in request order; a label that fits nowhere is left to the tooltip rather than drawn over data. */
-export function placeLabels(requests: LabelRequest[], obstacles: Box[], bounds: Box, distances = [12, 24, 40, 58, 76]): LabelPlacement[] {
-  const taken = [...obstacles]
+export function placeLabels(requests: LabelRequest[], obstacles: Box[], bounds: Box, distances = [12, 24, 40, 58, 76], previous: LabelPlacement[] = []): LabelPlacement[] {
+  const labels = previous.map(label => label.box)
   const placed: LabelPlacement[] = []
   for (const request of requests) {
     const found = distances.flatMap(distance => {
@@ -99,11 +114,30 @@ export function placeLabels(requests: LabelRequest[], obstacles: Box[], bounds: 
         const box = { left: left - 2, top: y - request.height / 2 - 1, right: left + request.width + 2, bottom: y + request.height / 2 + 1 }
         return { id: request.id, x, y, anchor, box, leader: distance > 12 }
       })
-    }).find(candidate => candidate.box.left >= bounds.left && candidate.box.right <= bounds.right &&
-      candidate.box.top >= bounds.top && candidate.box.bottom <= bounds.bottom && !taken.some(box => overlaps(box, candidate.box)))
-    if (found) { placed.push(found); taken.push(found.box) }
+    }).find(({ box, leader, x, y }) => {
+      if (box.left < bounds.left || box.right > bounds.right || box.top < bounds.top || box.bottom > bounds.bottom) return false
+      if (obstacles.some(other => overlaps(other, box))) return false
+      const route = { left: Math.min(request.x, x), right: Math.max(request.x, x), top: Math.min(request.y, y), bottom: Math.max(request.y, y) }
+      return !labels.some(other => overlaps(other, box) || (leader && overlaps(other, route)))
+    })
+    if (found) { placed.push(found); labels.push(found.box) }
   }
   return placed
+}
+
+export function joinedLabel(names: string[]) {
+  const [first, ...others] = names
+  if (!first) return ''
+  const family = first.slice(0, first.lastIndexOf(' ') + 1)
+  return [first, ...others.map(name => name.startsWith(family) ? name.slice(family.length) : name)].join(' / ')
+}
+
+export function nearbyMarks<T extends { cx: number; cy: number }>(marks: T[], selected: T, distance: (mark: T) => number, radius: number, targetRadius: number) {
+  const betweenDots = distance(selected) > radius
+  return marks.filter(mark => mark !== selected && (
+    Math.hypot(mark.cx - selected.cx, mark.cy - selected.cy) < 2 * radius ||
+    (betweenDots && distance(mark) <= targetRadius)
+  ))
 }
 
 export function groupPaths<T extends { x: number; y: number }>(points: T[], key: (point: T) => string): { key: string; points: T[] }[] {
@@ -112,15 +146,39 @@ export function groupPaths<T extends { x: number; y: number }>(points: T[], key:
   return Array.from(groups, ([groupKey, members]) => ({ key: groupKey, points: [...members].sort((left, right) => left.x - right.x || left.y - right.y) }))
 }
 
-export type TipPlace = { left: number; top: number; below: boolean; side?: 'left' | 'right' }
+export type TipPlace = { left: number; top: number; below: boolean }
 
-/** Places a tooltip beside the mark, toward the middle of the shell, below the ceiling and inside the viewport where it fits. */
-export function sideTip(shell: DOMRect, mark: DOMRect, viewport = typeof window === 'undefined' ? Infinity : window.innerHeight, half = 160, ceiling = 0): TipPlace {
-  const side = mark.left + mark.width / 2 - shell.left < shell.width / 2 ? 'right' : 'left'
-  const highest = Math.max(half, viewport - half)
-  const lowest = Math.min(Math.max(half, Math.max(ceiling, 0) + half), highest)
-  const middle = Math.min(Math.max(mark.top + mark.height / 2, lowest), highest)
-  return { left: (side === 'right' ? mark.right : mark.left) - shell.left, top: middle - shell.top, below: false, side }
+export function plotTip(shell: Box, mark: Box, size: { width: number; height: number }, viewport: number,
+  { plot, labels, dots, peers }: { plot: Box; labels: Box[]; dots: Box[]; peers: Box[] }) {
+  const { width, height } = size
+  const gap = 12
+  const x = (mark.left + mark.right) / 2, y = (mark.top + mark.bottom) / 2
+  const maxTop = Math.max(0, viewport - height - gap)
+  const minTop = Math.min(maxTop, Math.max(gap, plot.top))
+  const right = shell.right - width
+  const lefts = new Set([shell.left, right, plot.right - width, x - width / 2, mark.left - gap - width, mark.right + gap])
+  const tops = new Set([minTop, maxTop, plot.bottom - height, y - height / 2, mark.top - gap - height, mark.bottom + gap])
+  for (const box of [...labels, ...peers]) {
+    lefts.add(box.left - gap - width).add(box.right + gap)
+    tops.add(box.top - gap - height).add(box.bottom + gap)
+  }
+  const hits = (box: Box, items: Box[]) => items.reduce((n, item) => n + Number(overlaps(box, item)), 0)
+  const candidates = []
+  for (const left of lefts) {
+    if (left < shell.left || left > right) continue
+    for (const top of tops) {
+      if (top < minTop || top > maxTop) continue
+      const box = { left: left - 4, top: top - 4, right: left + width + 4, bottom: top + height + 4 }
+      if (overlaps(box, mark)) continue
+      const distance = Math.hypot(Math.max(left - x, x - left - width, 0), Math.max(top - y, y - top - height, 0))
+      const center = Math.hypot(x - left - width / 2, y - top - height / 2)
+      const nearby = Math.floor(distance / (4 * gap))
+      candidates.push({ left, top, labels: hits(box, labels), peers: hits(box, peers), nearby, dots: hits(box, dots), distance, center })
+    }
+  }
+  const best = candidates.sort((a, b) => a.labels - b.labels || a.peers - b.peers ||
+    a.nearby - b.nearby || a.dots - b.dots || a.distance - b.distance || a.center - b.center)[0]
+  return best ? { left: best.left - shell.left, top: best.top - shell.top } : null
 }
 
 /** Places a tooltip over the mark, or under it when the mark is near the ceiling (the top of the clipping frame, or of the viewport) and there is more room under it, kept inside the shell's width. */
