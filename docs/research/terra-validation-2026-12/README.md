@@ -166,6 +166,72 @@ The [13 paid sessions](live.v1.json) span 503 s from first dispatch through last
 
 An optimistic projection assigns those same durations in plan order to the first free worker. The four workers finish in 392 s (i, k, w), 354 s (v, s, l), 359 s (n, r, j) and 360 s (u, o, p, y). Adding the 72.642 s parallel preflight above gives 464.642 s, or 3.15×. That leaves just **23.7 s** for all other overhead, including the three empty batches. This assumes immediate handoffs and combines two different measurements. The [separate 30-batch queue](../issue-527-intake/README.md#timing-and-limits) achieved 3.08× during first-pass grading on different inputs. Neither ratio measures a paired reduction in grading and audit wall time.
 
+### Four-worker controller replay, 2026-12-23
+
+The [offline replay](../../../rust/bench-tools/src/regrade/tests/replay.rs) runs the controller against the 16 batches in the [live control](live.v1.json), in their recorded order. Fake grading steps sleep for one fifth of the modeled duration. The controller still reserves, settles, maps serially and checks archives of its fixture workspaces. It includes setup and the final archive in elapsed time. All 13 session durations come from the control, totaling 1,465 s. The three deterministic empty batches still prepare and map.
+
+The [timing inputs](replay-inputs.v1.json) model two registry sizes. Three offline measurements per operation used the live Terra checkout at `8034f25e3d` and a larger checkout at `e906b19c20`. Both used the same optimized test profile. Setup loaded the selected inventory and computed coverage and fingerprints. The map validation sample loaded the inventory and validated the grade documents. For Terra the median setup fell from 24.53 to 7.02 s, loading from 3.39 to 2.30 s and map validation from 15.07 to 6.43 s. The replay uses 7.0 s for setup. It subtracts the 1.1 s load saving from each measured parallel preflight group above and from the 4 s preparation and dispatch-gate estimates. Both scenarios allow 0.5 s for dispatch exit. For the larger inventory the replay uses 14.2 s for setup and 4.4 s each for preparation and dispatch gates.
+
+<details>
+<summary>Calibration samples and timed operations</summary>
+
+Times are seconds, in trial order. Each trial ran the earlier then newer validation code against both checkouts after restoring the verification evidence. The before code was `e906b19c20`. The after code for `current_grading.rs` matches `b311980967`.
+
+| Checkout and validation code | Setup | Load | Map validation |
+| --- | --- | --- | --- |
+| Terra, before | 27.62, 24.53, 20.70 | 3.39, 2.81, 3.51 | 15.07, 14.63, 23.77 |
+| Terra, after | 7.02, 6.70, 8.04 | 2.30, 2.06, 2.62 | 6.36, 7.45, 6.43 |
+| Larger, before | 52.70, 45.80, 62.44 | 6.18, 5.37, 5.87 | 35.97, 41.45, 35.54 |
+| Larger, after | 22.26, 13.61, 14.17 | 7.92, 3.74, 3.83 | 14.87, 10.52, 11.97 |
+
+The timing harness used `Instant::now()` around each operation below, with a fresh `current_grading::Root` for each operation and `bench/grading/current` as its input directory. Both binaries were built with the Cargo test profile and flags in the reproduction command.
+
+- **Setup** ran `load_current(root, current, true)`, then `coverage_status`. The earlier code called `fingerprints(root, current)`, the newer code called `fingerprint_rows` on the already loaded selection and documents.
+- **Load** ran `load_current(root, current, false)`.
+- **Map validation** ran the same load followed by `validate_documents(root, documents, selected, true)`. Those validation samples exclude prepared-workspace checks, receipt construction, pruning and writes to grades and candidates. The replay runs its own reservation and archive I/O on small fixtures.
+
+</details>
+
+The Terra replay now budgets the whole serial operation. In the December 12 control the controller created each attempt's `map.log` immediately before invoking the mapper. The next serial map could start only after that command exited, and the batch's archive receipt could only be written after it exited. The earlier of those two timestamps therefore bounds its completion. The table shows the log creation time (UTC on December 12, rounded down to milliseconds) and the upper bound in seconds (allowing 1 ms for timestamp truncation, then rounding up to hundredths). The archive receipt times are the `archivedAt` values in the [live control](live.v1.json).
+
+| Batch | Map log created | Complete command upper bound |
+| --- | ---: | ---: |
+| `n-ripgrep-2957` | 09:10:37.441 | 14.30 |
+| `u-grpc-go-6919` | 09:11:24.719 | 13.96 |
+| `v-django-17914` | 09:11:45.471 | 13.96 |
+| `i-requests-6667` | 09:13:14.966 | 13.64 |
+| `o-astro-16079` | 09:13:28.605 | 13.86 |
+| `r-base-ui-5460` | 09:13:42.455 | 13.86 |
+| `s-seaweedfs-10735` | 09:13:56.313 | 13.61 |
+| `k-graphql-js-1582` | 09:14:55.000 | 14.42 |
+| `p-hono-5067` | 09:15:12.498 | 15.69 |
+| `m-grpc-go-7390` | 09:15:28.178 | 14.55 |
+| `q-soba-195` | 09:15:42.727 | 13.57 |
+| `j-trpc-5017` | 09:15:56.289 | 14.19 |
+| `l-bokeh-9232` | 09:16:10.476 | 13.96 |
+| `x-kubernetes-141463` | 09:16:24.430 | 13.65 |
+| `y-django-16631` | 09:16:38.078 | 13.78 |
+| `w-graphql-js-3457` | 09:17:17.916 | 13.72 |
+
+The slowest observed upper bounds round up to **15.7 s for map** and **14.6 s for map-empty**. The replay uses those times for all 13 nonempty and three empty Terra batches respectively. These bounds include the old runtime's validation and may include some coordinator or archive time. They give the current mapper no credit for faster validation. The larger-registry scenario adds the same modeled 5.5 s registry-size penalty as the earlier projection, giving 21.2 and 20.1 s. There are no complete map timings for the larger registry.
+
+| Registry | Four-worker wall time | Session seconds / wall time |
+| --- | ---: | ---: |
+| Terra control selection | 529.4 s | 2.767× |
+| Larger selection | 601.5 s | 2.436× |
+
+Both projections miss the 488.33 s threshold for 1,465 session seconds. The earlier Terra projection of 487.7 s used only 7.5 s per map and cannot establish the 3× acceptance criterion. The retained workspaces have already been pruned, and their keys pin the original mapper executable. The current release still needs a complete-operation measurement on freshly prepared inputs to quantify the effect of its validation improvements.
+
+Full base verification now hashes up to four files at once and combines their digests in the original directory order. On an existing Terra Base UI checkout with its dependency cache, two warm serial scans took 3.031 and 2.896 s. Two warm four-reader scans took 2.487 and 1.626 s. All four produced the same tree digest. The projection gives no credit for faster hashing. It uses estimated local step times, fixture-sized archives, and a clock that multiplies host scheduling and controller costs by five. The recorded live result remains 1.90×.
+
+Reproduce both scenarios from the repository root with zero provider calls.
+
+```sh
+CARGO_PROFILE_TEST_OPT_LEVEL=3 CARGO_PROFILE_TEST_DEBUG=0 CARGO_INCREMENTAL=0 \
+  cargo test --offline --locked --manifest-path rust/bench-tools/Cargo.toml --lib -- \
+  --exact regrade::tests::replay::recorded_queues_with_four_workers --ignored --nocapture
+```
+
 ## Offline second-pass verification, 2026-12-14
 
 The [Linux fixture](../../../rust/bench-tools/src/grade/base/tests.rs) checked the same synthetic read-only checkout and 64 MiB sparse cache file in eight successive child processes per run. Each child checked a pinned receipt and base. The test alternated the grading and audit filing command prefixes. Across two runs per mode, wall time was **36.798 s → 4.254 s**. Runs in execution order took 15.526 s without watches, 2.075 s and 2.179 s with watches, then 21.272 s without watches. Each watched run started a new controller and verified in full once, then reused the snapshot seven times. Both controls verified in full eight times.

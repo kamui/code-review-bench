@@ -1,6 +1,6 @@
 use super::*;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex};
+use std::time::Instant;
 
 fn json(text: &str) -> Value {
     pyjson::loads(text, Duplicates::KeepLast).unwrap()
@@ -52,8 +52,9 @@ struct Script {
     session_errors: HashMap<String, (usize, &'static str)>,
     /// After this many sleeps, the stored Claude sign-in expires at this moment instead.
     renewed_after: Option<(usize, f64)>,
-    /// How long each session lasts.
+    /// How long each session lasts, and each `grade map` and `grade map-empty`.
     hold: Duration,
+    map_hold: Duration,
 }
 
 impl Default for Script {
@@ -79,6 +80,7 @@ impl Default for Script {
             session_errors: HashMap::new(),
             renewed_after: None,
             hold: Duration::ZERO,
+            map_hold: Duration::ZERO,
         }
     }
 }
@@ -92,7 +94,12 @@ struct Fake {
     clock: Mutex<f64>,
     together: usize,
     preflight_together: usize,
-    preflights: Condvar,
+    prepare_together: usize,
+    archive_overlap: Option<(Mutex<[bool; 2]>, Condvar)>,
+    dispatch_before_mapping: Option<PathBuf>,
+    step_started: Condvar,
+    /// This target's preflight ends only once this many preflights have started.
+    preflight_outlasts: Option<(&'static str, usize)>,
     running: Mutex<usize>,
     joined: Condvar,
     codex: bool,
@@ -100,6 +107,10 @@ struct Fake {
     steps: Mutex<HashMap<String, usize>>,
     overlapped: Mutex<HashSet<(String, String)>>,
     peaks: Mutex<HashMap<String, usize>>,
+    /// Workspaces prepared and not mapped yet, and the most there were.
+    unmapped: Mutex<(usize, usize)>,
+    /// The sessions running when each mapping ended.
+    beside_mapping: Mutex<Vec<usize>>,
 }
 
 impl Fake {
@@ -111,6 +122,25 @@ impl Fake {
             .filter(|call| call[1] == step)
             .cloned()
             .collect()
+    }
+
+    fn meet_archive(&self, archiving: bool) -> std::io::Result<()> {
+        if let Some((state, changed)) = &self.archive_overlap {
+            let mut state = state.lock().unwrap();
+            state[usize::from(archiving)] = true;
+            changed.notify_all();
+            let (_state, waited) = changed
+                .wait_timeout_while(state, Duration::from_secs(5), |ready| {
+                    !ready[usize::from(!archiving)]
+                })
+                .unwrap();
+            if waited.timed_out() {
+                return Err(std::io::Error::other(
+                    "archive and final preparation did not overlap",
+                ));
+            }
+        }
+        Ok(())
     }
 
     fn reading(&self, percent: f64, expires: Option<f64>) -> Value {
@@ -137,6 +167,9 @@ impl Fake {
         };
         std::fs::create_dir_all(argument("--work").unwrap()).unwrap();
         let target = argument("--target").unwrap();
+        if target == Path::new("t12") {
+            self.meet_archive(false)?;
+        }
         let mut key = json(&format!(
             r#"{{"input_fingerprint": "fp-{}"}}"#,
             target.display()
@@ -260,6 +293,19 @@ impl Fake {
 
 impl Effects for Fake {
     fn step(&self, args: &[OsString], log: &Path, path: &OsStr) -> std::io::Result<i32> {
+        if args[1] == "map"
+            && let Some(dispatch) = &self.dispatch_before_mapping
+        {
+            assert!(dispatch.with_file_name("reservation.json").exists());
+            let started = Instant::now();
+            while !dispatch.exists() {
+                assert!(
+                    started.elapsed() < Duration::from_secs(5),
+                    "the replacement dispatch must start before the first map"
+                );
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
         std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -294,18 +340,56 @@ impl Effects for Fake {
             let peak = peaks.entry(step.clone()).or_default();
             *peak = (*peak).max(*count);
         }
+        let together = match step.as_str() {
+            "preflight" => self.preflight_together,
+            "prepare" => self.prepare_together,
+            _ => 1,
+        };
+        if together > 1 {
+            self.step_started.notify_all();
+            let (_peaks, waited) = self
+                .step_started
+                .wait_timeout_while(
+                    self.peaks.lock().unwrap(),
+                    Duration::from_secs(5),
+                    |peaks| peaks[&step] < together,
+                )
+                .unwrap();
+            assert!(
+                !waited.timed_out(),
+                "expected {together} concurrent {step} steps"
+            );
+        }
+        if args[1].starts_with("prepare") {
+            let mut unmapped = self.unmapped.lock().unwrap();
+            unmapped.0 += 1;
+            unmapped.1 = unmapped.1.max(unmapped.0);
+        }
+        if step == "map" {
+            let hold = self.script.lock().unwrap().map_hold;
+            std::thread::sleep(hold);
+            let mut unmapped = self.unmapped.lock().unwrap();
+            unmapped.0 = unmapped.0.saturating_sub(1);
+            let running = self.steps.lock().unwrap().get("dispatch").copied();
+            self.beside_mapping
+                .lock()
+                .unwrap()
+                .push(running.unwrap_or(0));
+        }
         let code = match args[1].as_str() {
             "preflight" => {
-                self.preflights.notify_all();
-                let (peaks, _) = self
-                    .preflights
-                    .wait_timeout_while(
-                        self.peaks.lock().unwrap(),
-                        Duration::from_secs(5),
-                        |peaks| peaks["preflight"] < self.preflight_together,
-                    )
-                    .unwrap();
-                drop(peaks);
+                if let Some((target, count)) = self.preflight_outlasts
+                    && args.windows(2).any(|pair| pair == ["--target", target])
+                {
+                    let started = Instant::now();
+                    while self.calls("preflight").len() < count {
+                        assert!(
+                            started.elapsed() < Duration::from_secs(5),
+                            "{count} preflights start before {target}'s ends"
+                        );
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                }
                 let failure = self.script.lock().unwrap().preflight_failure;
                 Ok(failure
                     .filter(|(target, _)| args.windows(2).any(|pair| pair == ["--target", *target]))
@@ -349,6 +433,11 @@ impl Effects for Fake {
         }
         *self.steps.lock().unwrap().get_mut(&step).unwrap() -= 1;
         code
+    }
+
+    fn archive(&self, root: &Path, attempt: &Path, archives: &Path) -> R<Value> {
+        self.meet_archive(true).map_err(|error| error.to_string())?;
+        archive(root, attempt, archives)
     }
 
     fn fingerprints(&self) -> R<Value> {
@@ -434,6 +523,12 @@ impl Bench {
 
     /// `authorization` is the authorization's fields beyond its pinned plans; `adjust` edits the plan first.
     fn with(targets: &[&str], authorization: &str, adjust: impl FnOnce(&mut Object)) -> Bench {
+        let batches: Vec<(&str, &str)> = targets.iter().map(|target| (RUN, *target)).collect();
+        Bench::of(&batches, authorization, adjust)
+    }
+
+    /// A queue of these runs and targets, in this order.
+    fn of(queue: &[(&str, &str)], authorization: &str, adjust: impl FnOnce(&mut Object)) -> Bench {
         let root = std::env::temp_dir().join(format!("regrade-{}", hex_id().unwrap()));
         std::fs::create_dir_all(&root).unwrap();
         let root = root.canonicalize().unwrap();
@@ -441,7 +536,7 @@ impl Bench {
         let mut batches = Vec::new();
         let mut order = Vec::new();
         let mut rows = Vec::new();
-        for target in targets {
+        for (run, target) in queue {
             let notes = if *target == "residual" {
                 r#"["unparsed text"]"#
             } else {
@@ -453,16 +548,16 @@ impl Bench {
             );
             write(&root.join(format!("records/{target}.json")), "{}");
             reviews.push(format!(
-                r#"{{"run": "{RUN}", "target": "{target}", "items": 10, "review": {}, "record": {}}}"#,
+                r#"{{"run": "{run}", "target": "{target}", "items": 10, "review": {}, "record": {}}}"#,
                 pin(&root, &format!("reviews/{target}.md")),
                 pin(&root, &format!("records/{target}.json"))
             ));
             batches.push(format!(
-                r#"{{"run": "{RUN}", "target": "{target}", "state": "pending", "inputFingerprint": "fp-{target}"}}"#
+                r#"{{"run": "{run}", "target": "{target}", "state": "pending", "inputFingerprint": "fp-{target}"}}"#
             ));
-            order.push(format!(r#"{{"run": "{RUN}", "target": "{target}"}}"#));
+            order.push(format!(r#"{{"run": "{run}", "target": "{target}"}}"#));
             rows.push(format!(
-                r#"{{"run": "{RUN}", "target": "{target}", "state": "pending", "input_fingerprint": "fp-{target}"}}"#
+                r#"{{"run": "{run}", "target": "{target}", "state": "pending", "input_fingerprint": "fp-{target}"}}"#
             ));
         }
         let mut plan = json(&format!(
@@ -504,13 +599,19 @@ impl Bench {
                 clock: Mutex::new(1_000_000.0),
                 together: 1,
                 preflight_together: 1,
-                preflights: Condvar::new(),
+                prepare_together: 1,
+                archive_overlap: None,
+                dispatch_before_mapping: None,
+                step_started: Condvar::new(),
+                preflight_outlasts: None,
                 running: Mutex::new(0),
                 joined: Condvar::new(),
                 codex,
                 steps: Mutex::new(HashMap::new()),
                 overlapped: Mutex::new(HashSet::new()),
                 peaks: Mutex::new(HashMap::new()),
+                unmapped: Mutex::default(),
+                beside_mapping: Mutex::default(),
             },
             root,
         }
@@ -550,17 +651,25 @@ impl Bench {
         self.fake.script.lock().unwrap()
     }
 
-    fn run_with(&self, limit: Option<usize>, workers: usize, expected: Option<&str>) -> R<u8> {
+    fn configuration(
+        &self,
+        limit: Option<usize>,
+        workers: usize,
+        expected: Option<&str>,
+    ) -> R<Run> {
         std::fs::create_dir_all(&self.directory).unwrap();
-        let run = Run {
+        Ok(Run {
             root: self.root.clone(),
             directory: self.directory.clone(),
             authorization: authorize(&self.root, &self.root.join("authorization.json"))?,
             limit,
             workers,
             expected_cli_version: expected.map(str::to_string),
-        };
-        execute(&self.fake, &run)
+        })
+    }
+
+    fn run_with(&self, limit: Option<usize>, workers: usize, expected: Option<&str>) -> R<u8> {
+        execute(&self.fake, &self.configuration(limit, workers, expected)?)
     }
 
     fn run(&self) -> R<u8> {
@@ -1148,6 +1257,16 @@ fn preflight_splits_one_run_and_finishes_before_any_preparation() {
 }
 
 #[test]
+fn a_preflight_group_starts_as_soon_as_another_ends() {
+    let queue = [(RUN, "t1"), (RUN, "t2"), (RUN, "t3"), ("runs/r2", "t4")];
+    let mut bench = Bench::of(&queue, CLAUDE, |_| {});
+    bench.fake.preflight_outlasts = Some(("t1", 3));
+    assert_eq!(bench.run_with(None, 2, None), Ok(0));
+    assert_eq!(bench.fake.calls("preflight").len(), 3);
+    assert_eq!(bench.fake.peaks.lock().unwrap()["preflight"], 2);
+}
+
+#[test]
 fn parallel_preflight_failure_keeps_logs_and_reserves_nothing() {
     let mut bench = Bench::new(&["t1", "t2", "t3", "t4", "t5", "t6", "t7", "t8"], CLAUDE);
     bench.fake.preflight_together = 4;
@@ -1192,6 +1311,49 @@ fn a_session_shared_by_two_batches_stops_the_queue() {
         )
     );
     assert_eq!(bench.fake.calls("map").len(), 1);
+}
+
+#[test]
+fn buffered_failures_stop_a_prepared_replacement_before_reservation() {
+    for duplicate in [false, true] {
+        let bench = Bench::new(&["t1", "t2", "t3"], CLAUDE);
+        if duplicate {
+            bench.script().shared_session = true;
+        } else {
+            bench.script().failing.insert("t2".into(), 1);
+        }
+        let run = bench.configuration(None, 2, None).unwrap();
+        let mut controller = Controller::new(&bench.fake, &run).unwrap();
+        controller.resume(None, 2).unwrap();
+        let prepare = |controller: &mut Controller<'_>| {
+            for (index, job) in controller.prefetch(None, 2).unwrap() {
+                let code = bench
+                    .fake
+                    .step(&job.args, &job.log, &controller.client_path);
+                controller.prepared_with(index, code).unwrap();
+            }
+        };
+        prepare(&mut controller);
+        let jobs = controller.launches(None, 2).unwrap();
+        assert_eq!(jobs.len(), 2);
+        prepare(&mut controller);
+        assert!(controller.prepared.contains(&2));
+        let (sender, events) = mpsc::channel();
+        for job in jobs {
+            let code = bench
+                .fake
+                .step(&job.args, &job.log, &controller.client_path);
+            sender.send(Event::Dispatched(job.attempt, code)).unwrap();
+        }
+        let first = events.recv().unwrap();
+        controller.finish_ready(Some(first), &events).unwrap();
+        assert!(controller.stopped.is_some());
+        assert!(controller.launches(None, 2).unwrap().is_empty());
+        assert!(!bench.attempt("t3", 1).join("reservation.json").exists());
+        assert!(controller.map_next().unwrap());
+        assert!(!controller.map_next().unwrap());
+        assert_eq!(bench.fake.calls("map").len(), 1);
+    }
 }
 
 #[test]
@@ -1821,8 +1983,12 @@ fn a_failed_empty_mapping_stops_the_queue() {
 
 #[test]
 fn four_workers_prepare_dispatch_and_archive_at_once_with_one_mapper() {
-    let targets = ["t1", "t2", "t3", "t4", "t5", "t6", "t7", "t8"];
+    let targets = [
+        "t1", "t2", "t3", "t4", "t5", "t6", "t7", "t8", "t9", "t10", "t11", "t12",
+    ];
     let mut bench = Bench::new(&targets, CLAUDE);
+    bench.fake.prepare_together = 4;
+    bench.fake.archive_overlap = Some(Default::default());
     bench.fake.together = 4;
     bench.script().hold = Duration::from_millis(200);
     assert_eq!(bench.run_with(None, 4, None), Ok(0));
@@ -1834,7 +2000,7 @@ fn four_workers_prepare_dispatch_and_archive_at_once_with_one_mapper() {
     assert!(overlapped.contains(&("prepare".into(), "dispatch".into())));
     assert!(!overlapped.contains(&("map".into(), "map".into())));
     assert_eq!(bench.fake.peaks.lock().unwrap()["map"], 1);
-    assert!(bench.fake.peaks.lock().unwrap()["prepare"] <= BACKGROUND_STEPS);
+    assert_eq!(bench.fake.peaks.lock().unwrap()["prepare"], 4);
     assert_eq!(bench.fake.calls("prepare").len(), targets.len());
     assert_eq!(bench.fake.calls("map").len(), targets.len());
     for row in list(&status, "batches").unwrap() {
@@ -1844,7 +2010,54 @@ fn four_workers_prepare_dispatch_and_archive_at_once_with_one_mapper() {
         checked(&bench.root, field(&evidence, "archive").unwrap()).unwrap();
         assert!(receipt.starts_with(bench.root.join("queue/archives/r1")));
     }
-    assert_eq!(spent(&bench), usd("8"));
+    assert_eq!(spent(&bench), usd("12"));
+}
+
+#[test]
+fn a_free_slot_is_refilled_before_the_finished_batch_is_mapped() {
+    let mut bench = Bench::new(&["t1", "t2", "t3", "t4"], CLAUDE);
+    bench.fake.together = 2;
+    bench.fake.dispatch_before_mapping = Some(bench.attempt("t3", 1).join("dispatch.log"));
+    bench.script().hold = Duration::from_millis(300);
+    assert_eq!(bench.run_with(None, 2, None), Ok(0));
+    assert_eq!(bench.fake.peaks.lock().unwrap()["dispatch"], 2);
+    assert_eq!(bench.fake.peaks.lock().unwrap()["map"], 1);
+}
+
+#[test]
+fn one_worker_maps_each_batch_before_the_next_launch() {
+    let bench = Bench::new(&["t1", "t2", "t3"], CLAUDE);
+    bench.script().map_hold = Duration::from_millis(50);
+    assert_eq!(bench.run(), Ok(0));
+    assert_eq!(*bench.fake.beside_mapping.lock().unwrap(), [0, 0, 0]);
+    assert_eq!(bench.dispatched(), ["t1", "t2", "t3"]);
+}
+
+#[test]
+fn batches_waiting_to_be_mapped_leave_fewer_prepared_ahead() {
+    let targets = ["t1", "t2", "t3", "t4", "t5", "t6", "t7", "t8"];
+    let bench = Bench::new(&targets, CLAUDE);
+    bench.script().map_hold = Duration::from_millis(50);
+    assert_eq!(bench.run_with(None, 2, None), Ok(0));
+    assert_eq!(bench.fake.calls("map").len(), targets.len());
+    assert!(bench.fake.unmapped.lock().unwrap().1 <= 4);
+}
+
+#[test]
+fn a_mapping_failure_beside_running_sessions_stops_later_launches_and_maps_the_rest() {
+    let bench = Bench::new(&["t1", "t2", "t3", "t4", "t5", "t6"], CLAUDE);
+    bench.script().hold = Duration::from_millis(200);
+    bench.script().map_code = 1;
+    assert_eq!(bench.run_with(None, 2, None), Ok(1));
+    assert_eq!(state(&bench), "failed");
+    let dispatched = bench.dispatched();
+    assert!((3..=4).contains(&dispatched.len()));
+    assert_eq!(bench.fake.calls("map").len(), dispatched.len());
+    assert_eq!(bench.reservations().len(), dispatched.len());
+    bench.script().map_code = 0;
+    assert_eq!(bench.run_with(None, 2, None), Ok(0));
+    assert_eq!(bench.dispatched().len(), 6);
+    assert_eq!(spent(&bench), usd("6"));
 }
 
 #[test]
@@ -2191,3 +2404,5 @@ fn mixed_provisioning_uses_one_ledger_and_checks_only_the_selected_replacements(
     }
     assert_eq!(bench.reservations().len(), 2);
 }
+
+mod replay;
