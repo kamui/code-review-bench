@@ -222,7 +222,9 @@ export function Chart({ chosen = [], onPick, onCompare, highlightMinimums, publi
     <CompareIcon size={14} aria-hidden="true" />{phoneKey ? ['Compare', 'Find B', 'Compare A/B'][chosen.length] : compareLabel}
   </button>
   const menuLabel = pinned ? `Pick B from another ${grouping}` : `Find ${grouping}`
-  const groupMenu = phoneKey && <Menu position="top-start" width="min(358px, 100vw - 24px)" returnFocus={false} onClose={() => menuRef.current?.focus({ preventScroll: true })}>
+  const groupMenu = phoneKey && <Menu position="top-start" width="min(358px, 100vw - 24px)" returnFocus={false} middlewares={{ flip: true, shift: true, size: { padding: 12, apply: ({ availableHeight, elements }) => {
+    elements.floating.style.maxHeight = `${Math.min(availableHeight, 500)}px`
+  } } }} onClose={() => menuRef.current?.focus({ preventScroll: true })}>
     <Menu.Target><button ref={menuRef} type="button" className="find-group" aria-label={menuLabel}>
       {!pinned && lineKey}{menuLabel}<ChevronDown size={14} aria-hidden="true" />
     </button></Menu.Target>
@@ -299,7 +301,7 @@ export function Chart({ chosen = [], onPick, onCompare, highlightMinimums, publi
           <a href="#measure-lead" aria-label="Back to cost chart">Cost chart<ArrowUp size={14} aria-hidden="true" /></a>
           <details className="key-help">
             <summary>How to read values<Info size={14} aria-hidden="true" /></summary>
-            One dot per setup. {rowGuide} Select a {grouping} to see its setups.
+            One dot per setup. Select a {grouping} to see its setups.
             {pair === 'doubt' && <> {affected}</>}
             {boundNote}
           </details>
@@ -315,6 +317,7 @@ export function Chart({ chosen = [], onPick, onCompare, highlightMinimums, publi
           <span>One dot per setup. {rowGuide}</span>
         </div>}
       </div>}
+      {phoneKey && !selectedOnly && <p className="key-scope">Values are for each {grouping}’s highest-detection setup.</p>}
       {costKey && !phoneKey && choices}
       {paired && boundNote}
       <div className="key-heading"><span>{groupLabel}</span>{sharedKey && <span className="key-secondary">{byModel ? 'Method' : 'Model'}</span>}<span>{sortHeading('detection', 'Found')}</span>
@@ -398,13 +401,13 @@ export function Chart({ chosen = [], onPick, onCompare, highlightMinimums, publi
                   keyRef.current?.scrollIntoView({ block: 'start' })
                 })
               }}>{showAll ? 'Hide values' : selectedOnly ? 'All values' : 'Values'}<ChevronDown size={14} aria-hidden="true" /></button>
-              {compare}
-              {choices}
+              {!chosen.length && compare}
               {!pinnedSetup && !showAll && <span className="phone-label-note">One dot per setup. Labels appear where they fit.{lineKey && <> Lines connect the same {grouping}.</>}</span>}
             </div>}
             {index === 0 && belowCost && keyFor(shownAxes)}
           </div>
         </div>)}{sharedKey && !belowCost && keyFor(shownAxes)}</div>}
+    {phoneKey && view === 'tradeoff' && chosen.length > 0 && <div className="compare-tray">{choices}{compare}</div>}
     {hoveredPoint && hovered && <Tooltip pinned={!!pinned && !highlightMinimums} point={hoveredPoint} measure={view === 'tradeoff' ? 'Found' : measure} axes={view === 'tradeoff' ? shownAxes : [axis]} element={hovered.element} />}
     {view === 'tradeoff' && tops.size > 0 && <Disclosure title={minimumOnly ? 'Compare detection and recorded costs' : 'Compare top and lowest-cost setups'}><div className={lowsAreTops ? 'method-strip lows-are-tops' : 'method-strip'}>
       {minimumOnly && <p className="strip-note">A minimum marked ≥ may cost more than another setup in the same group.</p>}
@@ -835,7 +838,7 @@ function Tooltip({ pinned, point, measure, axes, element }: { pinned: boolean; p
       peers: boxes('.peer-ring'), dots: boxes('.chart-point:not(.muted), .better-hint, .zero-count, .axis-title'),
     })
     const place = placed || tipPlace(shell, box, 160, 320, window.innerHeight,
-      element.closest('.leaderboard-paper, .measure-card')?.getBoundingClientRect().top ?? shell.top)
+      element.closest('.leaderboard-paper, .measure-card')?.getBoundingClientRect().top ?? shell.top, size.height)
     tip.style.left = `${place.left}px`
     tip.style.top = `${place.top}px`
     tip.classList.toggle('positioned', !!placed)

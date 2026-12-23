@@ -401,7 +401,7 @@ describe('overview', () => {
     const main = markup(fixture, 'scorecard')
     expect(main).toContain('checked="" value="model"')
     expect(main).toContain('aria-label="Lines connect methods tested with the same model"')
-    expect(text(main)).toContain('Each row shows the highest detection rate for that model.')
+    expect(text(main)).toContain('Values are for each model’s highest-detection setup.')
     expect(text(main)).toContain('Affected reviews contain a refuted or unproven claim.')
     expect(text(main)).toMatch(/Models · (\d+) plotted .*?\1 of 4 models plotted/)
     expect(text(main)).not.toContain('By setup')
@@ -425,7 +425,7 @@ describe('overview', () => {
     expect(text(methods)).toContain('Find method Values')
     expect(text(methods)).toContain('Press Escape to clear the group.')
     expect(text(methods)).toContain('2 methods plotted')
-    expect(text(methods)).toContain('Each row shows the highest detection rate for that method.')
+    expect(text(methods)).toContain('Values are for each method’s highest-detection setup.')
     expect(text(methods)).toContain('Lines connect tested models for the same method')
     for (const rendered of [main, methods]) {
       expect(rendered).toContain('Cost vs Serious problems found')
