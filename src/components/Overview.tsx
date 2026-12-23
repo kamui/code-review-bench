@@ -199,7 +199,11 @@ export function Overview({ ref, onCompare, publishedCount, onRestore, summaries,
             {weight(detection, basis) && <GuideItem label="Weight">{weight(detection, basis)}</GuideItem>}
             <GuideItem label="Charts below">Each ranks the setups by one measure, on its own scale; a setup without a value comes last. No single number ranks the setups. Select a setup to open its evidence.</GuideItem></>} />
       </section>
-      <header className="measure-section-head"><h3>At a glance</h3><p>Every chart below sorts the setups by one measure, on its own scale. Full numbers has every value.</p></header>
+    </div>
+    <details className="glance">
+      <summary><span><h3>At a glance</h3><span className="glance-about">Five charts, each sorting the setups by one measure: problems found, problem claims, refuted or unproven, cost and time.</span></span>
+        <span className="glance-toggle"><span className="glance-show">Show charts</span><span className="glance-hide">Hide charts</span><ChevronDown size={15} aria-hidden="true" /></span></summary>
+      <div className="measure-grid">
       {columns.map(column => {
         const panel = panels[column], id = `measure-${column}`
         const clear = column === 'doubt' ? summaries.filter(summary => summary.doubt === 0) : []
@@ -236,8 +240,9 @@ export function Overview({ ref, onCompare, publishedCount, onRestore, summaries,
             {opened.includes(column) ? <><ChevronUp size={14} aria-hidden="true" />Show fewer</> : <><ChevronDown size={14} aria-hidden="true" />Show all {summaries.length} setups</>}</button>}
         </section>
       })}
-    </div>
-    <Notes notes={notes} />
+      </div>
+      <Notes notes={notes} />
+    </details>
     {tipState && <div className={tipState.below ? 'chart-tip below' : 'chart-tip'} role="presentation" style={{ left: tipState.left, top: tipState.top }}>
       <strong><SetupName configuration={tipState.configuration} mark={false} /></strong>
       {tipState.lines.map(line => <span key={line.label} className="tip-row"><span className="tip-label">{line.label}</span><b>{line.value}</b>{line.note && <span className="tip-note">{line.note}</span>}</span>)}</div>}
