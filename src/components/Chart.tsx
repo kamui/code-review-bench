@@ -632,7 +632,8 @@ function Scatter({ pick, letters, paired, onClearGroup, grouping, points, found,
     }
   }
   const sx = (point: Plotted) => zeroPositions.get(point) ?? px(point.x)
-  const markedPoint = points.find(point => point.summary.configuration.id === marked)
+  const previewed = choices.length === 1 ? choices[0]?.summary.configuration.id : undefined
+  const markedPoint = points.find(point => point.summary.configuration.id === (previewed ?? marked))
   const active = selected ? groupOf(selected) : markedPoint ? groupOf(markedPoint) : null
   const isolate = scale.kind === 'sqrt' || (grouping === 'method' && selected && selected.summary.configuration.experimental)
   const lines = groupPaths(points, groupOf).filter(group => group.points.length > 1 && (!isolate || group.key === active))
@@ -644,7 +645,7 @@ function Scatter({ pick, letters, paired, onClearGroup, grouping, points, found,
     })
   }
   const selectedName = selected && setupParts(selected.summary.configuration)[grouping]
-  const hint = selectedName || (axis === 'doubt' ? 'Fewer refuted or unproven' : axis === 'refuted' ? 'Fewer refuted claims' : axis === 'time' ? 'More found faster' : 'More found for less')
+  const hint = selectedName || (axis === 'doubt' ? width < 350 ? 'Fewer is better' : 'Fewer refuted or unproven' : axis === 'refuted' ? 'Fewer refuted claims' : axis === 'time' ? 'More found faster' : 'More found for less')
   const clearance = width < 600 ? 8 : 10
   const marks = [
     ...scoreTicks.map(tick => ({ left: 0, right: plot.left - 4, top: py(tick) - 9, bottom: py(tick) + 9 })),
@@ -738,7 +739,7 @@ function Scatter({ pick, letters, paired, onClearGroup, grouping, points, found,
           data-minimum={axis === 'cost' && point.bounded || undefined} className={label.id === marked ? 'point-label marked' : marked && !spotlight ? 'point-label dimmed' : 'point-label'} style={{ fill: `color-mix(in srgb, ${color(point)} 45%, var(--ink))` }}>{labelText(point)}{minimumLabel(point) && <tspan fontSize="12" fill="var(--muted)"> Min</tspan>}</text>
       })}
     </svg>}
-    {choices.length > 0 && <Modal opened onClose={() => setChoices([])} attributes={{ header: { role: 'presentation' } }} centered size="sm" title={choices.length > 1 ? 'Choose a setup' : 'Setup'}
+    {choices.length > 0 && <Modal opened onClose={() => setChoices([])} attributes={{ header: { role: 'presentation' } }} centered size="sm" title={choices.length > 1 || !choices[0] ? 'Choose a setup' : setupLabel(choices[0].summary.configuration)} overlayProps={{ backgroundOpacity: choices.length > 1 ? .6 : .3 }}
       classNames={{ title: 'nearby-title', content: 'nearby-setups' }} closeButtonProps={{ 'aria-label': 'Close setup choices' }}>
       {choices.map(point => {
         const { configuration } = point.summary
@@ -747,7 +748,7 @@ function Scatter({ pick, letters, paired, onClearGroup, grouping, points, found,
           onSelect(configuration.id)
         }}>
           <Mark configuration={configuration} color={color(point)} />
-          <span><strong>{setupLabel(configuration)}</strong>
+          <span><strong>{choices.length > 1 ? setupLabel(configuration) : 'Open evidence'}</strong>
             <span>{percent(point.y)} found · {point.bounded && axis === 'cost' ? 'Minimum cost' : shortAxis[axis]} {formatMetric(axis, point.x, point.starred, point.bounded && axis !== 'cost')}{axis === 'cost' && point.summary.doubt !== null && ` · ${percent(point.summary.doubt)} refuted or unproven`}</span></span>
           <ChevronRight size={16} aria-hidden="true" />
         </button>

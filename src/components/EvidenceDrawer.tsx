@@ -96,6 +96,22 @@ function InspectionBody({ dataset, results, band, estimator, configuration, task
       .catch((reason: unknown) => { if (!cancelled) setError(reason instanceof Error ? reason.message : 'Unable to load review') })
     return () => { cancelled = true }
   }, [attempt])
+  const reviews = useRef<HTMLDivElement>(null)
+  const following = useRef(false)
+  const openAttempt = (id: string) => {
+    following.current = true
+    onChange({ ...inspection, attemptId: id, tab: 'reviews' })
+    requestAnimationFrame(() => {
+      reviews.current?.scrollIntoView({ block: 'start' })
+      reviews.current?.focus({ preventScroll: true })
+    })
+  }
+  // A loading attempt is too short to scroll to the top of the drawer, so finish once it has loaded.
+  useEffect(() => {
+    if (!detail || !following.current) return
+    following.current = false
+    reviews.current?.scrollIntoView({ block: 'start' })
+  }, [detail])
   const attemptOutcome = (id: string) => attempt?.assessment?.families.find(family => family.familyId === id)?.outcome
   const owner = task && outcomes.find(outcome => attempt && outcome.attemptIds.includes(attempt.id))
   const currentOwner = owner && setupName(owner.configurationId)
@@ -120,8 +136,8 @@ function InspectionBody({ dataset, results, band, estimator, configuration, task
       <Group><Button component="a" href={task.sourceUrl} target="_blank" rel="noreferrer" variant="default" size="xs" leftSection={<ExternalLink size={14} />}>Original PR</Button>
         <Button component="a" href={task.packetUrl} target="_blank" rel="noreferrer" variant="default" size="xs" leftSection={<FileText size={14} />}>Review packet</Button></Group>
       <Text size="xs" c="dimmed">Revision {task.head.slice(0, 10)}. Each reference shows its own eligibility and impact state.</Text>
-      <TaskResults task={task} results={results} band={band} pair={pair} onOpen={attemptId => onChange({ ...inspection, attemptId, tab: 'reviews' })} /></>}
-    <Tabs className="drawer-tabs" value={tab} onChange={value => { const next = drawerTabs.find(item => item === value); if (next) onChange({ ...inspection, tab: next }) }}>
+      <TaskResults task={task} results={results} band={band} pair={pair} onOpen={openAttempt} /></>}
+    <Tabs ref={reviews} tabIndex={-1} className="drawer-tabs" value={tab} onChange={value => { const next = drawerTabs.find(item => item === value); if (next) onChange({ ...inspection, tab: next }) }}>
       <Tabs.List><Tabs.Tab value="reviews">Attempts ({attempts.length})</Tabs.Tab><Tabs.Tab value="references">References<span className="wide-only"> and candidates</span></Tabs.Tab><Tabs.Tab value="coverage">Coverage<span className="wide-only"> and failures</span></Tabs.Tab></Tabs.List>
       <Tabs.Panel value="reviews" pt="lg">
         <Stack gap="md">
@@ -206,7 +222,7 @@ function InspectionBody({ dataset, results, band, estimator, configuration, task
           <Text size="sm">{item.admitted ? item.complete ? 'Usable review.' : 'Usable review, but it reported incomplete coverage.' : `No usable review: ${failureKind(item.disposition ?? '')}.`}</Text>
           {item.predecessor && <Text size="sm">Replaces {attemptName({ label: item.predecessor.split('/').at(-1) ?? '' })}.</Text>}
           {(!item.admitted || item.retryReason) && <Disclosure title="Recorded reason"><Text size="xs" c="dimmed" className="disclosure-body">{[!item.admitted && humanize(item.disposition), item.retryReason].filter(Boolean).join(' ')}</Text></Disclosure>}
-          <Button size="xs" variant="subtle" mt="xs" onClick={() => onChange({ ...inspection, attemptId: item.id, tab: 'reviews' })}>Select this review</Button>
+          <Button size="xs" variant="subtle" mt="xs" onClick={() => openAttempt(item.id)}>Open this attempt</Button>
         </Paper>)}
         {attempts.every(item => item.complete && !item.predecessor) && <Text size="sm">No failed or replacement attempts in this selection.</Text>}
       </Stack></Tabs.Panel>
