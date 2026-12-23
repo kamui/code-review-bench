@@ -95,6 +95,7 @@ struct Fake {
     together: usize,
     preflight_together: usize,
     prepare_together: usize,
+    archive_overlap: Option<(Mutex<[bool; 2]>, Condvar)>,
     step_started: Condvar,
     /// This target's preflight ends only once this many preflights have started.
     preflight_outlasts: Option<(&'static str, usize)>,
@@ -122,6 +123,25 @@ impl Fake {
             .collect()
     }
 
+    fn meet_archive(&self, archiving: bool) -> std::io::Result<()> {
+        if let Some((state, changed)) = &self.archive_overlap {
+            let mut state = state.lock().unwrap();
+            state[usize::from(archiving)] = true;
+            changed.notify_all();
+            let (_state, waited) = changed
+                .wait_timeout_while(state, Duration::from_secs(5), |ready| {
+                    !ready[usize::from(!archiving)]
+                })
+                .unwrap();
+            if waited.timed_out() {
+                return Err(std::io::Error::other(
+                    "archive and final preparation did not overlap",
+                ));
+            }
+        }
+        Ok(())
+    }
+
     fn reading(&self, percent: f64, expires: Option<f64>) -> Value {
         let mut reading = if self.codex {
             json(&format!(
@@ -146,6 +166,9 @@ impl Fake {
         };
         std::fs::create_dir_all(argument("--work").unwrap()).unwrap();
         let target = argument("--target").unwrap();
+        if target == Path::new("t12") {
+            self.meet_archive(false)?;
+        }
         let mut key = json(&format!(
             r#"{{"input_fingerprint": "fp-{}"}}"#,
             target.display()
@@ -398,6 +421,11 @@ impl Effects for Fake {
         code
     }
 
+    fn archive(&self, root: &Path, attempt: &Path, archives: &Path) -> R<Value> {
+        self.meet_archive(true).map_err(|error| error.to_string())?;
+        archive(root, attempt, archives)
+    }
+
     fn fingerprints(&self) -> R<Value> {
         read_json(&self.root.join("fingerprints.json"))
     }
@@ -558,6 +586,7 @@ impl Bench {
                 together: 1,
                 preflight_together: 1,
                 prepare_together: 1,
+                archive_overlap: None,
                 step_started: Condvar::new(),
                 preflight_outlasts: None,
                 running: Mutex::new(0),
@@ -607,17 +636,25 @@ impl Bench {
         self.fake.script.lock().unwrap()
     }
 
-    fn run_with(&self, limit: Option<usize>, workers: usize, expected: Option<&str>) -> R<u8> {
+    fn configuration(
+        &self,
+        limit: Option<usize>,
+        workers: usize,
+        expected: Option<&str>,
+    ) -> R<Run> {
         std::fs::create_dir_all(&self.directory).unwrap();
-        let run = Run {
+        Ok(Run {
             root: self.root.clone(),
             directory: self.directory.clone(),
             authorization: authorize(&self.root, &self.root.join("authorization.json"))?,
             limit,
             workers,
             expected_cli_version: expected.map(str::to_string),
-        };
-        execute(&self.fake, &run)
+        })
+    }
+
+    fn run_with(&self, limit: Option<usize>, workers: usize, expected: Option<&str>) -> R<u8> {
+        execute(&self.fake, &self.configuration(limit, workers, expected)?)
     }
 
     fn run(&self) -> R<u8> {
@@ -1262,6 +1299,49 @@ fn a_session_shared_by_two_batches_stops_the_queue() {
 }
 
 #[test]
+fn buffered_failures_stop_a_prepared_replacement_before_reservation() {
+    for duplicate in [false, true] {
+        let bench = Bench::new(&["t1", "t2", "t3"], CLAUDE);
+        if duplicate {
+            bench.script().shared_session = true;
+        } else {
+            bench.script().failing.insert("t2".into(), 1);
+        }
+        let run = bench.configuration(None, 2, None).unwrap();
+        let mut controller = Controller::new(&bench.fake, &run).unwrap();
+        controller.resume(None, 2).unwrap();
+        let prepare = |controller: &mut Controller<'_>| {
+            for (index, job) in controller.prefetch(None, 2).unwrap() {
+                let code = bench
+                    .fake
+                    .step(&job.args, &job.log, &controller.client_path);
+                controller.prepared_with(index, code).unwrap();
+            }
+        };
+        prepare(&mut controller);
+        let jobs = controller.launches(None, 2).unwrap();
+        assert_eq!(jobs.len(), 2);
+        prepare(&mut controller);
+        assert!(controller.prepared.contains(&2));
+        let (sender, events) = mpsc::channel();
+        for job in jobs {
+            let code = bench
+                .fake
+                .step(&job.args, &job.log, &controller.client_path);
+            sender.send(Event::Dispatched(job.attempt, code)).unwrap();
+        }
+        let first = events.recv().unwrap();
+        controller.finish_ready(Some(first), &events).unwrap();
+        assert!(controller.stopped.is_some());
+        assert!(controller.launches(None, 2).unwrap().is_empty());
+        assert!(!bench.attempt("t3", 1).join("reservation.json").exists());
+        assert!(controller.map_next().unwrap());
+        assert!(!controller.map_next().unwrap());
+        assert_eq!(bench.fake.calls("map").len(), 1);
+    }
+}
+
+#[test]
 fn failing_steps_stop_the_queue() {
     let bench = Bench::new(&["t1"], CLAUDE);
     bench.script().preflight_failure = Some(("t1", 5));
@@ -1888,9 +1968,12 @@ fn a_failed_empty_mapping_stops_the_queue() {
 
 #[test]
 fn four_workers_prepare_dispatch_and_archive_at_once_with_one_mapper() {
-    let targets = ["t1", "t2", "t3", "t4", "t5", "t6", "t7", "t8"];
+    let targets = [
+        "t1", "t2", "t3", "t4", "t5", "t6", "t7", "t8", "t9", "t10", "t11", "t12",
+    ];
     let mut bench = Bench::new(&targets, CLAUDE);
     bench.fake.prepare_together = 4;
+    bench.fake.archive_overlap = Some(Default::default());
     bench.fake.together = 4;
     bench.script().hold = Duration::from_millis(200);
     assert_eq!(bench.run_with(None, 4, None), Ok(0));
@@ -1912,7 +1995,7 @@ fn four_workers_prepare_dispatch_and_archive_at_once_with_one_mapper() {
         checked(&bench.root, field(&evidence, "archive").unwrap()).unwrap();
         assert!(receipt.starts_with(bench.root.join("queue/archives/r1")));
     }
-    assert_eq!(spent(&bench), usd("8"));
+    assert_eq!(spent(&bench), usd("12"));
 }
 
 #[test]
