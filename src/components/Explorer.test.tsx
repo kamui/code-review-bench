@@ -7,7 +7,7 @@ import { assessment, build, claim, claims, family, preExistingScorecardFixture, 
 import { summarize } from '../lib/metrics'
 import type { DetectionView } from '../lib/metrics'
 import { leaderboard, matched, scorecard } from '../lib/scoring'
-import { Chart, setupParts } from './Chart'
+import { Chart, compactSetupLabel, setupParts } from './Chart'
 import { PreExistingCatalog } from './EvidenceDrawer'
 import { CoverageMatrix, Dashboard } from './Explorer'
 import type { Page } from './Explorer'
@@ -71,6 +71,34 @@ describe('scorecard page on the fixture', () => {
     expect(home).toMatch(/tabindex="0" role="region" aria-label="Detection by impact band and average, scroll for more columns"/)
     expect(home).toContain('class="text-button measure-setup" aria-description="Inspect evidence"')
     expect(home).not.toMatch(/class="text-button measure-setup"[^>]*aria-label=/)
+  })
+
+  test('offers a chart shortcut for a pair and a way back from the comparison', () => {
+    const shortcut = 'class="text-button chart-compare"'
+    expect(markup(fixture, 'scorecard', { setups: 'steady,risky' })).toContain(shortcut)
+    expect(markup(fixture, 'scorecard', { setups: 'steady' })).not.toContain(shortcut)
+    expect(markup(fixture, 'scorecard', { dimension: 'comparison' })).toContain('class="measure-link" href="#measure-lead"')
+  })
+
+  test('places the setup pickers over the values and only offers to plot a measurable pair', () => {
+    const pair = (compareB: string) => markup(fixture, 'scorecard', { dimension: 'comparison', compareA: 'steady', compareB })
+    const available = pair('risky')
+    const header = available.split('aria-label="Setup comparison"')[1]?.split('</thead>')[0] ?? ''
+    expect(text(header)).toMatch(/Setup A .*Fixture A.*Setup B .*Fixture A/)
+    expect(available).toContain('Plot A/B')
+    expect(pair('waiting')).not.toContain('Plot A/B')
+    expect(text(markup(fixture, 'scorecard', { setups: 'steady', dimension: 'comparison' }))).toContain('Include at least two setups')
+  })
+
+  test('shows per-PR evidence in the same direction as the selected pair', () => {
+    const gap = (compareA: string, compareB: string) => {
+      const html = markup(fixture, 'scorecard', { dimension: 'comparison', compareA, compareB })
+      const plot = html.split('class="delta-plot"')[1]?.split('</ul>')[0] ?? ''
+      expect(plot.match(/aria-description="Inspect pull request evidence"/g)).toHaveLength(2)
+      return text(plot)
+    }
+    expect(gap('steady', 'selective')).toContain('+100.0 points')
+    expect(gap('selective', 'steady')).toContain('−100.0 points')
   })
 
   test('preserves the pair in a shared comparison and replaces unavailable or duplicate setups', () => {
@@ -321,7 +349,7 @@ describe('overview', () => {
     expect(shown).toContain('Cost vs Serious problems found')
     expect(shown).toContain('Reviews affected vs Serious problems found')
     expect(overview).toMatch(/class="comparison-head".*?<p>Share of admitted reviews with at least one refuted or unproven claim\.<\/p>/)
-    expect(shown).toContain('Side by side')
+    expect(shown).toContain('Charts side by side')
     expect(markup(fixture, 'scorecard')).toContain('value="Refuted or unproven"')
     expect(text(overview)).toContain('The 9 known problems weigh the same, so one problem caught in every review is 11.1 points.')
   })
@@ -330,13 +358,27 @@ describe('overview', () => {
     const linked = markup(fixture, 'scorecard', { axis: 'refuted' })
     expect(linked).toMatch(/Cost vs Serious problems found.*value="Refuted claims per review"/s)
     expect(linked).toContain('aria-label="Second chart measure"')
-    expect(text(linked)).toContain('Model values')
+    expect(text(linked)).toContain('Find model Values')
     expect(text(linked)).toContain('Found Cost Refuted/review')
     expect(text(linked)).toContain('Refuted claims per review vs Serious problems found')
     for (const axis of ['time', 'tokens'] as const) {
-      expect(text(markup(fixture, 'scorecard', { axis }))).toContain('Model values')
+      expect(text(markup(fixture, 'scorecard', { axis }))).toContain('Find model Values')
     }
     expect(linked.match(/class="comparison-head".*?<\/header>/)?.[0]).not.toContain('Share of admitted reviews')
+  })
+
+  test('the desktop cost key shows affected reviews even when the second chart shows time', () => {
+    const stacked = renderToStaticMarkup(<MantineProvider><Chart summaries={summaries} detection={{ band: 'all', estimator: 'equalProblem' }}
+      axis="cost" beside="time" view="tradeoff" sharedKey={false} matching={{ included: 0, excluded: 0 }} onSelect={() => {}}
+      chosen={selected.slice(0, 2)} onPick={() => {}} onCompare={() => {}} /></MantineProvider>)
+    const keys = stacked.match(/<aside class="method-key".*?<\/aside>/g) ?? []
+    expect(keys).toHaveLength(2)
+    expect(text(keys[0]!)).toContain('Found Cost Affected')
+    expect(keys[0]).toContain('aria-label="What are affected reviews?"')
+    expect(keys[0]).toContain('aria-label="Compare A/B"')
+    expect(keys[0]?.match(/from comparison"/g)).toHaveLength(2)
+    expect(text(keys[1]!)).toContain('Found Time')
+    expect(keys[1]).not.toContain('Compare A/B')
   })
 
   test('side by side shares one model key with both measures', () => {
@@ -358,7 +400,7 @@ describe('overview', () => {
     expect(text(main)).not.toContain('By setup')
     expect(text(overview)).toContain('Lines connect tested methods for the same model')
     expect(text(overview)).toContain('9 known problems weighted equally')
-    expect(text(overview)).toContain('Find model Model values')
+    expect(text(overview)).toContain('Find model Values')
     expect(overview.match(/<details class="key-help".*?<\/details>/)?.[0]).toContain('Min means actual cost may be higher.')
     expect(overview).toContain('href="#measure-lead" aria-label="Back to cost chart"')
     expect(overview).toContain('id="measure-lead" tabindex="-1"')
@@ -373,7 +415,7 @@ describe('overview', () => {
     const methods = markup(fixture, 'scorecard', { chart: 'skills' })
     expect(methods).toContain('checked="" value="method"')
     expect(methods).toContain('aria-label="Lines connect models tested with the same method"')
-    expect(text(methods)).toContain('Find method Method values')
+    expect(text(methods)).toContain('Find method Values')
     expect(text(methods)).toContain('Press Escape to clear the group.')
     expect(text(methods)).toContain('2 methods plotted')
     expect(text(methods)).toContain('Each row shows the highest detection rate for that method.')
@@ -389,6 +431,9 @@ describe('overview', () => {
       reviewEdition: 'v5b-30-x382', short: '/review-code v5b-30-x382 / Sonnet 5.5 / High' }
     const { method, model } = setupParts(configuration)
     expect(method).toBe('/review-code (v5b)')
+    expect(compactSetupLabel(configuration)).toBe('/review-code (v5b) · Sonnet 5.5 · High')
+    expect(compactSetupLabel({ ...configuration, method: 'thermo-nuclear-review', short: '/thermo-nuclear-review / Gemini 4 Neon / High' }))
+      .toBe('Thermo · Gemini 4 Neon · High')
     expect(setupParts({ ...configuration, short: `${method} / ${model}` }).method).toBe(method)
   })
 
