@@ -1,8 +1,8 @@
 import { createContext, Fragment, useContext, useId, useRef, useState } from 'react'
 import type { CSSProperties, DOMAttributes, FocusEvent, MouseEvent, ReactNode } from 'react'
-import { Button, Menu, Modal } from '@mantine/core'
+import { Button, Menu, Modal, Popover } from '@mantine/core'
 import { useElementSize } from '@mantine/hooks'
-import { ArrowUp, ArrowUpLeft, ChevronDown, ChevronRight, X } from 'lucide-react'
+import { ArrowDown, ArrowUp, ArrowUpLeft, ChevronDown, ChevronRight, Info, X } from 'lucide-react'
 import { groupPaths, nearbyMarks, spacedTicks, logScale, overlaps, paretoFrontier, placeLabels, position, sideTip, sqrtScale, ticks, tipPlace } from '../lib/chart'
 import type { Scale, TipPlace } from '../lib/chart'
 import { compact, detectionLabel, duration, lowerFirst, money, percent, reasonCounts, share } from '../lib/metrics'
@@ -133,7 +133,12 @@ export function Chart({ highlightMinimums, publishedCount, onRestore, summaries,
     const shell = element.closest('.plot-shell')?.getBoundingClientRect()
     const box = element.getBoundingClientRect()
     const frame = element.closest('.leaderboard-paper, .measure-card')?.getBoundingClientRect()
-    if (shell) setHovered({ id, ...view === 'tradeoff' && shell.width >= 720 ? sideTip(shell, box, window.innerHeight, 175, element.closest('.tradeoff')?.getBoundingClientRect().top) : tipPlace(shell, box, 160, 320, window.innerHeight, frame?.top ?? shell.top) })
+    const plot = element.closest('.tradeoff')
+    if (shell && plot && shell.width >= 720) {
+      const bounds = plot.getBoundingClientRect()
+      const obstacles = Array.from(plot.querySelectorAll('.chart-point:not(.muted), .point-label'), item => item.getBoundingClientRect())
+      setHovered({ id, ...sideTip(shell, box, window.innerHeight, 175, bounds.top, obstacles, bounds) })
+    } else if (shell) setHovered({ id, ...tipPlace(shell, box, 160, 320, window.innerHeight, frame?.top ?? shell.top) })
     linked?.point(id)
   }
   const unhover = () => { setHovered(null); linked?.point(null) }
@@ -156,7 +161,8 @@ export function Chart({ highlightMinimums, publishedCount, onRestore, summaries,
   }
   const pinned = pinnedGroup && tops.has(pinnedGroup) ? pinnedGroup : null
   const pinnedSetup = pinned ? tops.get(pinned)?.summary.configuration : undefined
-  const pinnedName = pinnedSetup && (setupParts(pinnedSetup)[grouping] || pinnedSetup.short)
+  const groupName = (setup: Configuration) => setupParts(setup)[grouping] || setup.short
+  const pinnedName = pinnedSetup && groupName(pinnedSetup)
   const lows = new Map<string, (typeof measured)[number]>()
   for (const point of [...measured].sort((left, right) => left.x - right.x || right.y - left.y)) {
     const group = groupOf(point)
@@ -207,32 +213,43 @@ export function Chart({ highlightMinimums, publishedCount, onRestore, summaries,
     if (!tops.size) return null
     const bounds = panels.filter(panel => axes.includes(panel.on) && panel.points.some(point => point.bounded && (!selectedOnly || groupOf(point) === pinned)))
     const boundNote = bounds.length > 0 && <p className="bound-note">Min means actual {bounds.map(({ on }) => on === 'cost' ? 'cost' : 'token use').join(' or ')} may be higher.</p>
-    const digits = selectedOnly ? 1 : 0
+    const digits = (point: Point) => groupOf(point) === pinned ? 1 : 0
     const valuesFor = (point: Point) => axes.map(on => {
       const metric = metricOf(point.summary, on)
       const reason = metric === null ? point.summary.reasons[on] ?? undefined : undefined
-      return { on, reason, minimum: metric !== null && boundedOn(point.summary, on), text: formatMetric(on, metric, point.starred, false, digits) }
+      return { on, reason, minimum: metric !== null && boundedOn(point.summary, on), text: formatMetric(on, metric, point.starred, false, digits(point)) }
     })
     const valuesLabel = (point: Point) => valuesFor(point).map(({ on, text, reason, minimum }) => `${axisLabels[on]} ${minimum ? 'at least ' : ''}${text}${reason ? ' ' + reason : ''}`).join(', ')
     const cells = (point: Point) => <>
-      <b><Score summary={point.summary} digits={digits} /></b>
+      <b><Score summary={point.summary} digits={digits(point)} /></b>
       {valuesFor(point).map(({ on, text, reason, minimum }) => <span key={on} className="key-value" title={reason}>{minimum && <span className="minimum">Min </span>}{text}</span>)}
     </>
     const groupLabel = <>{groupCount}{total && ` of ${total}`} {grouping}{(total ?? groupCount) !== 1 && 's'}{tops.size > groupCount ? ` · ${tops.size} editions` : ' plotted'}</>
-    const affected = phoneKey && pair === 'doubt' && <span className="key-exclusion">Affected reviews contain a refuted or unproven claim.</span>
+    const affected = 'Affected reviews contain a refuted or unproven claim.'
+    const costKey = axes.includes('cost')
     return <aside ref={sharedKey ? keyRef : undefined} tabIndex={sharedKey ? -1 : undefined} className="method-key" data-group={grouping} data-shared={sharedKey || undefined}
       data-selection={selectedOnly || undefined} aria-label={selectedOnly ? `Setups for ${pinnedName}` : `Most problems found by ${grouping}`}>
       {!selectedOnly && <div className="key-intro">
         <div>
-          {!phoneKey && axes.includes('cost') && lineKey}
+          {!phoneKey && <div className="key-links">
+            {lineKey}
+            {pinned && !sharedKey && comparison && <a className="chart-jump" href={costKey ? '#measure-comparison' : '#measure-lead'}>
+              {costKey ? <>{pair === 'doubt' ? 'Reviews affected' : shortAxis[pair]}<ArrowDown size={14} aria-hidden="true" /></> : <>Cost chart<ArrowUp size={14} aria-hidden="true" /></>}
+            </a>}
+          </div>}
           <span>{!phoneKey && 'One dot per setup. '}Each {grouping} starts with its highest detection rate.</span>
-          {affected}
+          {phoneKey && pair === 'doubt' && <span className="key-exclusion">{affected}</span>}
         </div>
         {phoneKey && <a href="#measure-lead" aria-label="Back to cost chart">Cost chart<ArrowUp size={14} aria-hidden="true" /></a>}
       </div>}
       {sharedKey && !selectedOnly && boundNote}
-      <div className="key-heading"><span>{selectedOnly ? setups(1 + (alternatives.get(pinned)?.length ?? 0)) : groupLabel}</span>{sharedKey && <span className="key-secondary">{byModel ? 'Method' : 'Model'}</span>}<span>Found</span>
-        {axes.map(on => <span key={on} title={axisLabels[on]}>{on === 'doubt' ? 'Reviews affected' : paired || (!phoneKey && on === 'refuted') ? shortAxis[on] : lowValueHeads[on]}</span>)}</div>
+      <div className="key-heading"><span>{groupLabel}</span>{sharedKey && <span className="key-secondary">{byModel ? 'Method' : 'Model'}</span>}<span>Found</span>
+        {axes.map(on => <span key={on} title={axisLabels[on]}>{on === 'doubt' && selectedOnly
+          ? <Popover width={240} position="top-end" withArrow trapFocus returnFocus>
+            <Popover.Target><button type="button" className="affected-info" aria-label="What are affected reviews?">Affected<Info size={14} aria-hidden="true" /></button></Popover.Target>
+            <Popover.Dropdown>{affected} The percentage is out of admitted reviews.</Popover.Dropdown>
+          </Popover>
+          : on === 'doubt' ? 'Reviews affected' : paired || (!phoneKey && on === 'refuted') ? shortAxis[on] : lowValueHeads[on]}</span>)}</div>
       {[...tops].map(([group, top]) => {
         if (selectedOnly && group !== pinned) return null
         const { configuration } = top.summary
@@ -243,7 +260,7 @@ export function Chart({ highlightMinimums, publishedCount, onRestore, summaries,
         const action = expanded ? 'Clear highlight' : others ? `Compare ${setups(others.length + 1)}` : `Highlight ${grouping}`
         return <Fragment key={group}>
           {!selectedOnly && <button type="button" {...groupEvents(group, configuration.id)} aria-expanded={expanded}
-            aria-label={`${setupLabel(configuration)}, ${percent(top.y, 0)} found, ${valuesLabel(top)}. ${action}`}>
+            aria-label={`${setupLabel(configuration)}, ${percent(top.y, digits(top))} found, ${valuesLabel(top)}. ${action}`}>
             <span className="key-identity">
               <span className="key-method"><Mark configuration={configuration} color={seriesColor(configuration, grouping)} />{byModel ? model || configuration.short : methodName}
                 <ChevronDown size={14} aria-hidden="true" /></span>
@@ -259,14 +276,14 @@ export function Chart({ highlightMinimums, publishedCount, onRestore, summaries,
             return <button key={setup.id} type="button" className="key-alternative"
               onMouseEnter={highlight} onMouseLeave={clear} onFocus={highlight} onBlur={clear}
               onClick={() => pinAndSelect(setup.id)}
-              aria-label={`${setupLabel(setup)}, ${percent(point.summary.detection, digits)} found, ${valuesLabel(point)}. Inspect evidence`}>
+              aria-label={`${setupLabel(setup)}, ${percent(point.summary.detection, digits(point))} found, ${valuesLabel(point)}. Inspect evidence`}>
               <span className="key-alternative-name">{parts[other]}{parts.effort && ` · ${parts.effort}`}<ChevronRight size={13} aria-hidden="true" /></span>
               {cells(point)}
             </button>
           })}
         </Fragment>
       })}
-      {selectedOnly && (boundNote || affected) && <div className="selection-notes">{boundNote}{affected}</div>}
+      {selectedOnly && boundNote && <div className="selection-notes">{boundNote}</div>}
       {!sharedKey && boundNote}
     </aside>
   }
@@ -292,7 +309,7 @@ export function Chart({ highlightMinimums, publishedCount, onRestore, summaries,
                   {lineKey}Find {grouping}<ChevronDown size={14} aria-hidden="true" />
                 </button></Menu.Target>
                 <Menu.Dropdown className="group-list">
-                  {[...tops].map(([group, top]) => {
+                  {[...tops].sort(([, a], [, b]) => groupName(a.summary.configuration).localeCompare(groupName(b.summary.configuration), 'en', { ignorePunctuation: true, numeric: true })).map(([group, top]) => {
                     const { configuration } = top.summary
                     return <Menu.Item key={group} leftSection={<Mark configuration={configuration} color={seriesColor(configuration, grouping)} />}
                       onClick={() => {
@@ -301,7 +318,7 @@ export function Chart({ highlightMinimums, publishedCount, onRestore, summaries,
                         const heading = document.getElementById('measure-lead')
                         heading?.focus({ preventScroll: true })
                         heading?.scrollIntoView({ block: 'start' })
-                      }}>{setupParts(configuration)[grouping] || configuration.short}</Menu.Item>
+                      }}>{groupName(configuration)}</Menu.Item>
                   })}
                 </Menu.Dropdown>
               </Menu>}
@@ -415,11 +432,12 @@ function SetupRows({ grouping, points, measure, axis, scale, frontier, undecided
 }) {
   const metricTicks = ticks(scale)
   return <div role="list" aria-label={`Setups ordered by ${lowerFirst(measure)}, with ${lowerFirst(axisLabels[axis])}`}>
+    <p className="rank-context">{measure}{scale.kind !== 'linear' && <> · {axisLabels[axis]} on a {scaleNames[scale.kind]}</>}</p>
     <div className="rank-head" aria-hidden="true">
       <span>Review setup</span>
-      <span className="rank-axis"><span className="rank-axis-title">{measure}</span>
+      <span className="rank-axis"><span className="rank-axis-title">Found</span>
         <RankTicks values={scoreTicks} at={value => value} label={value => `${value}%`} /></span>
-      <span className="rank-axis"><span className="rank-axis-title">{axisLabels[axis]}{scale.kind !== 'linear' && <em>{scaleNames[scale.kind]}</em>}</span>
+      <span className="rank-axis"><span className="rank-axis-title">{axis === 'doubt' ? 'Reviews affected' : shortAxis[axis]}</span>
         <RankTicks values={metricTicks} at={value => fraction(scale, value)} label={value => tickLabel(axis, value)} /></span>
     </div>
     {points.map(({ summary, range, metric, bounded, starred }) => {
@@ -657,7 +675,12 @@ function ChartPoints({ onClearGroup, found, color, points, axis, x, y, muted, on
         onClick={event => { if (!event.detail) onSelect(id) }}
         onKeyDown={event => {
           const { key, currentTarget } = event
-          if (key === 'Escape' && onClearGroup) { event.preventDefault(); onClearGroup(); return }
+          if (key === 'Escape') {
+            event.preventDefault()
+            if (onClearGroup) onClearGroup()
+            else interactions.unhover()
+            return
+          }
           if (key === 'Enter' || key === ' ') { event.preventDefault(); onSelect(id); return }
           if (!['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown'].includes(key)) return
           event.preventDefault()
@@ -690,7 +713,7 @@ function Tooltip({ pinned, point, measure, axes, place }: { pinned: boolean; poi
     axes.includes('time') && summary.time && <span key="time" className="tip-note">Mean {duration(summary.time.mean)} · middle 50% {duration(summary.time.q1)} to {duration(summary.time.q3)} · {summary.time.reviews} timed trials</span>,
     row('count', `Trials admitted, ${summary.tasks} PRs`, `${summary.admitted} of ${summary.trials}`, summary.completed < summary.trials && `${summary.completed} complete`),
     !summary.configuration.builtin && row('skill', 'Skill', skillReleaseLabel([summary.configuration])),
-    <span className="tip-keys" key="keys">{pinned ? 'Arrows stay in this group. Esc clears it.' : 'Arrow keys move between setups.'} Enter opens evidence.</span>,
+    <span className="tip-keys" key="keys">{pinned ? 'Arrows stay in this group. Esc clears it.' : 'Arrows move between setups. Esc hides details.'} Enter opens evidence.</span>,
   ]
-  return <div className={place.side ? `chart-tip side-${place.side}` : place.below ? 'chart-tip below' : 'chart-tip'} role="presentation" style={{ left: place.left, top: place.top }}><strong><SetupName configuration={summary.configuration} mark={false} /></strong>{lines}</div>
+  return <div className={place.side ? `chart-tip side-${place.side}` : place.below ? 'chart-tip below' : 'chart-tip'} role="presentation" style={{ left: place.left, top: place.top }}><strong><SetupName configuration={summary.configuration} /></strong>{lines}</div>
 }

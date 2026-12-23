@@ -330,7 +330,7 @@ export function Dashboard({ dataset: recorded, page, search, onSearch, now = new
           <Chart onRestore={restoreSelection} summaries={summaries} detection={detection} matching={{ included: matchedRefuted.included.length, excluded: matchedRefuted.excluded.length }}
             axis={setupAxis} grouping={grouping} view="setups" onSelect={id => inspect('review-setups')({ kind: 'configuration', id })} />
         </details>
-        <Text className="subsection-lede">Every measure for all {tableRows.length} setups, skill experiments included, whatever the selection above. Same {shared.length} comparison PRs as the chart, in the {bandLabels[band].toLowerCase()} band. Rows start with the most found, problems weighted equally; a column heading sorts by that one measure only.</Text>
+        <Text className="subsection-lede">All {tableRows.length} setups, including experiments, on the chart’s {shared.length} shared PRs. Initial sort by {lowerFirst(foundLabels[band])}, problems weighted equally. Select a heading to sort.</Text>
         <div className="table-frame"><Table.ScrollContainer minWidth={1050}><Table verticalSpacing={6} horizontalSpacing="xs" className="leaderboard-table" aria-label="All review setup results">
           <Table.Thead><Table.Tr>{resultsColumns.map(column => <Table.Th key={column.key} data-numeric={column.key !== 'setup' || undefined} aria-sort={sort.column === column.key ? sort.direction : 'none'}>
             <button className="text-button sort-heading" onClick={() => setSort(current => ({ column: column.key, direction: current.column === column.key && current.direction === 'ascending' ? 'descending' : 'ascending' }))}>

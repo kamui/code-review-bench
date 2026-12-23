@@ -88,6 +88,20 @@ describe('tooltip placement', () => {
     expect(tipPlace(rect(0, -500, 800, 900), rect(400, 60, 10, 10), 160, 170).below).toBe(true)
     expect(tipPlace(rect(0, 500, 800, 400), rect(400, 760, 10, 10), 160, 300, 900).below).toBe(false)
   })
+  test('chooses the less crowded side only when there is room for the tooltip', () => {
+    const shell = rect(0, 0, 1100, 600)
+    const dots = [rect(600, 210, 9, 9), rect(610, 250, 9, 9), rect(230, 525, 9, 9)]
+    expect(sideTip(shell, rect(500, 200, 9, 9), 900, 175, 0, dots).side).toBe('left')
+    expect(sideTip(shell, rect(310, 200, 9, 9), 900, 175, 0, dots).side).toBe('right')
+    expect(sideTip(shell, rect(550, 230, 9, 9), 900, 175, 0, [rect(400, 210, 9, 9)]).side).toBe('right')
+  })
+  test('slides past a cluster when neither adjacent placement is clear', () => {
+    const shell = rect(0, 0, 960, 600)
+    const cluster = [rect(445, 270, 30, 12), rect(540, 255, 9, 9)]
+    const tip = sideTip(shell, rect(500, 260, 9, 9), 900, 175, 0, cluster)
+    expect(tip).toMatchObject({ side: 'right', left: 549 })
+    expect(sideTip(rect(0, 0, 520, 400), rect(250, 210, 9, 9), 900).side).toBeUndefined()
+  })
   test('beside a mark, opens toward the middle of the shell and stays clear of the viewport edges', () => {
     expect(sideTip(rect(0, 0, 800, 400), rect(100, 200, 10, 10), 900)).toMatchObject({ side: 'right', left: 110, top: 205 })
     expect(sideTip(rect(0, 0, 800, 400), rect(700, 20, 10, 10), 900)).toMatchObject({ side: 'left', left: 700, top: 160 })
