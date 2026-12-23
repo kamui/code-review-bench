@@ -244,7 +244,6 @@ describe('scorecard page on the fixture', () => {
 
   test('notes the CE peer once in the method list and on each CE overview and table row, and never for a built-in', () => {
     const scorecardPage = text(markup(fixture, 'scorecard', { dimension: 'table' }))
-    expect(scorecardPage).toContain('/ce-code-review')
     const ce = fixture.configurations.filter(configuration => configuration.method === 'ce-code-review')
     const overviewRows = ce.filter(configuration => !configuration.experimental).length
     expect(scorecardPage.match(/Cross-model peer off \(single provider\)/g)?.length).toBe(1 + overviewRows + ce.length)
@@ -255,20 +254,15 @@ describe('scorecard page on the fixture', () => {
     expect(rendered).toContain('Benchmark totals PR tasks 6 provisional problems 10 review methods 2 models tested 4')
   })
 
-  test('opens the last-push edition separately with experiments included unless explicitly hidden', () => {
+  test('opens the last-push edition separately with experiments included', () => {
     const main = markup(fixture, 'scorecard', { setups: 'steady', models: 'fixture-a' })
     expect(main).not.toContain('edition=last-push')
     expect(markup(fixture, 'methodology')).toContain('href="/?edition=last-push"')
     expect(text(main)).toContain('Review setups (1/6)')
-    expect(text(main)).toContain('Only skill experiments include Fixture D.')
+    expect(text(main)).toContain('Fixture D appears only in the full table, as an experiment.')
     const lastPush = markup(fixture, 'scorecard', { edition: 'last-push' })
     expect(text(lastPush)).toContain('Review setups (7/7)')
-    expect(text(lastPush)).not.toContain('Only skill experiments include')
-    expect(lastPush).toMatch(/data-checked="true"[^>]*role="switch"/)
-    const hidden = markup(fixture, 'scorecard', { edition: 'last-push', experiments: false })
-    expect(text(hidden)).toContain('Review setups (6/6)')
-    expect(hidden).toMatch(/data-checked="false"[^>]*role="switch"/)
-    expect(text(hidden)).toContain('Include skill experiments /ce-code-review · 1 setup · 6 graded reviews')
+    expect(text(lastPush)).not.toContain('only in the full table')
     expect(text(lastPush)).toContain('information available at the last push')
     expect(lastPush).toMatch(/href="\/"[^>]*>Back to the main scorecard<\/a>/)
   })
@@ -416,8 +410,8 @@ describe('overview', () => {
     expect(text(overview)).toContain('Select a model to compare its setups in the key and on the plot.')
     expect(text(overview)).toContain('One dot per setup. Labels appear where they fit. Lines connect the same model.')
     expect(text(overview)).toMatch(/\d+ of \d+ costs may be higher/)
-    expect(main.match(/Only skill experiments include Fixture D\./g)).toHaveLength(1)
-    expect(main.match(/class="method-key".*?<\/aside>/)?.[0]).not.toContain('Only skill experiments include')
+    expect(main.match(/Fixture D appears only in the full table/g)).toHaveLength(1)
+    expect(main.match(/class="method-key".*?<\/aside>/)?.[0]).not.toContain('only in the full table')
     expect(text(overview)).toContain('Compare detection and recorded costs')
     const methods = markup(fixture, 'scorecard', { chart: 'skills' })
     expect(methods).toContain('checked="" value="method"')
@@ -456,10 +450,10 @@ describe('overview', () => {
     } })
     const standard = text(markup(dataset, 'scorecard', { chart: 'skills' }))
     expect(standard).toContain('1 of 2 methods plotted')
-    expect(standard).toContain('Only skill experiments include /demo.')
-    const all = text(markup(dataset, 'scorecard', { chart: 'skills', experiments: true }))
+    expect(standard).toContain('/demo appears only in the full table, as an experiment.')
+    const all = text(markup(dataset, 'scorecard', { chart: 'skills', edition: 'last-push' }))
     expect(all).toContain('2 methods · 3 editions')
-    expect(all).not.toContain('Only skill experiments include /demo.')
+    expect(all).not.toContain('/demo appears only in the full table, as an experiment.')
   })
 
   test('keeps setup marks and table bars in the chart grouping colors', () => {
@@ -616,31 +610,18 @@ describe('chart', () => {
 describe('a linked view', () => {
   const fixture = scorecardFixture()
 
-  test('shows the experiment switch above the chart even when chart options are collapsed', () => {
-    const home = markup(fixture, 'scorecard')
-    const intro = home.slice(0, home.indexOf('id="scorecard"'))
-    expect(text(intro)).toContain('Include skill experiments /ce-code-review · 1 setup · 6 graded reviews')
-    expect(home.match(/Include skill experiments/g)).toHaveLength(1)
-    expect(intro).toMatch(/data-checked="false"[^>]*role="switch"/)
+  test('leaves experiments off the main charts, keeps them in the full table and explains a link that compares one', () => {
+    const home = markup(fixture, 'scorecard', { dimension: 'table' })
+    expect(home).not.toContain('skill experiments')
     expect(text(home)).toContain('Review setups (6/6)')
-    const enabled = markup(fixture, 'scorecard', { experiments: true })
-    expect(enabled).toMatch(/data-checked="true"[^>]*role="switch"/)
-    expect(text(enabled)).toContain('Review setups (7/7)')
-  })
-
-  test('counts only admitted, assessed experiment reviews and hides the switch without experiments', () => {
-    const subject = task('one', [family('f')])
-    const dataset = build([subject], {
-      standard: [[subject, [review(subject, ['f'])]]],
-      experiment: [[subject, [review(subject, ['f']), review(subject, null), review(subject, [], { admitted: false })]]],
-    }, { experimental: ['experiment'] })
-    expect(text(markup(dataset, 'scorecard'))).toContain('1 setup · 1 graded review')
-    const standard = { ...dataset, configurations: dataset.configurations.map(c => ({ ...c, experimental: false })) }
-    expect(markup(standard, 'scorecard')).not.toContain('Include skill experiments')
+    expect(text(home.split('aria-label="All review setup results"')[1]?.split('</table>')[0] ?? '')).toContain('Fixture D')
+    const linked = text(markup(fixture, 'scorecard', { dimension: 'comparison', compareA: 'steady', compareB: 'sparse' }))
+    expect(linked).toMatch(/Setup B, [^.]*, is an experiment listed only in the full table\. Choose another\./)
+    expect(linked).not.toContain('Detection gap')
   })
 
   test('opens on the chart, measure, selection and dimension the link names', () => {
-    const linked = markup(fixture, 'scorecard', { chart: 'skills', axis: 'tokens', band: 'serious', average: 'equalPr', dimension: 'delivery', experiments: true })
+    const linked = markup(fixture, 'scorecard', { chart: 'skills', axis: 'tokens', band: 'serious', average: 'equalPr', dimension: 'delivery', edition: 'last-push' })
     expect(linked).toContain('checked="" value="method"')
     expect(linked).toContain('value="Tokens"')
     expect(linked).toContain('value="Serious (3)"')

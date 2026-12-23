@@ -80,6 +80,7 @@ export function MethodologyViews({ fullTable, dataset, configurations, cards, se
     const slot = sides[index]
     if (slot?.kind !== 'missing') return []
     const known = dataset.configurations.find(item => item.id === slot.id)
+    if (known?.experimental && !configurations.some(item => item.experimental)) return `Setup ${side}, ${setupLabel(known)}, is an experiment listed only in the full table. Choose another.`
     return known ? `Filters hide setup ${side}, ${setupLabel(known)}. Include it in Filters or choose another.`
       : `This link’s setup ${side} isn’t in these results. Choose another.`
   })

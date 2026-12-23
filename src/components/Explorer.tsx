@@ -86,18 +86,11 @@ export function Dashboard({ dataset: recorded, page, search, onSearch, now = new
   const { dataset, effort } = useMemo(() => withoutSharedEffort(recorded), [recorded])
   const hash = useLocation({ select: location => location.hash })
   const setupIds = dataset.configurations.map(item => item.id)
-  const experiments = useMemo(() => {
-    const setups = dataset.configurations.filter(item => item.experimental)
-    const ids = new Set(setups.map(item => item.id))
-    const attempts = new Set(dataset.outcomes.filter(row => ids.has(row.configurationId)).flatMap(row => row.attemptIds))
-    const graded = dataset.attempts.filter(a => attempts.has(a.id) && a.admitted && a.assessment?.state === 'assessed').length
-    return { ids, graded, methods: [...new Set(setups.map(methodName))].join(', ') }
-  }, [dataset])
-  const defaultSetups = (experiments: boolean) => dataset.configurations.filter(item => experiments || !item.experimental).map(item => item.id)
   const lastPush = search.edition === 'last-push'
-  const includeExperiments = search.experiments ?? lastPush
-  const selected = listValue(search.setups, setupIds, defaultSetups(includeExperiments))
-  const setSelected = (ids: string[]) => onSearch({ setups: listParam(ids, setupIds, defaultSetups(includeExperiments)) }, 'scorecard')
+  const configurations = dataset.configurations.filter(item => lastPush || !item.experimental)
+  const defaultSetups = configurations.map(item => item.id)
+  const selected = listValue(search.setups, setupIds, defaultSetups)
+  const setSelected = (ids: string[]) => onSearch({ setups: listParam(ids, setupIds, defaultSetups) }, 'scorecard')
   const modelChoices = dataset.configurations.flatMap(configuration => configuration.models.map(model => ({
     value: model, label: setupParts(configuration).model || model,
   }))).filter((model, index, choices) => choices.findIndex(choice => choice.value === model.value) === index).sort((left, right) => left.label.localeCompare(right.label))
@@ -134,7 +127,6 @@ export function Dashboard({ dataset: recorded, page, search, onSearch, now = new
   const [sort, setSort] = useState<{ column: ResultsColumn; direction: 'ascending' | 'descending' }>({ column: 'equalProblem', direction: 'descending' })
   const { toggleColorScheme } = useMantineColorScheme()
   const colorScheme = useComputedColorScheme('light')
-  const configurations = dataset.configurations.filter(item => includeExperiments || !item.experimental)
   const experimentOnly = modelChoices.filter(model => !configurations.some(item => item.models.includes(model.value)))
   const editions = configurations.filter((item, index) => configurations.findIndex(other => other.method === item.method && other.reviewEdition === item.reviewEdition) === index)
   const activeIds = selected.filter(id => configurations.some(item => item.id === id && item.models.some(model => selectedModels.includes(model))))
@@ -215,20 +207,12 @@ export function Dashboard({ dataset: recorded, page, search, onSearch, now = new
     setSelected(ids.every(id => selected.includes(id)) ? selected.filter(value => !ids.includes(value)) : [...selected, ...ids])
   }
   const restoreSelection = () => onSearch({ setups: undefined, models: undefined })
-  const toggleExperiments = (checked: boolean) => {
-    const next = checked ? [...selected, ...experiments.ids] : selected.filter(value => !experiments.ids.has(value))
-    onSearch({ experiments: unlessDefault(checked, lastPush), setups: listParam(next, setupIds, defaultSetups(checked)) }, 'scorecard')
-  }
   const resetFilters = () => { setQuery(''); setArea(null); setChange(null); setTechnology(null); setConcern(null); setFindingConcern(null) }
   const activeFilters = [
     query && { label: `Search: ${query}`, clear: () => setQuery('') }, area && { label: `Code area: ${area}`, clear: () => setArea(null) },
     change && { label: `Change: ${change}`, clear: () => setChange(null) }, technology && { label: `Technology: ${technology}`, clear: () => setTechnology(null) },
     concern && { label: `Task concern: ${concern}`, clear: () => setConcern(null) }, findingConcern && { label: `Findings: ${findingConcern}`, clear: () => setFindingConcern(null) },
   ].flatMap(item => item ? [item] : [])
-  const experimentSwitch = experiments.ids.size > 0 && <Switch size="sm" withThumbIndicator={false} className="experiments-switch" checked={includeExperiments}
-    onChange={event => toggleExperiments(event.currentTarget.checked)}
-    label={compactTotals ? 'Skill experiments' : 'Include skill experiments'}
-    description={`${experiments.methods} · ${plural(experiments.ids.size, 'setup')} · ${plural(experiments.graded, 'graded review')}`} />
   const hero = heroCounts(dataset)
   const excluded = grouping === 'model' ? experimentOnly.map(model => model.label)
     : [...new Set(dataset.configurations.filter(item => item.experimental && !configurations.some(other => other.method === item.method)).map(methodName))]
@@ -261,7 +245,6 @@ export function Dashboard({ dataset: recorded, page, search, onSearch, now = new
             </dl>
           </div>
           <div className="edition-actions">
-            {!narrow && experimentSwitch}
             {!status.complete || unresolved
               ? <div className="intro-meta"><StatusNotice label={status.label} limits={status.limits} unresolved={unresolved}>
                 <p className="status-summary">Claude Opus 5.5 graded these reviews, including those written by Claude models.{dataset.evidence.audit.state !== 'assessed' && ' The audit of its grades has not passed yet.'} <Link to="/methodology">How the benchmark is run and judged</Link></p>
@@ -284,7 +267,6 @@ export function Dashboard({ dataset: recorded, page, search, onSearch, now = new
               onChange={event => setPaired(event.currentTarget.checked)} />
           </div>
           <div className="filter-bar" data-open={optionsOpen || undefined}>
-            {narrow && experimentSwitch}
             <div className="measure-controls">
               <Select label="Impact band" size="sm" styles={{ wrapper: { width: narrow ? '100%' : 200 } }} allowDeselect={false} value={band} data={bands.filter(value => coverage.bands[value] > 0 || value === band).map(value => ({ value, label: `${bandLabels[value]} (${coverage.bands[value]})` }))}
                 onChange={value => { const next = bands.find(item => item === value); if (next) onSearch({ band: unlessDefault(next, 'serious') }, 'scorecard') }} />
@@ -313,13 +295,10 @@ export function Dashboard({ dataset: recorded, page, search, onSearch, now = new
                   {modelChoices.map(model => <Checkbox key={model.value} label={<><VendorMark configuration={{ models: [model.value] }} />{model.label}{experimentOnly.includes(model) && ' (experiment only)'}</>} aria-label={model.label} checked={selectedModels.includes(model.value)} onChange={() => setSelectedModels(selectedModels.includes(model.value) ? selectedModels.filter(value => value !== model.value) : [...selectedModels, model.value])} size="xs" />)}
                 </Stack></Popover.Dropdown>
               </Popover>
-              {excluded.length > 0 && <Text size="sm" c="dimmed">Only skill experiments include {excluded.join(', ')}.</Text>}
+              {excluded.length > 0 && <Text size="sm" c="dimmed">{excluded.join(', ')} {excluded.length === 1 ? 'appears' : 'appear'} only in the full table, as {excluded.length === 1 ? 'an experiment' : 'experiments'}.</Text>}
             </div>
           </div>
           <div className="chart-main">
-            {narrow && includeExperiments && experiments.ids.size > 0 && <div className="chart-context">
-              <button type="button" className="filter-chip" onClick={() => toggleExperiments(false)} aria-label="Remove skill experiments">Skill experiments<X size={12} aria-hidden="true" /></button>
-            </div>}
             {activeFilters.length > 0 && <div className="chart-context">
               {activeFilters.map(item => <button type="button" key={item.label} className="filter-chip" onClick={item.clear} aria-label={`Remove filter ${item.label}`}>{item.label}<X size={12} aria-hidden="true" /></button>)}
               <Link className="filter-link" to="/tasks">Edit filters</Link>
@@ -436,7 +415,7 @@ export function Dashboard({ dataset: recorded, page, search, onSearch, now = new
           <article className="principle" id="scorecard-reports"><span className="principle-icon" aria-hidden="true"><Grid3x3 size={17} strokeWidth={2} /></span><h2>What the scorecard reports</h2><p>Detection is the share of known problems a setup caught, averaged over its runs on each pull request. A run that delivered no review counts as a miss. The scorecard shows the figure with every problem weighted equally and with every pull request weighted equally, because the two can order setups differently.</p><p>Wrong claims, the quality of proposed fixes, false alarms, cost and time are reported separately. Nothing combines them into one score or names a winner.</p><p>A pull request with no known problem tests for false alarms only after an audit of the change and of every saved review comment on it, and the owner's approval.{!lastPush && ' Two of the three current audits rest on reading the code without running it.'}</p><p>The scorecard does not fill in a missing judgment. An unresolved catch earns no credit and is flagged, and a measure without its evidence shows as unavailable with the reason.</p></article>
           <article className="principle" id="limits"><span className="principle-icon" aria-hidden="true"><CircleDashed size={17} strokeWidth={2} /></span><h2>Known limits</h2><ul><li>The set is small. Leaving out one pull request can change which of two setups scores higher, and the pair comparison shows that range.</li><li>Some of these pull requests are years old and may be in a model's training data.</li><li>Setups differ in more than the model. Client, permissions and billing basis vary too, so a gap between two setups includes them.</li><li>Costs for subscription clients are list prices for the tokens used, not invoices.</li><li>One method, /review-code, is the owner's own skill. {lastPush
               ? 'This edition includes its three strict-v4 setups by default. The Fable 5.1 results are historical and do not cover Fable 5.2.'
-              : 'Turn on “Include skill experiments” to see its four setups. The three strict-v4 setups cover the same ten pull requests.'}</li>
+              : 'Its earlier experiments appear only in the full table.'}</li>
             {!lastPush && <li>Six pull requests were also reviewed with only the information available at the last push. The code changes were the same, but the context differed. <Link to="/"
               search={{ ...clearedSearch, edition: 'last-push' }}>See the separate last-push results</Link>.</li>}</ul></article></div>
         <h2 className="glossary-title" id="terms">Terms used on the scorecard</h2>
