@@ -308,8 +308,8 @@ export function Chart({ chosen = [], onPick, onCompare, highlightMinimums, publi
         </> : <div>
           <div className="key-links">
             {axes.length === 1 && (axes[0] === 'doubt' || axes[0] === 'refuted')
-              ? <strong>Highlight a {grouping} to connect its setups</strong> : !(costKey && jump) && lineKey}
-            {costKey && compare}
+              ? <strong>Highlight a {grouping} to connect its setups</strong> : !(costKey && jump && !chosen.length) && lineKey}
+            {costKey && !chosen.length && compare}
             {jump && <a className="chart-jump" href={costKey ? '#measure-comparison' : '#measure-lead'}>
               {costKey ? <>{pair === 'doubt' ? 'Reviews affected' : shortAxis[pair]}<ArrowDown size={14} aria-hidden="true" /></> : <>Cost chart<ArrowUp size={14} aria-hidden="true" /></>}
             </a>}
@@ -318,7 +318,7 @@ export function Chart({ chosen = [], onPick, onCompare, highlightMinimums, publi
         </div>}
       </div>}
       {phoneKey && !selectedOnly && <p className="key-scope">Values are for each {grouping}’s highest-detection setup.</p>}
-      {costKey && !phoneKey && choices}
+      {costKey && !phoneKey && chosen.length > 0 && <div className="compare-bar">{choices}{compare}</div>}
       {paired && boundNote}
       <div className="key-heading"><span>{groupLabel}</span>{sharedKey && <span className="key-secondary">{byModel ? 'Method' : 'Model'}</span>}<span>{sortHeading('detection', 'Found')}</span>
         {axes.map(on => <span key={on} title={axisLabels[on]}>{on === 'cost' ? sortHeading('cost', paired ? shortAxis.cost : lowValueHeads.cost)
@@ -407,7 +407,7 @@ export function Chart({ chosen = [], onPick, onCompare, highlightMinimums, publi
             {index === 0 && belowCost && keyFor(shownAxes)}
           </div>
         </div>)}{sharedKey && !belowCost && keyFor(shownAxes)}</div>}
-    {phoneKey && view === 'tradeoff' && chosen.length > 0 && <div className="compare-tray">{choices}{compare}</div>}
+    {phoneKey && view === 'tradeoff' && chosen.length > 0 && <div className="compare-bar compare-tray">{choices}{compare}</div>}
     {hoveredPoint && hovered && <Tooltip pinned={!!pinned && !highlightMinimums} point={hoveredPoint} measure={view === 'tradeoff' ? 'Found' : measure} axes={view === 'tradeoff' ? shownAxes : [axis]} element={hovered.element} />}
     {view === 'tradeoff' && tops.size > 0 && <Disclosure title={minimumOnly ? 'Compare detection and recorded costs' : 'Compare top and lowest-cost setups'}><div className={lowsAreTops ? 'method-strip lows-are-tops' : 'method-strip'}>
       {minimumOnly && <p className="strip-note">A minimum marked ≥ may cost more than another setup in the same group.</p>}

@@ -30,7 +30,8 @@ const controlText: Record<Task['control'], string> = {
 
 export type SetupResult = { configuration: Configuration; card: Scorecard }
 
-export function EvidenceDrawer({ dataset, results, band, estimator, inspection, now, onChange, onCompare }: {
+export function EvidenceDrawer({ dataset, results, band, estimator, inspection, now, onChange, onCompare, pair }: {
+  pair?: [string, string]
   onCompare?: () => void
   dataset: Dataset; results: SetupResult[]; band: Band; estimator: Estimator; inspection: Inspection | null; now: Date; onChange: (inspection: Inspection | null) => void
 }) {
@@ -47,13 +48,14 @@ export function EvidenceDrawer({ dataset, results, band, estimator, inspection, 
       pickers?.focus({ preventScroll: true })
       document.getElementById('dimensions')?.scrollIntoView({ block: 'start', behavior: 'instant' })
     }} classNames={{ title: 'drawer-title' }}>
-    {inspection && <InspectionBody key={`${inspection.kind}:${inspection.id}`} dataset={dataset} results={results} band={band} estimator={estimator}
+    {inspection && <InspectionBody key={`${inspection.kind}:${inspection.id}`} dataset={dataset} results={results} band={band} estimator={estimator} pair={pair}
       onCompare={onCompare && (() => { comparing.current = true; onCompare() })}
       configuration={configuration} task={task} inspection={inspection} onChange={onChange} now={now} />}
   </Drawer>
 }
 
-function InspectionBody({ dataset, results, band, estimator, configuration, task, inspection, onChange, now, onCompare }: {
+function InspectionBody({ dataset, results, band, estimator, configuration, task, inspection, onChange, now, onCompare, pair }: {
+  pair?: [string, string]
   onCompare?: () => void
   dataset: Dataset; results: SetupResult[]; band: Band; estimator: Estimator; configuration?: Configuration; task?: Task; inspection: Inspection; onChange: (inspection: Inspection) => void; now: Date
 }) {
@@ -114,7 +116,7 @@ function InspectionBody({ dataset, results, band, estimator, configuration, task
       <Group><Button component="a" href={task.sourceUrl} target="_blank" rel="noreferrer" variant="default" size="xs" leftSection={<ExternalLink size={14} />}>Original PR</Button>
         <Button component="a" href={task.packetUrl} target="_blank" rel="noreferrer" variant="default" size="xs" leftSection={<FileText size={14} />}>Review packet</Button></Group>
       <Text size="xs" c="dimmed">Revision {task.head.slice(0, 10)}. Each reference shows its own eligibility and impact state.</Text>
-      <TaskResults task={task} results={results} band={band} onOpen={attemptId => onChange({ ...inspection, attemptId, tab: 'reviews' })} /></>}
+      <TaskResults task={task} results={results} band={band} pair={pair} onOpen={attemptId => onChange({ ...inspection, attemptId, tab: 'reviews' })} /></>}
     <Tabs className="drawer-tabs" value={tab} onChange={value => { const next = drawerTabs.find(item => item === value); if (next) onChange({ ...inspection, tab: next }) }}>
       <Tabs.List><Tabs.Tab value="reviews">Reviews ({attempts.length})</Tabs.Tab><Tabs.Tab value="references">References<span className="wide-only"> and candidates</span></Tabs.Tab><Tabs.Tab value="coverage">Coverage<span className="wide-only"> and failures</span></Tabs.Tab></Tabs.List>
       <Tabs.Panel value="reviews" pt="lg">
@@ -238,19 +240,21 @@ function SetupResults({ result, band, estimator }: { result?: SetupResult; band:
       {cost.kind === 'atLeast' && <> {cost.reason}</>}</Text></>
 }
 
-function TaskResults({ task, results, band, onOpen }: { task: Task; results: SetupResult[]; band: Band; onOpen: (attemptId: string) => void }) {
+function TaskResults({ task, results, band, onOpen, pair }: { pair?: [string, string]; task: Task; results: SetupResult[]; band: Band; onOpen: (attemptId: string) => void }) {
   const grouping = useContext(SeriesGrouping)
+  const side = (id: string) => pair?.includes(id) ? pair.indexOf(id) : 2
   const rows = results.flatMap(({ configuration, card }) => {
     const row = card.tasks.find(item => item.taskId === task.id)
     return row ? [{ configuration, row }] : []
-  }).sort((left, right) => (measured(right.row.bands[band].recall) ?? -1) - (measured(left.row.bands[band].recall) ?? -1) || left.configuration.short.localeCompare(right.configuration.short))
+  }).sort((left, right) => side(left.configuration.id) - side(right.configuration.id) || (measured(right.row.bands[band].recall) ?? -1) - (measured(left.row.bands[band].recall) ?? -1) || left.configuration.short.localeCompare(right.configuration.short))
   if (!rows.length) return null
   return <Paper withBorder radius="md" className="task-results">
-    <Text size="sm" fw={700}>{foundLabels[band]} on this PR</Text><Text size="xs" c="dimmed">Selected setups, most found first.</Text>
+    <Text size="sm" fw={700}>{foundLabels[band]} on this PR</Text><Text size="xs" c="dimmed">{pair ? 'Your A/B pair, then the other selected setups by most found.' : 'Selected setups, most found first.'}</Text>
     <ul>{rows.map(({ configuration, row }) => {
       const first = row.trials.find(trial => trial.attemptId)?.attemptId
       const cell = share(row.bands[band].recall, row.bands[band].zeroCredit.reason)
-      return <li key={configuration.id}><SetupName configuration={configuration} />
+      const letter = ['A', 'B'][side(configuration.id)]
+      return <li key={configuration.id} data-side={letter}><span className="task-result-name">{letter && <b className="pair-letter">{letter}</b>}<SetupName configuration={configuration} /></span>
         <span className="task-result-value"><Value cell={cell} />{typeof cell !== 'string' && cell.fraction !== undefined && <span className="cell-bar" aria-hidden="true"><span style={{ width: `${cell.fraction * 100}%`, background: seriesColor(configuration, grouping) }} /></span>}</span>
         <span className="task-result-trials">{row.trials.filter(trial => trial.state === 'admitted').length} of {row.trials.length} trials admitted</span>
         {first && <Button variant="subtle" size="compact-xs" onClick={() => onOpen(first)}>Reviews</Button>}</li>

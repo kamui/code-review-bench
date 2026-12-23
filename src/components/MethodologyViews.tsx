@@ -67,7 +67,11 @@ export function MethodologyViews({ fullTable, dataset, configurations, cards, se
     .flatMap(item => pendingFamilies(item, selection.concern).map(family => ({ taskId: item.id, family })))
   const samples = rows.flatMap(row => row.card.advice.dossiers).flatMap(dossier => dossier.sample ?? [])
     .filter((sample, index, all) => all.findIndex(other => JSON.stringify(other) === JSON.stringify(sample)) === index)
-  const choices = rows.map(row => ({ configuration: row.configuration, found: share(row.card.detection[band][estimator]).text }))
+  const choices = rows.map(row => {
+    const cost = row.card.cost.perTrial
+    return { configuration: row.configuration, found: share(row.card.detection[band][estimator]).text, minimum: cost.kind === 'atLeast',
+      cost: cost.kind === 'unavailable' ? 'No cost' : costText(row.configuration, configurations)(cost.value) }
+  })
   const pair = comparisonPair(rows, compareA, compareB)
   const a = pair.a.kind === 'chosen' ? pair.a.row : undefined
   const b = pair.b.kind === 'chosen' ? pair.b.row : undefined
@@ -386,7 +390,7 @@ export function MethodologyViews({ fullTable, dataset, configurations, cards, se
 const NoValue = () => <span className="no-value"><span aria-hidden="true">–</span><VisuallyHidden>No setup chosen</VisuallyHidden></span>
 
 function SetupPicker({ side, current, other, options, onSelect }: {
-  side: 'A' | 'B'; current?: Configuration; other?: string; options: { configuration: Configuration; found: string }[]; onSelect: (id: string) => void
+  side: 'A' | 'B'; current?: Configuration; other?: string; options: { configuration: Configuration; found: string; cost: string; minimum: boolean }[]; onSelect: (id: string) => void
 }) {
   const grouping = useContext(SeriesGrouping)
   const [search, setSearch] = useState('')
@@ -428,15 +432,17 @@ function SetupPicker({ side, current, other, options, onSelect }: {
               picker.targetRef.current?.focus()
             }
           }} />
+        <p className="option-columns" aria-hidden="true"><span>Found</span><span>Cost</span></p>
         <Combobox.Options aria-label={`Setup ${side}`}>
           {matches.length ? groups.map(({ name, setups }) => <Combobox.Group key={name} label={name}>
-            {setups.map(({ configuration, found }) => {
+            {setups.map(({ configuration, found, cost, minimum }) => {
               const { method, model, effort } = setupParts(configuration)
               const taken = configuration.id === other
               return <Combobox.Option key={configuration.id} value={configuration.id} active={configuration.id === current?.id} disabled={taken}>
                 <Mark configuration={configuration} color={seriesColor(configuration, grouping)} />
                 <span className="option-name"><VisuallyHidden>{name} </VisuallyHidden>{[grouping === 'model' ? method : model, effort].filter(Boolean).join(' · ')}</span>
                 {taken ? <small>Already {side === 'A' ? 'B' : 'A'}</small> : <span className="option-found">{found}<VisuallyHidden> found</VisuallyHidden></span>}
+                {!taken && <span className="option-cost">{minimum && <small>Min </small>}{cost}<VisuallyHidden> per trial</VisuallyHidden></span>}
               </Combobox.Option>
             })}
           </Combobox.Group>) : <Combobox.Empty>No matching setup</Combobox.Empty>}

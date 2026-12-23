@@ -158,6 +158,7 @@ export function Dashboard({ dataset: recorded, page, search, onSearch, now = new
   })
   const summaries = overviewOrder(comparisonSummaries.filter(row => activeIds.includes(row.configuration.id)),
     row => ({ name: row.configuration.short, card: row.card }), { column: 'detection', direction: 'descending' }, band, estimator)
+  const pair = comparisonPair(summaries, search.compareA, search.compareB)
   const openComparison = async (first?: string, second?: string) => {
     const { a, b } = comparisonPair(summaries, first ?? search.compareA, first ? second : search.compareB)
     await onSearch({ ...inspectionParams(null), chart: legacySetups ? undefined : search.chart, dimension: 'comparison',
@@ -178,7 +179,7 @@ export function Dashboard({ dataset: recorded, page, search, onSearch, now = new
     const cells: Record<Exclude<ResultsColumn, 'setup' | 'completed'>, Reading> = { equalProblem: share(recall.equalProblem, recall.zeroCredit.reason), equalPr: share(recall.equalPr, recall.zeroCredit.reason),
       seriousCaught: share(row.card.seriousCaught.equalPr, row.card.detection.serious.zeroCredit.reason), repeatedMisses: reading(row.card.seriousMisses.repeated, String),
       cost: reading(row.card.cost.perTrial, costText(row.configuration, tableShown)),
-      tokens: reading(row.card.tokens.perTrial, compact), doubt: share(row.card.reliability.reviewsWithDoubt.refutedOrUnproven, null, 0) }
+      tokens: reading(row.card.tokens.perTrial, compact), doubt: share(row.card.reliability.reviewsWithDoubt.refutedOrUnproven) }
     return { ...row, cells, order: { setup: row.configuration.short, equalProblem: measured(recall.equalProblem), equalPr: measured(recall.equalPr),
       seriousCaught: measured(row.card.seriousCaught.equalPr), repeatedMisses: measured(row.card.seriousMisses.repeated), cost: lowerBound(row.card.cost.perTrial), tokens: row.tokens,
       doubt: measured(row.card.reliability.reviewsWithDoubt.refutedOrUnproven), completed: row.completed } }
@@ -393,7 +394,7 @@ export function Dashboard({ dataset: recorded, page, search, onSearch, now = new
         </Paper>
         <Tabs defaultValue="catalog" className="task-tabs"><Tabs.List><Tabs.Tab value="catalog" leftSection={<Database size={15} />}>Task catalog</Tabs.Tab><Tabs.Tab value="coverage" leftSection={<Grid3x3 size={15} />}>Coverage gaps</Tabs.Tab></Tabs.List>
           <Tabs.Panel value="catalog" pt="md"><Table.ScrollContainer minWidth={720}><Table verticalSpacing="sm" className="task-table" highlightOnHover>
-            <Table.Thead><Table.Tr><Table.Th>Pull request</Table.Th><Table.Th>Profile</Table.Th><Table.Th>References</Table.Th><Table.Th>{foundLabels[band]}</Table.Th><Table.Th>In comparison</Table.Th><Table.Th /></Table.Tr></Table.Thead>
+            <Table.Thead><Table.Tr><Table.Th>Pull request</Table.Th><Table.Th>Profile</Table.Th><Table.Th>References</Table.Th><Table.Th>{foundLabels[band]}</Table.Th><Table.Th>In comparison</Table.Th><Table.Th><VisuallyHidden>Details</VisuallyHidden></Table.Th></Table.Tr></Table.Thead>
             <Table.Tbody>{candidates.map(task => {
               const approved = task.families.filter(family => family.eligibility === 'approved').length
               const pending = task.families.length - approved
@@ -446,7 +447,7 @@ export function Dashboard({ dataset: recorded, page, search, onSearch, now = new
       <footer className="site-footer"><span>code<span className="brand-review">review</span>bench.</span><nav className="footer-links" aria-label="Footer"><Link to="/tasks">Tasks</Link><Link to="/methodology">Methodology</Link><a href="https://github.com/kamui/code-review-bench" target="_blank" rel="noreferrer">GitHub</a>
         <Text size="xs" c="dimmed">© <Anchor href="https://jackchu.com/" target="_blank" rel="noreferrer" c="dimmed" inherit>Jack Chu</Anchor></Text></nav></footer>
     </Container>
-    <EvidenceDrawer dataset={dataset} results={summaries} band={band} estimator={estimator} inspection={inspection} now={now} onChange={inspect()}
+    <EvidenceDrawer pair={search.dimension === 'comparison' && pair.a.kind === 'chosen' && pair.b.kind === 'chosen' ? [pair.a.id, pair.b.id] : undefined} dataset={dataset} results={summaries} band={band} estimator={estimator} inspection={inspection} now={now} onChange={inspect()}
       onCompare={page === 'scorecard' && summaries.length > 1 && inspection?.kind === 'configuration' && activeIds.includes(inspection.id)
         ? () => openComparison(inspection.id) : undefined} />
   </SeriesGrouping.Provider>
