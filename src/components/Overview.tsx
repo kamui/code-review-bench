@@ -11,7 +11,7 @@ import type { Axis as ChartAxis, DetectionView, Reading, Summary } from '../lib/
 import type { Configuration } from '../lib/data'
 import { labelSegments, overviewFirstDirection, overviewOrder } from '../lib/scoring'
 import type { LabelSegment, Measure, OverviewColumn, Scorecard } from '../lib/scoring'
-import { Chart, EmptySelection, Mark, seriesColor, SetupName, setupParts } from './Chart'
+import { Chart, EmptySelection, type Highlight, Mark, seriesColor, SetupName, setupParts } from './Chart'
 import { segmentLabels, trueSegments } from './ClaimLabels'
 import { VendorMark } from './VendorMark'
 import { costScaleNote, costText, Glossed, GuideItem, KeyTerms, Notes, notesFor, PeerBadge, Value } from './Reading'
@@ -53,7 +53,7 @@ type Panel = { title: string; about: string; order: string; keys?: Key[]; axis: 
 const KeyList = ({ items }: { items: Key[] }) => <span className="column-keys">{items.map(item =>
   <span key={item.label}><span className={`column-key ${item.className}`} aria-hidden="true" />{item.label}</span>)}</span>
 
-type Basis = { problems: number; known: number; prs: number; awaiting: number }
+type Basis = { problems: number; withProblems: number; known: number; prs: number; awaiting: number }
 const weight = ({ band, estimator }: DetectionView, { problems, prs }: Basis) => !problems || !prs ? ''
   : estimator === 'equalProblem' ? `The ${problems} ${band === 'all' ? 'known' : lowerFirst(bandLabels[band])} problems weigh the same, so one problem caught in every review is ${(100 / problems).toFixed(1)} points.`
     : `The ${prs} PRs weigh the same, so each PR is ${(100 / prs).toFixed(0)} points, shared among its problems.`
@@ -71,7 +71,7 @@ export function Overview({ ref, onCompare, publishedCount, onRestore, summaries,
 }) {
   const [tipState, setTip] = useState<Tip | null>(null)
   const [picks, setPicks] = useState<string[]>([])
-  const [showMinimums, setShowMinimums] = useState(false)
+  const [highlight, setHighlight] = useState<Highlight | null>(null)
   const [focus, setFocus] = useState<string | null>(null)
   const [pinned, setPinned] = useState<string | null>(null)
   const [opened, setOpened] = useState<Column[]>([])
@@ -79,7 +79,7 @@ export function Overview({ ref, onCompare, publishedCount, onRestore, summaries,
   useImperativeHandle(ref, () => ({
     plotPair(a, b) {
       setPicks([a, b])
-      setShowMinimums(false)
+      setHighlight(null)
       setPinned(null)
       setFocus(null)
       setPlotRevision(revision => revision + 1)
@@ -89,9 +89,9 @@ export function Overview({ ref, onCompare, publishedCount, onRestore, summaries,
   const wide = useMediaQuery('(min-width: 1001px)')
   const tall = useMediaQuery('(min-height: 840px)')
   const sideBySide = paired && wide
-  const chartHeight = phone ? 374 : sideBySide ? 380 : wide && tall ? 552 : 480
+  const chartHeight = phone ? (tall ? 426 : 374) : sideBySide ? 380 : wide && tall ? 552 : 480
   const second = axis === 'cost' ? 'doubt' : axis
-  const secondLabel = { doubt: 'Reviews affected', refuted: 'Refuted claims per review', time: 'Time', tokens: 'Output tokens' }[second]
+  const secondLabel = { doubt: 'Refuted or unproven', refuted: 'Refuted claims per review', time: 'Time', tokens: 'Output tokens' }[second]
   const reviewShare = second === 'doubt' && <p>Share of admitted reviews with at least one refuted or unproven claim.</p>
   const limit = phone ? firstRows.phone : firstRows.wide
   const active = focus ?? pinned
@@ -103,15 +103,17 @@ export function Overview({ ref, onCompare, publishedCount, onRestore, summaries,
   const ordered = (column: Column) => overviewOrder(summaries, summary => ({ name: summary.configuration.short, card: summary.card }),
     { column, direction: overviewFirstDirection[column] }, detection.band, detection.estimator)
   const claimScale = linearScale(summaries.map(summary => sum(summary.card.reliability.labelsPerAdmittedReview, trueSegments)))
-  const scope = <span className="lead-scope">{basis.prs} shared PR{basis.prs !== 1 && 's'} · {basis.problems} {!phone && `${detection.band === 'all' ? 'known' : lowerFirst(bandLabels[detection.band])} `}problem{basis.problems !== 1 && 's'}{detection.estimator === 'equalProblem' ? ' weighted equally' : ' · PRs weighted equally'}</span>
+  const scope = <span className="lead-scope">{basis.problems} {!phone && `${detection.band === 'all' ? 'known' : lowerFirst(bandLabels[detection.band])} `}problem{basis.problems !== 1 && 's'} in {basis.withProblems < basis.prs && `${basis.withProblems} of `}{basis.prs} shared PR{basis.prs !== 1 && 's'} · {detection.estimator === 'equalPr' && 'PRs '}weighted equally</span>
   const costs = summaries.flatMap(summary => summary.card.cost.perTrial.kind === 'unavailable' ? [] : [summary.card.cost.perTrial.value])
   const plottedCosts = summaries.filter(summary => summary.detection !== null && summary.cost !== null)
   const minimums = plottedCosts.filter(summary => summary.card.cost.perTrial.kind === 'atLeast').length
   const canHighlight = minimums > 0 && minimums < plottedCosts.length
+  const highlightButton = (kind: Highlight, label: string) => <button type="button" className="text-button" aria-pressed={highlight === kind}
+    onClick={() => setHighlight(highlight === kind ? null : kind)}>{highlight === kind ? 'Clear highlight' : label}</button>
+  const frontierToggle = plottedCosts.length > 2 && <span className="cost-caveat lead-note">{highlightButton('frontier', 'Nothing cheaper finds more')}</span>
   const costNote = minimums > 0 && <span className="cost-caveat">
     {plottedCosts.length === 1 ? 'Actual cost' : `${minimums} of ${plottedCosts.length} costs`} may be higher.{' '}
-    {canHighlight && <button type="button" className="text-button" aria-pressed={showMinimums}
-      onClick={() => setShowMinimums(!showMinimums)}>{showMinimums ? 'Clear highlight' : 'Show minimums'}</button>}
+    {canHighlight && highlightButton('minimums', 'Show minimums')}
   </span>
   const costScale = logScale(costs.length ? costs : [0.1, 1])
   const times = summaries.flatMap(summary => { const time = measured(summary.card.time.summary); return time ? [time.q1, time.q3] : [] })
@@ -119,12 +121,12 @@ export function Overview({ ref, onCompare, publishedCount, onRestore, summaries,
   const shareAxis: Axis = [0, 25, 50, 75, 100].map(value => ({ at: value, label: `${value}%` }))
   const halfAxis: Axis = shareAxis.map(tick => tick.at % 50 ? { at: tick.at } : tick)
   const panels: Record<Column, Panel> = {
-    detection: { title: foundLabels[detection.band], about: `Share of the band’s known problems that reviews caught, ${estimatorLabels[detection.estimator]}.`, order: orderText.detection, axis: shareAxis },
+    detection: { title: foundLabels[detection.band], about: `Share of the band’s known problems that reviews caught, ${estimatorLabels[detection.estimator]}.`, order: orderText.detection, axis: phone ? halfAxis : shareAxis },
     claims: { title: 'Problem claims per review', about: 'True claims that name a problem. The bar continues with the review’s other true claims.', order: orderText.claims,
       keys: [{ label: 'Problem', className: 'key-solid' }, { label: 'Other true', className: 'key-rest' }], axis: ticks(claimScale).map(value => ({ at: at(claimScale, value), label: String(value) })) },
     doubt: { title: 'Refuted or unproven', about: 'Share of admitted reviews with at least one refuted or unproven claim. An unproven claim is not shown to be false.', order: orderText.doubt,
       keys: [{ label: 'Refuted or unproven', className: 'key-solid' }, { label: 'Only doubt unresolved', className: 'key-hatched' }], axis: halfAxis },
-    cost: { title: 'Cost per trial', about: `Every attempt, retries included, per scheduled trial; ${costScaleNote(shown)}. ≥ marks a lower bound.`, order: orderText.cost,
+    cost: { title: 'Cost per trial', about: `Every attempt, retries included, per scheduled trial; ${costScaleNote(shown)}. Min marks the minimum known value.`, order: orderText.cost,
       axis: spaced(ticks(costScale).map(value => ({ at: at(costScale, value), ...Number.isInteger(Math.log10(value)) ? { label: money(value) } : {} })), 26) },
     time: { title: 'Median time', about: 'Completed trials only; the band spans the middle half of trials. Log scale.', order: orderText.time,
       axis: spaced(time.marks.map(([seconds, label]) => ({ at: at(time.scale, seconds), label })), 22) },
@@ -181,27 +183,33 @@ export function Overview({ ref, onCompare, publishedCount, onRestore, summaries,
 
   return <div className="overview" data-focusing={active ? '' : undefined} onMouseLeave={() => { setTip(null); setFocus(null) }}>
     <div className="measure-grid">
-      <section className="measure-card lead-card" data-paired={sideBySide || undefined} data-lead aria-labelledby="measure-lead">
+      <section className="measure-card lead-card" data-paired={sideBySide || undefined} data-lead {...sideBySide ? { 'aria-label': `Cost and ${lowerFirst(secondLabel)} against ${lowerFirst(foundLabels[detection.band])}` } : { 'aria-labelledby': 'measure-lead' }}>
         <header className="measure-head">
           <div className="lead-title">
             <h3 id="measure-lead" tabIndex={-1}>{!sideBySide && 'Cost vs '}{foundLabels[detection.band]}</h3>
-            <p className="lead-about">{scope}{!sideBySide && costNote && <span className="lead-note">{costNote}</span>}</p>
+            <p className="lead-about">{scope}{!sideBySide && costNote && <span className="lead-note">{costNote}</span>}{!sideBySide && frontierToggle}</p>
           </div>
           {sideBySide && <>
-            <div className="panel-title"><h4>Cost per trial</h4>{costNote && <p>{costNote}</p>}</div>
+            <div className="panel-title"><h4>Cost per trial</h4>{costNote && <p>{costNote}</p>}{frontierToggle && <p>{frontierToggle}</p>}</div>
             <div className="panel-title"><div className="panel-measure"><h4>{secondLabel}</h4>{comparison}</div>{reviewShare}</div>
           </>}
         </header>
-        <Chart key={`${grouping}-${plotRevision}`} onCompare={onCompare} chosen={chosen} onPick={setPicks} highlightMinimums={canHighlight && showMinimums} publishedCount={publishedCount} grouping={grouping} sharedKey={wide === false || sideBySide} summaries={summaries} detection={detection} matching={matching} axis="cost" beside={second} paired={sideBySide} view="tradeoff"
+        <Chart key={`${grouping}-${plotRevision}`} onCompare={onCompare} onShowAll={onTable && (() => onTable('table'))} chosen={chosen} onPick={setPicks} highlight={highlight === 'minimums' && !canHighlight ? null : highlight} publishedCount={publishedCount} grouping={grouping} sharedKey={wide === false || sideBySide} summaries={summaries} detection={detection} matching={matching} axis="cost" beside={second} paired={sideBySide} view="tradeoff"
           comparison={!sideBySide && <header className="comparison-head"><div><h3 id="measure-comparison" tabIndex={-1}>{secondLabel} vs {foundLabels[detection.band]}</h3>{reviewShare}</div>{comparison}</header>} height={chartHeight} onSelect={onSelect} linked={{ id: active, point: setFocus, pin }}
           guide={<><GuideItem label="Terms"><KeyTerms terms={['Review setup', 'Known problem', 'Impact band', 'Problems or PRs weighted equally', 'Refuted or unproven', 'Admitted review']} /></GuideItem>
             <GuideItem label="Comparison">{basis.known} known problems across the shared PRs.{basis.awaiting > 0 && ` ${basis.awaiting} pending candidate${basis.awaiting === 1 ? '' : 's'}.`}</GuideItem>
             {weight(detection, basis) && <GuideItem label="Weight">{weight(detection, basis)}</GuideItem>}
             <GuideItem label="Charts below">Each ranks the setups by one measure, on its own scale; a setup without a value comes last. No single number ranks the setups. Select a setup to open its evidence.</GuideItem></>} />
       </section>
-      <header className="measure-section-head"><h3>At a glance</h3><p>Every chart below sorts the setups by one measure, on its own scale. Full numbers has every value.</p></header>
+    </div>
+    <details className="glance">
+      <summary><span><h3>At a glance</h3><span className="glance-about">Five charts, each sorting the setups by one measure: problems found, problem claims, refuted or unproven, cost and time.</span></span>
+        <span className="glance-toggle"><span className="glance-show">Show charts</span><span className="glance-hide">Hide charts</span><ChevronDown size={15} aria-hidden="true" /></span></summary>
+      <div className="measure-grid">
       {columns.map(column => {
         const panel = panels[column], id = `measure-${column}`
+        const clear = column === 'doubt' ? summaries.filter(summary => summary.doubt === 0) : []
+        const folded = clear.length > 2 && clear.length < summaries.length && !opened.includes(column) ? new Set(clear) : null
         return <section key={column} className="measure-card" data-lead={column === 'detection' || undefined} aria-labelledby={id}>
           <header className="measure-head">
             <div><h3 id={id}>{panel.title}</h3><p><Glossed text={panel.about} /></p></div>
@@ -209,12 +217,13 @@ export function Overview({ ref, onCompare, publishedCount, onRestore, summaries,
               {onTable && <button type="button" className="text-button measure-link" onClick={() => onTable(tables[column])}>Full numbers<ArrowRight size={13} aria-hidden="true" /></button>}</span>
           </header>
           {panel.keys && <KeyList items={panel.keys} />}
+          {folded && <p className="folded-rows">{folded.size} setups are at 0.0%. These are the others:</p>}
           <div role="table" aria-label={`${panel.title}, ${panel.order.toLowerCase()}`} className="measure-rows">
             <div role="row" className="measure-axis">
               <VisuallyHidden role="columnheader">Setup</VisuallyHidden><VisuallyHidden role="columnheader">{panel.title}</VisuallyHidden>
               <span className="measure-ticks" aria-hidden="true">{panel.axis.map(tick => tick.label && <span key={tick.at} data-edge={tick.at <= 0 ? 'start' : tick.at >= 100 ? 'end' : undefined} style={{ left: `${tick.at}%` }}>{tick.label}</span>)}</span>
             </div>
-            {ordered(column).filter((summary, index) => opened.includes(column) || index < limit || summary.configuration.id === active).map(summary => {
+            {ordered(column).filter(summary => !folded?.has(summary) || summary.configuration.id === pinned).filter((summary, index) => opened.includes(column) || index < limit || summary.configuration.id === pinned).map(summary => {
               const { configuration } = summary
               const cell = readings.get(configuration.id)![column]
               const { draw, more, description } = marks(column, summary)
@@ -230,11 +239,12 @@ export function Overview({ ref, onCompare, publishedCount, onRestore, summaries,
           </div>
           {summaries.length > limit && <button type="button" className="text-button show-rows" aria-expanded={opened.includes(column)}
             onClick={() => setOpened(current => current.includes(column) ? current.filter(item => item !== column) : [...current, column])}>
-            {opened.includes(column) ? <><ChevronUp size={14} aria-hidden="true" />Show the first {limit}</> : <><ChevronDown size={14} aria-hidden="true" />Show all {summaries.length} setups</>}</button>}
+            {opened.includes(column) ? <><ChevronUp size={14} aria-hidden="true" />Show fewer</> : <><ChevronDown size={14} aria-hidden="true" />Show all {summaries.length} setups</>}</button>}
         </section>
       })}
-    </div>
-    <Notes notes={notes} />
+      </div>
+      <Notes notes={notes} />
+    </details>
     {tipState && <div className={tipState.below ? 'chart-tip below' : 'chart-tip'} role="presentation" style={{ left: tipState.left, top: tipState.top }}>
       <strong><SetupName configuration={tipState.configuration} mark={false} /></strong>
       {tipState.lines.map(line => <span key={line.label} className="tip-row"><span className="tip-label">{line.label}</span><b>{line.value}</b>{line.note && <span className="tip-note">{line.note}</span>}</span>)}</div>}

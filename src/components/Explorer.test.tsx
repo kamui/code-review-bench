@@ -10,7 +10,7 @@ import { leaderboard, matched, scorecard } from '../lib/scoring'
 import { Chart, compactSetupLabel, setupParts } from './Chart'
 import { PreExistingCatalog } from './EvidenceDrawer'
 import { CoverageMatrix, Dashboard } from './Explorer'
-import type { Page } from './Explorer'
+import type { Page } from './SiteHeader'
 import { scorecardTabs } from '../lib/view'
 import type { ExplorerSearch } from '../lib/view'
 import { MethodologyViews } from './MethodologyViews'
@@ -26,7 +26,7 @@ const markup = (dataset: Dataset, view: Page, search: ExplorerSearch = {}) => re
   <Dashboard dataset={dataset} page={view} search={search} onSearch={() => {}} now={now} /></MantineProvider></RouterContextProvider>)
 const page = (dataset: Dataset) => text(`${markup(dataset, 'scorecard', { dimension: 'table' })} ${markup(dataset, 'tasks')}`)
 
-function chart(dataset: Dataset, detection: DetectionView, view: 'setups' | 'tradeoff' = 'setups', axis: 'cost' | 'refuted' = 'cost', omit: string[] = [], highlightMinimums = false) {
+function chart(dataset: Dataset, detection: DetectionView, view: 'setups' | 'tradeoff' = 'setups', axis: 'cost' | 'refuted' = 'cost', omit: string[] = [], highlight: 'minimums' | 'frontier' | null = null) {
   const selected = dataset.configurations.filter(configuration => !configuration.experimental && !omit.includes(configuration.id))
   const board = leaderboard(dataset, { selected: selected.map(configuration => configuration.id), candidateTaskIds: dataset.tasks.map(item => item.id), concern: null })
   const common = matched(dataset, selected.map(configuration => configuration.id), board.selection, 'refuted')
@@ -35,7 +35,7 @@ function chart(dataset: Dataset, detection: DetectionView, view: 'setups' | 'tra
     return card.configurationId === configuration.id && refuted ? [summarize(configuration, card, detection, refuted.equalPr)] : []
   }))
   return text(renderToStaticMarkup(<MantineProvider><Chart summaries={summaries} detection={detection} matching={{ included: common.included.length, excluded: common.excluded.length }}
-    axis={axis} view={view} highlightMinimums={highlightMinimums} onSelect={() => {}} /></MantineProvider>))
+    axis={axis} view={view} highlight={highlight} onSelect={() => {}} /></MantineProvider>))
 }
 
 function panels(dataset: Dataset, taskIds = dataset.tasks.map(item => item.id)) {
@@ -61,9 +61,31 @@ describe('scorecard page on the fixture', () => {
     const summary = comparison.split('aria-label="Setup comparison"')[1]?.split('</table>')[0] ?? ''
     expect(text(summary)).toContain('Serious problems found problems weighted equally')
     expect(text(summary)).toContain('Cost per trial')
-    expect(text(summary)).toContain('Reviews affected Refuted or unproven claims')
-    expect(summary.match(/<td\b/g)).toHaveLength(6)
+    expect(text(summary)).toContain('Refuted or unproven Share of reviews with such a claim')
+    expect(text(summary)).toContain('Median time Completed trials')
+    expect(text(summary)).toContain('Usable reviews The rest count as catching nothing')
+    expect(summary.match(/<td\b/g)).toHaveLength(10)
     expect(text(comparison)).toContain('Detection gap')
+  })
+
+  test('a comparison states its basis when supported and says no verdict yet when evidence is missing', () => {
+    const subject = task('pr', [family('s', 'serious')])
+    const verdict = (recoveries: Parameters<typeof review>[1]) => text(markup(build([subject], {
+      a: [[subject, [review(subject, ['s'])]]], b: [[subject, [review(subject, recoveries)]]],
+    }), 'scorecard', { dimension: 'comparison' }).split('compare-verdict')[1] ?? '')
+    expect(verdict([])).toContain('Serious problems: supported, prefers a, from 1 serious problem on 1 shared PR')
+    const pending = build([subject], { a: [[subject, [{ attempts: [], pending: true }]]], b: [[subject, [review(subject, ['s'])]]] })
+    const held = text(markup(pending, 'scorecard', { dimension: 'comparison' }))
+    expect(held).toContain('no verdict yet')
+    expect(held).not.toContain('no clear preference')
+  })
+
+  test('two setups of one model that find the same share are listed by the cheaper one', () => {
+    const subject = task('pr', [family('s', 'serious')])
+    const tied = (cost: number) => [[subject, [review(subject, ['s'], { cost })]]] as Parameters<typeof build>[1][string]
+    const dataset = build([subject], { dear: tied(3), cheap: tied(1) })
+    for (const configuration of dataset.configurations) configuration.models = ['same']
+    expect(chart(dataset, { band: 'serious', estimator: 'equalProblem' }, 'tradeoff')).toContain('100.0% $1.00')
   })
 
   test('labels scrollable data regions and keeps the visible setup name available to voice control', () => {
@@ -101,16 +123,20 @@ describe('scorecard page on the fixture', () => {
     expect(gap('selective', 'steady')).toContain('−100.0 points')
   })
 
-  test('preserves the pair in a shared comparison and replaces unavailable or duplicate setups', () => {
-    const setupNames = (compareA: string, compareB: string) => {
-      const html = markup(fixture, 'scorecard', { dimension: 'comparison', setups: 'steady,risky', compareA, compareB })
-      return text(html.split('aria-label="Setup comparison"')[1]?.split('</thead>')[0] ?? '')
+  test('a shared comparison keeps its pair and never shows a gap for a setup the link did not name', () => {
+    const shared = (compareA?: string, compareB?: string) => text(markup(fixture, 'scorecard', { dimension: 'comparison', setups: 'steady,risky', compareA, compareB })
+      .split('class="pair-details')[1] ?? '')
+    expect(shared()).toContain('Detection gap')
+    expect(shared('steady', 'risky')).toContain('Detection gap')
+    expect(shared('steady', 'risky')).not.toBe(shared('risky', 'steady'))
+    for (const [a, b, notice] of [['steady', 'gone', 'setup B isn’t in these results'], ['gone', 'risky', 'setup A isn’t in these results'],
+      ['steady', 'waiting', 'Filters hide setup B'], ['risky', 'risky', 'Choose setup B'], ['steady', undefined, 'Choose setup B']] as const) {
+      const page = shared(a, b)
+      expect(page).toContain(notice)
+      expect(page).toContain('Choose a setup')
+      expect(page).not.toContain('Detection gap')
+      expect(page).not.toContain('Swap A/B')
     }
-    const first = setupNames('steady', 'risky')
-    const second = setupNames('risky', 'steady')
-    expect(first).not.toBe(second)
-    expect(setupNames('risky', 'risky')).toBe(second)
-    expect(setupNames('steady', 'waiting')).toBe(first)
   })
 
   test('shows both averages for every band, serious-caught rates and repeated serious misses without a blended score', () => {
@@ -131,7 +157,7 @@ describe('scorecard page on the fixture', () => {
   })
 
   test('the serious-miss drill-down puts setups grouped by skill against serious problems grouped by PR, one dot per run', () => {
-    expect(rendered).toContain('Serious references not caught All models Fixture A · 2 skills Fixture B · 2 skills Fixture C · 2 skills Each setup reviewed each PR 3 times; each dot is one run, in run order.')
+    expect(rendered).toContain('Serious references not caught All models Fixture A · 2 methods Fixture B · 2 methods Fixture C · 2 methods Each setup reviewed each PR 3 times; each dot is one run, in run order.')
     expect(rendered).toContain('Caught Not caught, including a failed run that produced no review Not determined yet: ungraded, unresolved or pending Not caught in two or more runs Show problems no setup missed (0)')
     expect(rendered).toContain('Serious problem ce-code-review Claude built-in Fixture A Fixture B Fixture C Fixture A Fixture B Fixture C example/payments #101 Bug fix TypeScript Retry handling in a payment client 2 serious problems Refund applied twice Functional Webhook signature unchecked Security example/queue #202')
     expect(rendered).not.toContain('Observed not caught / scheduled trials')
@@ -156,7 +182,7 @@ describe('scorecard page on the fixture', () => {
     const markup = renderToStaticMarkup(<MantineProvider><SeriousMisses dataset={dataset} configurations={dataset.configurations} cards={dataset.configurations.map(item => card(dataset, item.id))}
       selection={{ taskIds: ['pr'], concern: null }} onInspect={() => {}} /></MantineProvider>)
     const shown = text(markup)
-    expect(shown).toContain('All models Model · 1 skill Other · 1 skill Each dot is one scheduled run of a setup on that PR, in run order.')
+    expect(shown).toContain('All models Model · 1 method Other · 1 method Each dot is one scheduled run of a setup on that PR, in run order.')
     expect(shown).toContain('Show problems no setup missed (1)')
     expect(shown).toContain('Serious problem /skill Claude built-in Other Model · High Model · Low example/pr #7')
     expect(shown).toContain('2 serious problems Missed once No concern tag Not run')
@@ -180,7 +206,7 @@ describe('scorecard page on the fixture', () => {
     expect(rendered).toContain('2 harness-invalid: audit')
     expect(rendered).toContain('Matched PRs admitted only in part')
     expect(rendered).toContain('Safety, unassessed')
-    expect(rendered).toContain('≥ 0.17')
+    expect(rendered).toMatch(/Min 0\.17/)
     expect(rendered).toContain('example/empty #505 : unaudited. No audit has been performed')
     expect(rendered).toContain('example/novel #606 : provisional. Independently audited; a novel candidate awaits a ruling')
     expect(rendered).toContain('Empty register, unaudited')
@@ -240,7 +266,6 @@ describe('scorecard page on the fixture', () => {
 
   test('notes the CE peer once in the method list and on each CE overview and table row, and never for a built-in', () => {
     const scorecardPage = text(markup(fixture, 'scorecard', { dimension: 'table' }))
-    expect(scorecardPage).toContain('/ce-code-review')
     const ce = fixture.configurations.filter(configuration => configuration.method === 'ce-code-review')
     const overviewRows = ce.filter(configuration => !configuration.experimental).length
     expect(scorecardPage.match(/Cross-model peer off \(single provider\)/g)?.length).toBe(1 + overviewRows + ce.length)
@@ -251,20 +276,15 @@ describe('scorecard page on the fixture', () => {
     expect(rendered).toContain('Benchmark totals PR tasks 6 provisional problems 10 review methods 2 models tested 4')
   })
 
-  test('opens the last-push edition separately with experiments included unless explicitly hidden', () => {
+  test('opens the last-push edition separately with experiments included', () => {
     const main = markup(fixture, 'scorecard', { setups: 'steady', models: 'fixture-a' })
     expect(main).not.toContain('edition=last-push')
     expect(markup(fixture, 'methodology')).toContain('href="/?edition=last-push"')
     expect(text(main)).toContain('Review setups (1/6)')
-    expect(text(main)).toContain('Only skill experiments include Fixture D.')
+    expect(text(main)).toContain('Fixture D appears only in the full table, as an experiment.')
     const lastPush = markup(fixture, 'scorecard', { edition: 'last-push' })
     expect(text(lastPush)).toContain('Review setups (7/7)')
-    expect(text(lastPush)).not.toContain('Only skill experiments include')
-    expect(lastPush).toMatch(/data-checked="true"[^>]*role="switch"/)
-    const hidden = markup(fixture, 'scorecard', { edition: 'last-push', experiments: false })
-    expect(text(hidden)).toContain('Review setups (6/6)')
-    expect(hidden).toMatch(/data-checked="false"[^>]*role="switch"/)
-    expect(text(hidden)).toContain('Include skill experiments /ce-code-review · 1 setup · 6 graded reviews')
+    expect(text(lastPush)).not.toContain('only in the full table')
     expect(text(lastPush)).toContain('information available at the last push')
     expect(lastPush).toMatch(/href="\/"[^>]*>Back to the main scorecard<\/a>/)
   })
@@ -272,12 +292,12 @@ describe('scorecard page on the fixture', () => {
   test('keeps methodology, audit and data download specific to the selected edition', () => {
     const main = markup(fixture, 'methodology')
     expect(main).toContain('href="/data/benchmark.json"')
-    expect(main).toContain('all 29 batches')
-    expect(main).not.toContain('437 of 448')
+    expect(main).toContain('graded samples of the judgments again')
+    expect(main).not.toContain('538 judgments')
     const lastPush = markup(fixture, 'methodology', { edition: 'last-push' })
     expect(lastPush).toContain('href="/last-push/data/benchmark.json"')
-    expect(lastPush).toContain('437 of 448')
-    expect(lastPush).not.toContain('all 29 batches')
+    expect(lastPush).toContain('538 judgments')
+    expect(lastPush).not.toContain('graded samples of the judgments again')
   })
 
   test('calls approved references known problems while reviews are ungraded and the audit is open', () => {
@@ -341,13 +361,13 @@ describe('overview', () => {
   const summaries = selected.flatMap(configuration => board.cards.flatMap(card => card.configurationId === configuration.id
     ? [summarize(configuration, card, { band: 'all', estimator: 'equalProblem' }, { kind: 'unavailable', reason: 'Not compared.' })] : []))
   const overview = renderToStaticMarkup(<MantineProvider><Overview summaries={summaries} detection={{ band: 'all', estimator: 'equalProblem' }} axis="cost"
-    matching={{ included: 0, excluded: 0 }} basis={{ problems: 9, known: 9, prs: 6, awaiting: 0 }} onSelect={() => {}} /></MantineProvider>)
+    matching={{ included: 0, excluded: 0 }} basis={{ problems: 9, withProblems: 1, known: 9, prs: 6, awaiting: 0 }} onSelect={() => {}} /></MantineProvider>)
   const measureCards = overview.slice(overview.indexOf('</section>', overview.indexOf('id="measure-lead"')))
   const card = (index: number) => setups(measureCards).slice(index * selected.length, (index + 1) * selected.length)
 
   test('leads with cost and shows refuted or unproven claims in the second chart', () => {
     expect(shown).toContain('Cost vs Serious problems found')
-    expect(shown).toContain('Reviews affected vs Serious problems found')
+    expect(shown).toContain('Refuted or unproven vs Serious problems found')
     expect(overview).toMatch(/class="comparison-head".*?<p>Share of admitted reviews with at least one refuted or unproven claim\.<\/p>/)
     expect(shown).toContain('Charts side by side')
     expect(markup(fixture, 'scorecard')).toContain('value="Refuted or unproven"')
@@ -373,11 +393,16 @@ describe('overview', () => {
       chosen={selected.slice(0, 2)} onPick={() => {}} onCompare={() => {}} /></MantineProvider>)
     const keys = stacked.match(/<aside class="method-key".*?<\/aside>/g) ?? []
     expect(keys).toHaveLength(2)
-    expect(text(keys[0]!)).toContain('Found Cost Affected')
-    expect(keys[0]).toContain('aria-label="What are affected reviews?"')
+    expect(text(keys[0]!)).toContain('Found Cost Refuted or unproven')
+    expect(keys[0]).toContain('aria-label="Found, sort ascending"')
+    expect(keys[0]).toContain('aria-label="Cost, sort ascending"')
+    expect(keys[1]).not.toContain('class="key-sort"')
+    expect(keys[0]).toContain('aria-label="What does refuted or unproven mean?"')
     expect(keys[0]).toContain('aria-label="Compare A/B"')
     expect(keys[0]?.match(/from comparison"/g)).toHaveLength(2)
     expect(text(keys[1]!)).toContain('Found Time')
+    expect(text(keys[1]!)).toContain('Values are for each model’s highest-detection setup.')
+    expect(text(keys[1]!)).not.toContain('and its cost')
     expect(keys[1]).not.toContain('Compare A/B')
   })
 
@@ -385,7 +410,7 @@ describe('overview', () => {
     const paired = renderToStaticMarkup(<MantineProvider><Chart summaries={summaries} detection={{ band: 'all', estimator: 'equalProblem' }}
       axis="cost" view="tradeoff" paired matching={{ included: 0, excluded: 0 }} onSelect={() => {}} /></MantineProvider>)
     expect(paired.match(/class="method-key"/g)).toHaveLength(1)
-    expect(text(paired)).toMatch(/\d+ models plotted Method Found Cost per trial Reviews affected/)
+    expect(text(paired)).toMatch(/\d+ models plotted Method Found Cost per trial Refuted or unproven/)
     expect(paired).not.toContain('href="#measure-lead"')
     expect(overview.match(/class="method-key"/g)).toHaveLength(1)
   })
@@ -394,12 +419,12 @@ describe('overview', () => {
     const main = markup(fixture, 'scorecard')
     expect(main).toContain('checked="" value="model"')
     expect(main).toContain('aria-label="Lines connect methods tested with the same model"')
-    expect(text(main)).toContain('Each row shows the highest detection rate for that model.')
-    expect(text(main)).toContain('Affected reviews contain a refuted or unproven claim.')
+    expect(text(main)).toContain('Values are for each model’s highest-detection setup.')
+    expect(text(main)).toContain('This is the share of admitted reviews with at least one refuted or unproven claim.')
     expect(text(main)).toMatch(/Models · (\d+) plotted .*?\1 of 4 models plotted/)
     expect(text(main)).not.toContain('By setup')
     expect(text(overview)).toContain('Lines connect tested methods for the same model')
-    expect(text(overview)).toContain('9 known problems weighted equally')
+    expect(text(overview)).toContain('9 known problems in 1 of 6 shared PRs · weighted equally')
     expect(text(overview)).toContain('Find model Values')
     expect(overview.match(/<details class="key-help".*?<\/details>/)?.[0]).toContain('Min means actual cost may be higher.')
     expect(overview).toContain('href="#measure-lead" aria-label="Back to cost chart"')
@@ -409,29 +434,29 @@ describe('overview', () => {
     expect(text(overview)).toContain('Select a model to compare its setups in the key and on the plot.')
     expect(text(overview)).toContain('One dot per setup. Labels appear where they fit. Lines connect the same model.')
     expect(text(overview)).toMatch(/\d+ of \d+ costs may be higher/)
-    expect(main.match(/Only skill experiments include Fixture D\./g)).toHaveLength(1)
-    expect(main.match(/class="method-key".*?<\/aside>/)?.[0]).not.toContain('Only skill experiments include')
-    expect(text(overview)).toContain('Compare detection and recorded costs')
+    expect(main.match(/Fixture D appears only in the full table/g)).toHaveLength(1)
+    expect(main.match(/class="method-key".*?<\/aside>/)?.[0]).not.toContain('only in the full table')
+    expect(text(overview)).toContain('Most found and lowest recorded cost for each model')
     const methods = markup(fixture, 'scorecard', { chart: 'skills' })
     expect(methods).toContain('checked="" value="method"')
     expect(methods).toContain('aria-label="Lines connect models tested with the same method"')
     expect(text(methods)).toContain('Find method Values')
     expect(text(methods)).toContain('Press Escape to clear the group.')
     expect(text(methods)).toContain('2 methods plotted')
-    expect(text(methods)).toContain('Each row shows the highest detection rate for that method.')
+    expect(text(methods)).toContain('Values are for each method’s highest-detection setup.')
     expect(text(methods)).toContain('Lines connect tested models for the same method')
     for (const rendered of [main, methods]) {
       expect(rendered).toContain('Cost vs Serious problems found')
-      expect(rendered).toContain('Reviews affected vs Serious problems found')
+      expect(rendered).toContain('Refuted or unproven vs Serious problems found')
     }
   })
 
-  test('keeps the short experiment revision once when removing a shared effort', () => {
+  test('leaves the edition out of an experiment’s name when removing a shared effort', () => {
     const configuration = { ...fixture.configurations[0]!, experimental: true, method: 'review-code',
-      reviewEdition: 'v5b-30-x382', short: '/review-code v5b-30-x382 / Sonnet 5.5 / High' }
+      reviewEdition: 'r2', short: '/review-code r2 / Sonnet 5.5 / High' }
     const { method, model } = setupParts(configuration)
-    expect(method).toBe('/review-code (v5b)')
-    expect(compactSetupLabel(configuration)).toBe('/review-code (v5b) · Sonnet 5.5 · High')
+    expect(method).toBe('/review-code')
+    expect(compactSetupLabel(configuration)).toBe('/review-code · Sonnet 5.5 · High')
     expect(compactSetupLabel({ ...configuration, method: 'thermo-nuclear-review', short: '/thermo-nuclear-review / Gemini 4 Neon / High' }))
       .toBe('Thermo · Gemini 4 Neon · High')
     expect(setupParts({ ...configuration, short: `${method} / ${model}` }).method).toBe(method)
@@ -449,10 +474,10 @@ describe('overview', () => {
     } })
     const standard = text(markup(dataset, 'scorecard', { chart: 'skills' }))
     expect(standard).toContain('1 of 2 methods plotted')
-    expect(standard).toContain('Only skill experiments include /demo.')
-    const all = text(markup(dataset, 'scorecard', { chart: 'skills', experiments: true }))
+    expect(standard).toContain('/demo appears only in the full table, as an experiment.')
+    const all = text(markup(dataset, 'scorecard', { chart: 'skills', edition: 'last-push' }))
     expect(all).toContain('2 methods · 3 editions')
-    expect(all).not.toContain('Only skill experiments include /demo.')
+    expect(all).not.toContain('/demo appears only in the full table, as an experiment.')
   })
 
   test('keeps setup marks and table bars in the chart grouping colors', () => {
@@ -483,7 +508,7 @@ describe('overview', () => {
     expect(overview).toContain('aria-label="Cost per trial, lowest first"')
     expect(text(overview)).toContain('Unavailable 3 : 4 admitted reviews were graded before these labels.')
     expect(text(overview)).toContain('22.2%')
-    expect(text(overview)).toContain('≥ $0.37')
+    expect(text(overview)).toMatch(/Min \$0\.37/)
   })
 
   test('the claims breakdown names each label and rate, and for a problem the known problems of its band caught', () => {
@@ -493,7 +518,7 @@ describe('overview', () => {
 
   test('says what to select when no setup is selected', () => {
     const empty = renderToStaticMarkup(<MantineProvider><Overview summaries={[]} detection={{ band: 'all', estimator: 'equalProblem' }} axis="cost"
-      matching={{ included: 0, excluded: 0 }} basis={{ problems: 0, known: 0, prs: 0, awaiting: 0 }} onSelect={() => {}} /></MantineProvider>)
+      matching={{ included: 0, excluded: 0 }} basis={{ problems: 0, withProblems: 1, known: 0, prs: 0, awaiting: 0 }} onSelect={() => {}} /></MantineProvider>)
     expect(empty).toContain('role="status"')
     expect(text(empty)).toContain('Select at least one review method and model.')
     for (const filter of [{ setups: '' }, { models: '' }]) {
@@ -560,14 +585,19 @@ describe('chart', () => {
     const whole = page(dataset)
     expect(whole).toContain('1 of 2 costs may be higher.')
     expect(whole).toContain('Show minimums')
-    expect(whole).toContain("≥ $0.75 : 1 attempt's usage was only partly recorded.")
-    expect(whole).toContain('≥ marks a lower bound where usage was only partly recorded')
+    expect(whole).toContain("Min $0.75 : 1 attempt's usage was only partly recorded.")
+    expect(whole).toContain('Min marks the minimum known value where usage was only partly recorded')
     const setups = chart(dataset, { band: 'all', estimator: 'equalProblem' })
-    expect(setups).toContain('a Nothing cheaper finds more 100.0% ≥ $0.75 b Nothing cheaper finds more 50.0% $1.00')
-    expect(setups).toContain('≥ means actual cost may be higher.')
+    expect(setups).toContain('a Nothing cheaper finds more 100.0% Min $0.75 b Nothing cheaper finds more 50.0% $1.00')
+    expect(setups).toContain('Min means actual cost may be higher.')
     const overview = chart(dataset, { band: 'all', estimator: 'equalProblem' }, 'tradeoff')
-    const minimums = chart(dataset, { band: 'all', estimator: 'equalProblem' }, 'tradeoff', 'cost', [], true)
-    expect(minimums).toContain('Setup Found Min cost a 100.0% $0.75 Partial usage records')
+    const minimums = chart(dataset, { band: 'all', estimator: 'equalProblem' }, 'tradeoff', 'cost', [], 'minimums')
+    expect(minimums).toContain('Setup Found Min cost a Full usage on 1 of 2 attempts 100.0% $0.75 Partial usage records')
+    const frontier = chart(dataset, { band: 'all', estimator: 'equalProblem' }, 'tradeoff', 'cost', [], 'frontier')
+    expect(frontier).toContain('Nothing cheaper finds more Setup Found Cost a 100.0% Min $0.75 b Only if a costs over $1.00 50.0% $1.00 A solid ring marks a setup that found more problems than every cheaper one. A dashed ring depends on a cost known only as a minimum.')
+    const exact = build([subject], { a: [[subject, [review(subject, ['s', 'o'])]]], b: [[subject, [review(subject, ['s'])]]] })
+    expect(chart(exact, { band: 'all', estimator: 'equalProblem' }, 'tradeoff', 'cost', [], 'frontier')).toContain('Each found more problems than every cheaper setup. This looks only')
+    expect(whole).toContain('Nothing cheaper finds more')
     expect(overview).toContain('Min $0.75')
     expect(overview.match(/Min means actual cost may be higher/g)).toHaveLength(1)
     expect(setups).not.toContain('No cost per trial for a')
@@ -609,31 +639,18 @@ describe('chart', () => {
 describe('a linked view', () => {
   const fixture = scorecardFixture()
 
-  test('shows the experiment switch above the chart even when chart options are collapsed', () => {
-    const home = markup(fixture, 'scorecard')
-    const intro = home.slice(0, home.indexOf('id="scorecard"'))
-    expect(text(intro)).toContain('Include skill experiments /ce-code-review · 1 setup · 6 graded reviews')
-    expect(home.match(/Include skill experiments/g)).toHaveLength(1)
-    expect(intro).toMatch(/data-checked="false"[^>]*role="switch"/)
+  test('leaves experiments off the main charts, keeps them in the full table and explains a link that compares one', () => {
+    const home = markup(fixture, 'scorecard', { dimension: 'table' })
+    expect(home).not.toContain('skill experiments')
     expect(text(home)).toContain('Review setups (6/6)')
-    const enabled = markup(fixture, 'scorecard', { experiments: true })
-    expect(enabled).toMatch(/data-checked="true"[^>]*role="switch"/)
-    expect(text(enabled)).toContain('Review setups (7/7)')
-  })
-
-  test('counts only admitted, assessed experiment reviews and hides the switch without experiments', () => {
-    const subject = task('one', [family('f')])
-    const dataset = build([subject], {
-      standard: [[subject, [review(subject, ['f'])]]],
-      experiment: [[subject, [review(subject, ['f']), review(subject, null), review(subject, [], { admitted: false })]]],
-    }, { experimental: ['experiment'] })
-    expect(text(markup(dataset, 'scorecard'))).toContain('1 setup · 1 graded review')
-    const standard = { ...dataset, configurations: dataset.configurations.map(c => ({ ...c, experimental: false })) }
-    expect(markup(standard, 'scorecard')).not.toContain('Include skill experiments')
+    expect(text(home.split('aria-label="All review setup results"')[1]?.split('</table>')[0] ?? '')).toContain('Fixture D')
+    const linked = text(markup(fixture, 'scorecard', { dimension: 'comparison', compareA: 'steady', compareB: 'sparse' }))
+    expect(linked).toMatch(/Setup B, [^.]*, is an experiment listed only in the full table\. Choose another\./)
+    expect(linked).not.toContain('Detection gap')
   })
 
   test('opens on the chart, measure, selection and dimension the link names', () => {
-    const linked = markup(fixture, 'scorecard', { chart: 'skills', axis: 'tokens', band: 'serious', average: 'equalPr', dimension: 'delivery', experiments: true })
+    const linked = markup(fixture, 'scorecard', { chart: 'skills', axis: 'tokens', band: 'serious', average: 'equalPr', dimension: 'delivery', edition: 'last-push' })
     expect(linked).toContain('checked="" value="method"')
     expect(linked).toContain('value="Tokens"')
     expect(linked).toContain('value="Serious (3)"')

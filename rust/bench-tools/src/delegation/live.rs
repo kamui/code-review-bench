@@ -1,3 +1,4 @@
+mod breaker;
 mod digest;
 pub use digest::render_digest;
 pub(crate) use digest::verify_markdown;
@@ -72,6 +73,11 @@ fn blind(opening: &Value, before: &Value) -> Py<bool> {
         return Err(Raised::Value("ruling was not registered at opening".into()));
     }
     Ok(audit_calls(&item(opening, "seed")?.py_str(), &names).contains(name))
+}
+
+/// Whether the v4 round that `before` opened under reserves it as one of the owner's blind audit calls.
+pub fn reserved(repo: &Repo, before: &Value) -> Py<bool> {
+    blind(&load(repo, item(before, "round_opening")?)?, before)
 }
 
 fn array<'a>(value: &'a Value, key: &str) -> Py<&'a [Value]> {
@@ -506,8 +512,6 @@ fn history(
     let (mut passed, mut stands) = (0, 0);
     let last = previous_setup(history.iter(), kind, tier)?;
     let mut readings = BTreeMap::new();
-    let mut vetoes = BTreeMap::new();
-    let mut paused = None;
     let mut previous_round = None;
     for (i, prior) in history.iter().enumerate() {
         if previous_round != prior.round.as_str() {
@@ -521,20 +525,20 @@ fn history(
             {
                 let sheet =
                     repo.load(&repo.join(&format!("{}/round.json", summary::parent(&prior.path))))?;
-                let receipt = load(repo, item(&sheet, "ratification")?)?;
-                readings = reviewed(repo, &prior.opening, &receipt, pairs)?;
-            }
-            if let Some(round) = paused
-                && prior.opening.truthy()
-                && reopened(repo, &load(repo, &prior.opening)?, kind, round)?
-            {
-                paused = None;
+                let ratification = get(&sheet, "ratification")?;
+                if ratification.truthy() {
+                    let receipt = load(repo, ratification)?;
+                    readings = reviewed(repo, &prior.opening, &receipt, pairs)?;
+                }
             }
         }
-        if !prior.after.truthy() || !item(&prior.before, "decision_type")?.py_eq(kind) {
+        if !prior.after.truthy() {
             continue;
         }
         let agents = v3::settled_by_agents(prior)?;
+        if !item(&prior.before, "decision_type")?.py_eq(kind) {
+            continue;
+        }
         let read = if agents && get(&prior.after, "tier")?.truthy() {
             readings
                 .remove(&item(&prior.before, "ruling")?.py_str())
@@ -543,13 +547,6 @@ fn history(
             Reading::Unread
         };
         let vetoed = read == Reading::Vetoed;
-        if vetoed {
-            let count = vetoes.entry(prior.round.py_str()).or_insert(0);
-            *count += 1;
-            if *count >= policy.vetoes_per_digest {
-                paused = Some(&prior.round)
-            }
-        }
         if !summary::eligible(&prior.before)? || !independent(&prior.before)? {
             continue;
         }
@@ -590,13 +587,13 @@ fn history(
             targets.len()
         ));
     }
-    if let Some(round) = paused
-        && !reopened(repo, &load(repo, &pair.opening)?, kind, round)?
-    {
-        reasons.push(format!(
-            "two vetoes in {} paused this decision type pending owner reopening",
-            round.py_str()
-        ));
+    let opening = load(repo, &pair.opening)?;
+    for (held, round) in breaker::inherited(repo, &opening)? {
+        if pyvalue::is(kind, &held) {
+            reasons.push(format!(
+                "two vetoes in {round} paused this decision type pending owner reopening"
+            ));
+        }
     }
     let current = setup(&pair.before)?;
     Ok(last.is_none_or(|prior| !same_setup(&prior, &current)))
@@ -879,6 +876,34 @@ mod tests {
     }
 
     #[test]
+    fn empty_digest_requires_ratification_only_for_prior_agent_settlements() {
+        let f = Fixture::new();
+        let prior = f.save(
+            "old/opening.json",
+            &format!(r#"{{"round":"old","policy":{{"path":"{POLICY}"}}}}"#),
+        );
+        let sheet = f.save(
+            "old/rulings/round.json",
+            &format!(r#"{{"round":"old","closed":true,"opening":{prior}}}"#),
+        );
+        let opening = f.save(
+            "next/opening.json",
+            &format!(r#"{{"round":"next","closed_rounds":[{sheet}]}}"#),
+        );
+        let empty = json(&format!(
+            r#"{{"render_version":2,"opening":{opening},"activity":{{"batches":0,"spentUpperUsd":0}},"entries":[],"vetoes":[]}}"#
+        ));
+        f.save("old/rulings/one.after.json", r#"{"settled_by":"owner"}"#);
+        let (report, _) = render_digest(&f.0, "next", "next", &empty).unwrap();
+        assert!(report.contains("No types paused."));
+        f.save("old/rulings/two.after.json", r#"{"settled_by":"agents"}"#);
+        assert_eq!(
+            render_digest(&f.0, "next", "next", &empty).unwrap_err(),
+            "value error: missing v4 ratification"
+        );
+    }
+
+    #[test]
     fn reopening_does_not_restore_vetoed_standing() {
         let f = Fixture::new();
         let repo = &f.0;
@@ -1019,6 +1044,42 @@ mod tests {
         assert!(!full);
         assert_eq!(reasons.len(), 1);
         assert!(reasons[0].contains("two vetoes"));
+        let mut queued = json(&format!(
+            r#"{{"activity":{{"batches":0,"spentUpperUsd":0}},"entries":[{}],"vetoes":[],"read":[]}}"#,
+            entries.last().unwrap()
+        ));
+        let Value::Object(obj) = &mut queued else {
+            unreachable!()
+        };
+        let Value::Array(rows) = obj.get_mut("entries").unwrap() else {
+            unreachable!()
+        };
+        field(&mut rows[0], "tier", pyvalue::text("owner"));
+        field(&mut rows[0], "reason", pyvalue::text(&reasons[0]));
+        let (legacy, _) = render_digest(repo, "old", "old", &queued).unwrap();
+        assert!(legacy.contains("No types paused."), "{legacy}");
+        field(
+            &mut queued,
+            "digest",
+            json(&f.save("old/digest.md", &legacy)),
+        );
+        verify_markdown(repo, "old", "old", &queued).unwrap();
+        f.save("old/digest.md", &report);
+
+        let next = load(repo, &cases.last().unwrap().opening).unwrap();
+        let next_pin = f.save(
+            "next/opening.json",
+            &crate::pyjson::dumps(&next, &Default::default()),
+        );
+        let empty = json(&format!(
+            r#"{{"render_version":2,"opening":{next_pin},"activity":{{"batches":0,"spentUpperUsd":0}},"entries":[],"vetoes":[]}}"#
+        ));
+        let (report, _) = render_digest(repo, "next", "next", &empty).unwrap();
+        assert!(
+            report.contains("- candidate still paused after two vetoes in old."),
+            "{report}"
+        );
+        assert!(!report.contains("No types paused."), "{report}");
         let declined=f.save(
             "declined.json",
             r#"{"settled_by":"owner","decision_type":"candidate","round":"old","outcome":"keep-paused","answer":"no"}"#,
@@ -1064,5 +1125,37 @@ mod tests {
         };
         field(&mut answers[0], "model", pyvalue::text("a-2"));
         assert!(check(&cases).0);
+        let last = cases.len() - 1;
+        let unratified = f.save(
+            "next/opening-unratified.json",
+            &format!(
+                r#"{{"round":"next","source_commit":"{}","closed_rounds":[{}]}}"#,
+                "c".repeat(40),
+                f.save(
+                    "old/rulings/round.json",
+                    &format!(r#"{{"round":"old","closed":true,"opening":{opening}}}"#)
+                )
+            ),
+        );
+        cases[last].opening = json(&unratified);
+        field(&mut cases[last].before, "round_opening", json(&unratified));
+        field(
+            &mut cases[last].before,
+            "decision_type",
+            pyvalue::text("band"),
+        );
+        let refused = history(
+            &Repo::new(repo.root.as_bytes()),
+            &policy,
+            &cases,
+            last,
+            gates,
+            "unanimous",
+            &mut Vec::new(),
+        );
+        assert_eq!(
+            refused.unwrap_err().describe(),
+            "value error: missing v4 ratification"
+        );
     }
 }

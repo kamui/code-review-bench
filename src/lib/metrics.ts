@@ -19,9 +19,31 @@ export const points = (measure: Measure): number | null => scaled(measured(measu
 const reasonOf = (measure: Bounded<unknown>) => measure.kind === 'available' ? null
   : measure.kind === 'atLeast' ? `Only a lower bound is known. ${measure.reason}` : measure.reason
 
+/** Marks a value whose usage was only partly recorded. */
+export const minimum = (text: string) => `Min ${text}`
+export const isMinimum = (text: string) => text.startsWith(minimum(''))
+
 export const reading = <T>(measure: Bounded<T>, format: (value: T) => string): Reading =>
   measure.kind === 'available' ? { text: format(measure.value), reason: null }
-    : measure.kind === 'atLeast' ? { text: `≥ ${format(measure.value)}`, reason: measure.reason } : { text: 'Unavailable', reason: measure.reason }
+    : measure.kind === 'atLeast' ? { text: minimum(format(measure.value)), reason: measure.reason } : { text: 'Unavailable', reason: measure.reason }
+
+const failureKinds: [RegExp, string][] = [
+  [/outside allowed roots/, 'used a path outside the allowed folders'], [/tree identity changed/, 'changed the review clone'],
+  [/do not match|the run pinned/, 'ran the wrong client or model version'], [/unresolvable range/, 'ran a diff that could not be checked'],
+  [/controller stopped|processes disappeared/, 'lost the process that ran it'], [/expected one '|exit \d|exited \d/, 'left no usable report'],
+]
+
+export const failureKind = (reason: string) => failureKinds.find(([pattern]) => pattern.test(reason))?.[1] ?? reason
+
+/** Groups the runner's messages, which hold commands and paths, into the reasons a reader needs. */
+export function failureSummary(reasons: Record<string, number>) {
+  const counts = new Map<string, number>()
+  for (const [reason, count] of Object.entries(reasons)) {
+    const kind = failureKind(reason)
+    counts.set(kind, (counts.get(kind) ?? 0) + count)
+  }
+  return Array.from(counts, ([kind, count]) => `${count} ${kind}`).join('; ') || 'None'
+}
 
 export function reasonCounts(reasons: (string | null)[]) {
   const counts = new Map<string, number>()
@@ -98,16 +120,25 @@ export function peerLabel(configurations: Configuration[]): string | null {
   return values.size ? `Cross-model peer ${Array.from(values).join(', ')}` : null
 }
 
+export const plural = (count: number, word: string): string => `${count} ${word}${count === 1 ? '' : 's'}`
 export const percent = (value: number | null, digits = 1): string => value === null ? '—' : `${value.toFixed(digits)}%`
 export const money = (value: number | null): string => {
   if (value === null) return '—'
   const amount = value > 0 && Number(value.toPrecision(2)) < 1 ? value.toPrecision(2) : value.toFixed(2)
   return `$${amount}`
 }
-export const compact = (value: number | null): string => value === null ? '—'
-  : new Intl.NumberFormat('en-US', { notation: 'compact', maximumFractionDigits: 1 }).format(value)
+export const compact = (value: number | null): string => value === null ? '—' : value < 999.5 ? String(Math.round(value))
+  : new Intl.NumberFormat('en-US', { notation: 'compact', minimumFractionDigits: 1, maximumFractionDigits: 1 }).format(value)
 
 export const duration = (seconds: number): string => seconds < 60 ? `${Math.round(seconds)} s` : `${(seconds / 60).toFixed(1)} min`
+const unitScale: Record<string, number> = { K: 1e3, M: 1e6, s: 1, min: 60 }
+
+/** The number a displayed value starts with, for ordering a column; null when it shows none. */
+export function shownNumber(text: string): number | null {
+  const [, digits, unit] = /^(?:Min )?[$−-]?([\d,]*\.?\d+)(?:\s?(K|M|s|min)\b)?/.exec(text) ?? []
+  return digits === undefined ? null : Number(digits.replaceAll(',', '')) * (unitScale[unit ?? ''] ?? 1)
+}
+
 export const share = (measure: Measure, annotation: string | null = null, digits = 1): Reading => ({
   ...reading(measure, value => percent(value * 100, digits)),
   ...measure.kind === 'available' && annotation ? { annotation } : {},

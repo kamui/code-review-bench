@@ -642,7 +642,7 @@ describe('recommendation limits', () => {
     const candidate = task('pr', [family('s', 'serious'), family('new', 'unknown', { eligibility: 'pending' })])
     expect(compare(build([candidate], cells(candidate)))).toEqual({ kind: 'none', reasons: ['1 candidate family awaits an eligibility ruling.'] })
     const novel = { id: 'NC-000000000001', taskId: 'pr', recordedAt: '2026-10-01T00:00:00Z', claim: 'A retry repeats the write.', limits: 'No reproduction.', relevance: 'New family.' }
-    expect(compare(build([labelled], cells(labelled), { candidates: [novel] }))).toEqual({ kind: 'none', reasons: ['1 novel candidate awaits an eligibility ruling.'] })
+    expect(compare(build([labelled], cells(labelled), { candidates: [novel] }))).toEqual({ kind: 'none', reasons: ['1 new candidate awaits a ruling.'] })
     const many = task('pr', [family('s', 'serious'), ...Array.from({ length: 13 }, (_, index) => family(`u${index}`))])
     expect(compare(build([many], cells(many)))).toEqual({ kind: 'none', reasons: ['Exhaustive scenario analysis is deferred for 13 unknown impact labels.'] })
     const none = task('pr', [family('m', 'other-material')])

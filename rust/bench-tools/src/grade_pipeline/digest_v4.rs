@@ -257,6 +257,8 @@ impl Pipeline {
             }
         }
         let mut manifest = obj([
+            ("render_version", int(2)),
+            ("opening", field(&self.auth, "opening")?.clone()),
             ("vetoes", Value::Array(reviews)),
             ("entries", Value::Array(entries)),
             ("activity", activity),

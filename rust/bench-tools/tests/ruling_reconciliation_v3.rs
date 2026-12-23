@@ -1092,6 +1092,61 @@ fn the_summary_lists_the_ranked_calls_of_a_round_under_policy_v3() {
     );
 }
 
+#[test]
+fn the_summary_lists_the_blind_calls_a_v4_opening_reserves() {
+    let root = fixture("summary-v4");
+    let policy = delegation::live::POLICY;
+    for path in [policy, "bench/grading/rulings/delegation.v4.md"] {
+        root.write(
+            path,
+            &std::fs::read_to_string(repository().join(path)).unwrap(),
+        );
+    }
+    let names: std::collections::BTreeSet<_> = (2..=count()).map(|n| format!("case-{n}")).collect();
+    let opening = format!("{ROUND}/opening.json");
+    root.edit(&opening, |row| {
+        row.insert("policy".into(), root.pin(policy));
+        row.insert("seed".into(), text("round"));
+        row.insert(
+            "rulings".into(),
+            Value::Array(names.iter().map(|name| text(name)).collect()),
+        );
+    });
+    root.edit(&format!("{CURRENT}/round.json"), |row| {
+        row.insert("opening".into(), root.pin(&opening));
+    });
+    for n in 1..=count() {
+        root.edit(&before_path(n), |row| {
+            row.insert("round_opening".into(), root.pin(&opening));
+        });
+        decided(&root, n, "owner", "first-error");
+    }
+    let summary = root.run(&["ruling", "summary", "--round", "current"]);
+    let mut listed: Vec<&str> = summary
+        .lines()
+        .skip_while(|line| *line != "Blind audit calls:")
+        .skip(1)
+        .take_while(|line| line.starts_with("- "))
+        .collect();
+    assert_eq!(
+        listed.pop(),
+        Some(
+            format!(
+                "- {} (undetermined: value error: ruling was not registered at opening)",
+                before_path(1)
+            )
+            .as_str()
+        )
+    );
+    let mut wanted: Vec<String> = delegation::live::audit_calls("round", &names)
+        .iter()
+        .map(|name| format!("- {CURRENT}/{name}.before.json"))
+        .collect();
+    listed.sort_unstable();
+    wanted.sort_unstable();
+    assert_eq!(listed, wanted, "{summary}");
+}
+
 /// An agent writes a review of a unit the owner decided, settled by agents with another outcome: the review never
 /// stands, so the owner's row stays valid and a row with the agent's outcome is refused, naming the review.
 #[test]

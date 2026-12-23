@@ -185,10 +185,11 @@ export function plotTip(shell: Box, mark: Box, size: { width: number; height: nu
 }
 
 /** Places a tooltip over the mark, or under it when the mark is near the ceiling (the top of the clipping frame, or of the viewport) and there is more room under it, kept inside the shell's width. */
-export function tipPlace(shell: DOMRect, mark: DOMRect, half = 160, headroom = 170, viewport = typeof window === 'undefined' ? Infinity : window.innerHeight, ceiling = shell.top): TipPlace {
+export function tipPlace(shell: DOMRect, mark: DOMRect, half = 160, headroom = 170, viewport = typeof window === 'undefined' ? Infinity : window.innerHeight, ceiling = shell.top, height = 0): TipPlace {
   const center = mark.left + mark.width / 2 - shell.left
   const left = Math.min(Math.max(center, half), Math.max(half, shell.width - half))
   const above = mark.top - Math.max(ceiling, 0)
-  const below = above < headroom && viewport - mark.bottom > above
+  const room = viewport - mark.bottom
+  const below = above < headroom && room > above && (room >= height + 10 || mark.top < height + 10)
   return { left, top: below ? mark.bottom - shell.top : mark.top - shell.top, below }
 }

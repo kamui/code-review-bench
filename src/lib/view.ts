@@ -11,10 +11,16 @@ export type DrawerTab = (typeof drawerTabs)[number]
 export type Section = 'scorecard' | 'review-setups' | 'dimensions' | 'serious-misses'
 export type Inspection = { kind: 'task' | 'configuration'; id: string; attemptId?: string; tab?: DrawerTab }
 
-export function comparisonPair<Row extends { configuration: { id: string } }>(rows: Row[], first?: string, second?: string) {
-  const a = rows.find(row => row.configuration.id === first) ?? rows[0]
-  const b = rows.find(row => row !== a && row.configuration.id === second) ?? rows.find(row => row !== a)
-  return { a, b }
+export type ComparisonSide<Row> = { kind: 'chosen'; id: string; row: Row } | { kind: 'missing'; id: string } | { kind: 'unset'; id?: undefined }
+
+export function comparisonPair<Row extends { configuration: { id: string } }>(rows: Row[], first?: string, second?: string): { a: ComparisonSide<Row>; b: ComparisonSide<Row> } {
+  const side = (id: string | undefined): ComparisonSide<Row> => {
+    if (id === undefined) return { kind: 'unset' }
+    const row = rows.find(item => item.configuration.id === id)
+    return row ? { kind: 'chosen', id, row } : { kind: 'missing', id }
+  }
+  if (first === undefined && second === undefined) return { a: side(rows[0]?.configuration.id), b: side(rows[1]?.configuration.id) }
+  return { a: side(first), b: side(second === first ? undefined : second) }
 }
 
 // A hand-edited or outdated link should fall back to the default view, not fail the page.
@@ -23,12 +29,24 @@ const lenient = <T extends z.ZodType>(schema: T) => schema.optional().catch(unde
 export const explorerSearch = z.object({
   edition: lenient(z.literal('last-push')),
   chart: lenient(z.enum(chartViews)), axis: lenient(z.enum(axes)), band: lenient(z.enum(bands)), average: lenient(z.enum(estimators)),
-  experiments: lenient(z.boolean()), setups: lenient(z.string()), models: lenient(z.string()),
+  setups: lenient(z.string()), models: lenient(z.string()),
   compareA: lenient(z.string()), compareB: lenient(z.string()),
+  q: lenient(z.string()), area: lenient(z.string()), change: lenient(z.string()), technology: lenient(z.string()), concern: lenient(z.string()), problem: lenient(z.string()),
   dimension: lenient(z.enum(scorecardTabs)), inspect: lenient(z.string()), attempt: lenient(z.string()), drawer: lenient(z.enum(drawerTabs)),
 })
 export type ExplorerSearch = z.infer<typeof explorerSearch>
 export const clearedSearch = Object.fromEntries(Object.keys(explorerSearch.shape).map(key => [key, undefined])) as ExplorerSearch
+
+const inspectionKeys = ['inspect', 'attempt', 'drawer'] as const
+const stepKeys = ['chart', 'dimension', 'compareA', 'compareB'] as const
+
+/** What a change means for the Back button: a new view or an opened drawer is a step; a filter or a sort is not. */
+export function historyStep(search: ExplorerSearch, patch: ExplorerSearch): 'push' | 'replace' | 'close' {
+  const changed = (key: keyof ExplorerSearch) => key in patch && patch[key] !== search[key]
+  if (stepKeys.some(changed)) return 'push'
+  if (!search.inspect || !('inspect' in patch)) return patch.inspect ? 'push' : 'replace'
+  return patch.inspect === undefined && Object.keys(patch).every(key => inspectionKeys.some(item => item === key)) ? 'close' : 'replace'
+}
 
 export const unlessDefault = <T>(value: T, fallback: T) => value === fallback ? undefined : value
 

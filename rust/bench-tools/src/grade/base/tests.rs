@@ -233,6 +233,42 @@ fn refuses_changed_restored_cache() {
     refuse_drift("cache", "echo bad > ../clone-cache/dep.js");
 }
 
+#[test]
+fn the_outputs_digest_covers_paths_modes_links_and_contents_in_walk_order() {
+    let scratch = Scratch::new("digest");
+    let clone = scratch.0.join("clone");
+    sh(
+        &scratch.0,
+        "mkdir -p clone/.git clone/deps clone-cache && echo skipped > clone/.git/HEAD \
+         && for n in 10 11 12 13 14 15 16 17 18 19; do echo $n > clone/deps/$n.js; done \
+         && ln -s deps/10.js clone/entry && echo cached > clone-cache/archive",
+    );
+    let mut expected = Vec::new();
+    let mut entry = |path: &str, rest: &[u8]| {
+        let path = scratch.0.join(path);
+        let mode = std::fs::symlink_metadata(&path).unwrap().mode();
+        expected.extend_from_slice(path.as_os_str().as_bytes());
+        expected.push(0);
+        expected.extend_from_slice(&mode.to_be_bytes());
+        expected.extend_from_slice(rest);
+    };
+    entry("clone", b"");
+    entry("clone/deps", b"");
+    for n in 10..20 {
+        entry(
+            &format!("clone/deps/{n}.js"),
+            &sha256::digest(format!("{n}\n").as_bytes()),
+        );
+    }
+    entry("clone/entry", b"deps/10.js\0");
+    entry("clone-cache", b"");
+    entry("clone-cache/archive", &sha256::digest(b"cached\n"));
+    assert_eq!(
+        outputs_sha256(&clone).unwrap(),
+        sha256::hex_digest(&expected)
+    );
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn controller_checks_each_step_and_restarts_cold() {

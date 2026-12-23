@@ -22,7 +22,8 @@ use crate::ruling;
 use crate::schema::Validator;
 use crate::sha256;
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::rc::Rc;
 
 pub mod redacted_evidence;
 
@@ -402,10 +403,14 @@ fn cannot_read(path: &[u8], error: &str) -> Failure {
 
 /// `read_json(path)`: an unreadable file or invalid JSON is an input error.
 pub fn read_json(path: &PyPath) -> R<Value> {
-    pyvalue::load(path).map_err(|raised| match raised {
+    pyvalue::load(path).map_err(|raised| unreadable(path, raised))
+}
+
+fn unreadable(path: &PyPath, raised: Raised) -> Failure {
+    match raised {
         Raised::Os(message) | Raised::Value(message) => cannot_read(path.as_bytes(), &message),
         other => Failure::from(other),
-    })
+    }
 }
 
 /// `file_hash(path)`.
@@ -423,7 +428,11 @@ pub struct Root {
     pub(crate) repo: ruling::Repo,
     validator: std::cell::RefCell<Validator>,
     schemas: std::cell::RefCell<HashMap<&'static str, Value>>,
+    /// The contents and parsed documents `recent_json` read last.
+    recent: std::cell::RefCell<VecDeque<(Vec<u8>, Rc<Value>)>>,
 }
+
+const RECENT_DOCUMENTS: usize = 8;
 
 impl Root {
     pub fn new(root: &[u8]) -> R<Self> {
@@ -433,7 +442,23 @@ impl Root {
             path,
             validator: std::cell::RefCell::default(),
             schemas: std::cell::RefCell::default(),
+            recent: std::cell::RefCell::default(),
         })
+    }
+
+    /// `read_json(path)`, parsed again only when the file's bytes are not among the last few read. Every anchor of a
+    /// review names the same three files.
+    fn recent_json(&self, path: &PyPath) -> R<Rc<Value>> {
+        let bytes = pyvalue::read_bytes(path).map_err(|raised| unreadable(path, raised))?;
+        let mut recent = self.recent.borrow_mut();
+        if let Some((_, document)) = recent.iter().find(|(known, _)| *known == bytes) {
+            return Ok(document.clone());
+        }
+        let document =
+            Rc::new(pyvalue::load_bytes(&bytes).map_err(|raised| unreadable(path, raised))?);
+        recent.push_front((bytes, document.clone()));
+        recent.truncate(RECENT_DOCUMENTS);
+        Ok(document)
     }
 
     /// `local_path(name, root)`: a path strictly inside the repository.
@@ -1468,6 +1493,15 @@ fn text_key(value: &Value, field: &str) -> String {
 
 /// `verify_pins(value, root)`: every `{path, sha256}` object names its bytes, and none is historical grading input.
 pub fn verify_pins(root: &Root, value: &Value) -> R<()> {
+    verify_unseen_pins(root, value, &mut HashSet::new())
+}
+
+/// `verify_pins`, reading a file once for however many of the value's pins name it with the same hash.
+fn verify_unseen_pins<'v>(
+    root: &Root,
+    value: &'v Value,
+    seen: &mut HashSet<(&'v str, &'v str)>,
+) -> R<()> {
     match value {
         Value::Object(object) => {
             if object.len() == 2 && object.get("path").is_some() && object.get("sha256").is_some() {
@@ -1493,16 +1527,22 @@ pub fn verify_pins(root: &Root, value: &Value) -> R<()> {
                         path.py_str()
                     ),
                 )?;
-                root.resolve_pin(value)?;
+                let pin = path
+                    .as_str()
+                    .zip(object.get("sha256").and_then(Value::as_str));
+                if pin.is_none_or(|pin| !seen.contains(&pin)) {
+                    root.resolve_pin(value)?;
+                    seen.extend(pin);
+                }
             } else {
                 for (_, child) in object.iter() {
-                    verify_pins(root, child)?;
+                    verify_unseen_pins(root, child, seen)?;
                 }
             }
         }
         Value::Array(values) => {
             for child in values {
-                verify_pins(root, child)?;
+                verify_unseen_pins(root, child, seen)?;
             }
         }
         _ => {}
@@ -1550,7 +1590,7 @@ pub fn source_item(root: &Root, link: &Value, target: &Value) -> R<(Value, Value
         false
     };
     require(exact, "claim link is not an exact source item")?;
-    let record = read_json(&parent_of(&path).join(b"attempt.json"))?;
+    let record = root.recent_json(&parent_of(&path).join(b"attempt.json"))?;
     let identity = (item(&record, "run_id")?, item(&record, "attempt_id")?);
     require(
         eq(identity.0, &s(parts[2])) && eq(identity.1, &s(parts[4])),
@@ -1560,7 +1600,7 @@ pub fn source_item(root: &Root, link: &Value, target: &Value) -> R<(Value, Value
         eq(item(item(&record, "cell")?, "target")?, target),
         "claim source belongs to another target",
     )?;
-    let manifest = read_json(
+    let manifest = root.recent_json(
         &root
             .path
             .join(b"bench/runs")
@@ -1581,7 +1621,7 @@ pub fn source_item(root: &Root, link: &Value, target: &Value) -> R<(Value, Value
         *item_text == spelled,
         "claim source item id is not canonical",
     )?;
-    let document = read_json(&path)?;
+    let document = root.recent_json(&path)?;
     let items = item(&document, "items")?;
     let count = length(items)?;
     let below = negative
@@ -2260,13 +2300,12 @@ pub fn validate_documents(
             ),
         )?;
     }
-    for candidate in unique(
+    let candidates = unique(
         item(documents.get("candidate"), "candidates")?,
         "id",
         "current candidates",
-    )?
-    .values()
-    {
+    )?;
+    for candidate in candidates.values() {
         let target = item(candidate, "target")?;
         let candidate_id = item(candidate, "id")?.py_str();
         let applies = tasks.contains(target)?
@@ -2395,7 +2434,15 @@ pub fn validate_documents(
         )?;
     }
     if grades {
-        validate_grades(root, documents, selected, &references, &claims)?;
+        validate_grades(
+            root,
+            documents,
+            selected,
+            &references,
+            &claims,
+            &decisions,
+            &candidates,
+        )?;
     }
     Ok(())
 }
@@ -2708,6 +2755,8 @@ fn validate_grades(
     selected: &Value,
     references: &Dict,
     canonical_claims: &Dict,
+    decisions: &Dict,
+    candidates: &Dict,
 ) -> R<()> {
     let mut batches: Vec<(Value, Value)> = Vec::new();
     for batch in each(item(selected, "batches")?)?.iter() {
@@ -2867,6 +2916,8 @@ fn validate_grades(
                     reference,
                     documents,
                     canonical_claims,
+                    decisions,
+                    candidates,
                     &equivalent_items,
                     is(marked, pre_existing::CONTRACT),
                     conditional_safety,
@@ -3435,6 +3486,8 @@ fn validate_review_v2(
     reference: &Value,
     documents: &Documents,
     canonical_claims: &Dict,
+    decisions: &Dict,
+    candidates: &Dict,
     equivalent_items: &[((Value, Value), Value)],
     v3: bool,
     conditional_safety: bool,
@@ -3457,20 +3510,6 @@ fn validate_review_v2(
     let claims = unique(item(review, "claims")?, "id", &place)?;
     let mut verdicts = Dict::default();
     let mut groups: Vec<(Value, Value)> = Vec::new();
-    let decisions = {
-        let mut decisions = Dict::default();
-        for decision in each(item(documents.get("adjudication"), "decisions")?)?.iter() {
-            decisions.insert(item(decision, "id")?.clone(), decision.clone())?;
-        }
-        decisions
-    };
-    let candidates = {
-        let mut candidates = Dict::default();
-        for candidate in each(item(documents.get("candidate"), "candidates")?)?.iter() {
-            candidates.insert(item(candidate, "id")?.clone(), candidate.clone())?;
-        }
-        candidates
-    };
     let empty = Value::Array(Vec::new());
     for claim in claims.values() {
         let mut claim_fields: Vec<&str> = V2_CLAIM.to_vec();
@@ -4288,9 +4327,14 @@ pub fn coverage_status(selected: &Value, documents: &Documents) -> R<Value> {
 /// reports `stale` rather than refusing the record.
 pub fn fingerprints(root: &Root, current: &[u8]) -> R<Value> {
     let (selected, documents) = load_current(root, current, false)?;
+    fingerprint_rows(root, &selected, &documents)
+}
+
+/// The `fingerprints` rows of a record already loaded.
+pub fn fingerprint_rows(root: &Root, selected: &Value, documents: &Documents) -> R<Value> {
     let mut rows = Vec::new();
-    for batch in each(item(&selected, "batches")?)?.iter() {
-        let (fingerprint, state) = batch_state(root, batch, &selected, &documents)?;
+    for batch in each(item(selected, "batches")?)?.iter() {
+        let (fingerprint, state) = batch_state(root, batch, selected, documents)?;
         let mut row = batch.as_object().cloned().unwrap_or_default();
         row.insert("input_fingerprint".into(), s(&fingerprint));
         row.insert("state".into(), s(state));

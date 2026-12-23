@@ -368,14 +368,22 @@ pub fn read_bytes(path: &PyPath) -> Py<Vec<u8>> {
 
 /// `Path.read_text(encoding="utf-8")`, with universal newlines.
 pub fn read_text(path: &PyPath) -> Py<String> {
-    let bytes = read_bytes(path)?;
-    let text = pytext::decode_utf8(&bytes).map_err(Raised::Value)?;
+    decoded(&read_bytes(path)?)
+}
+
+fn decoded(bytes: &[u8]) -> Py<String> {
+    let text = pytext::decode_utf8(bytes).map_err(Raised::Value)?;
     Ok(pytext::universal_newlines(&text))
 }
 
 /// `json.loads(Path(path).read_text(encoding="utf-8"))`.
 pub fn load(path: &PyPath) -> Py<Value> {
-    loads(&read_text(path)?)
+    load_bytes(&read_bytes(path)?)
+}
+
+/// `load` of a file whose contents are `bytes`.
+pub fn load_bytes(bytes: &[u8]) -> Py<Value> {
+    loads(&decoded(bytes)?)
 }
 
 pub fn loads(text: &str) -> Py<Value> {
