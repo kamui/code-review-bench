@@ -17,7 +17,7 @@ import { Chart, Mark, seriesColor, SeriesGrouping, setupParts } from './Chart'
 import { EvidenceDrawer } from './EvidenceDrawer'
 import { MethodologyViews } from './MethodologyViews'
 import { Overview, type OverviewHandle } from './Overview'
-import { costNote, costText, Disclosure, glossary, Notes, notesFor, PeerNote, Tag, Value } from './Reading'
+import { costNote, costText, Disclosure, glossary, Notes, notesFor, PeerNote, StickyTable, Tag, Value } from './Reading'
 import { VendorMark } from './VendorMark'
 
 export type Page = 'scorecard' | 'tasks' | 'methodology'
@@ -331,7 +331,7 @@ export function Dashboard({ dataset: recorded, page, search, onSearch, now = new
             axis={setupAxis} grouping={grouping} view="setups" onSelect={id => inspect('review-setups')({ kind: 'configuration', id })} />
         </details>
         <Text className="subsection-lede">All {tableRows.length} setups{hasExperiments && ', including experiments,'} on the chart’s {shared.length} shared PRs. Initial sort by {lowerFirst(foundLabels[band])}, problems weighted equally. Select a heading to sort.</Text>
-        <div className="table-frame"><Table.ScrollContainer minWidth={1050}><Table verticalSpacing={6} horizontalSpacing="xs" className="leaderboard-table" aria-label="All review setup results">
+        <StickyTable className="table-frame"><Table.ScrollContainer minWidth={1050}><Table verticalSpacing={6} horizontalSpacing="xs" className="leaderboard-table" aria-label="All review setup results">
           <Table.Thead><Table.Tr>{resultsColumns.map(column => <Table.Th key={column.key} data-numeric={column.key !== 'setup' || undefined} aria-sort={sort.column === column.key ? sort.direction : 'none'}>
             <button className="text-button sort-heading" onClick={() => setSort(current => ({ column: column.key, direction: current.column === column.key && current.direction === 'ascending' ? 'descending' : 'ascending' }))}>
               <span className="th-title">{column.label}{column.sub && <span className="th-sub">{column.sub}</span>}</span>{sort.column === column.key ? sort.direction === 'ascending' ? <ArrowUp size={13} aria-hidden="true" /> : <ArrowDown size={13} aria-hidden="true" /> : <ArrowUpDown size={13} aria-hidden="true" />}
@@ -346,7 +346,7 @@ export function Dashboard({ dataset: recorded, page, search, onSearch, now = new
             <Table.Td data-numeric>{row.tasks}/{shared.length}</Table.Td>
             <Table.Td><ActionIcon aria-label={`Inspect ${row.configuration.short}`} variant="subtle" color="gray" onClick={() => inspect('review-setups')({ kind: 'configuration', id: row.configuration.id })}><ChevronRight size={18} /></ActionIcon></Table.Td>
           </Table.Tr>)}</Table.Tbody>
-        </Table></Table.ScrollContainer></div>
+        </Table></Table.ScrollContainer></StickyTable>
         <Notes notes={tableNotes} />
         {!shared.length && <Text ta="center" c="dimmed" py="xl">No PR is shared by the selected standard setups with these filters.</Text>}
         <Text size="xs" c="dimmed" mt="sm" className="footnote">Cost and output tokens add every attempt, retries included, and divide by scheduled trials. ≥ marks a lower bound where usage was only partly recorded; hover it for the count. {costNote(tableShown)} Output includes reasoning and subagents. Refuted claims and proposed fixes never change detection.</Text>

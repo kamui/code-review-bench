@@ -1,4 +1,5 @@
 import { Table, Text, Tooltip, VisuallyHidden } from '@mantine/core'
+import { useEffect, useRef, useState } from 'react'
 import type { CSSProperties, ReactNode } from 'react'
 import { ChevronRight } from 'lucide-react'
 import ReactMarkdown from 'react-markdown'
@@ -170,6 +171,21 @@ export const firstLine = (text: string) => text.trim().split('\n')[0]!.replace(/
 
 export const humanize = (slug: string) => slug.replace(/-/g, ' ').replace(/^./, letter => letter.toUpperCase())
 
+/** A header can stick to the page only when its table needs no sideways scroll box. */
+export function StickyTable({ children, className }: { children: ReactNode; className?: string }) {
+  const ref = useRef<HTMLDivElement>(null)
+  const [fits, setFits] = useState(false)
+  useEffect(() => {
+    const frame = ref.current, table = frame?.querySelector('table')
+    if (!frame || !table) return
+    const observer = new ResizeObserver(() => setFits(frame.clientWidth > 0 && table.offsetWidth <= frame.clientWidth))
+    observer.observe(frame)
+    observer.observe(table)
+    return () => observer.disconnect()
+  }, [])
+  return <div ref={ref} className={className} data-fits={fits || undefined}>{children}</div>
+}
+
 export function DataTable<Row>({ label, rows, columns, rowKey, minWidth, empty = 'No selected setup.', foldShared = true, tint }: {
   label: string; rows: Row[]; columns: Column<Row>[]; rowKey: (row: Row) => string; minWidth: number; empty?: string; foldShared?: boolean; tint?: (row: Row) => string
 }) {
@@ -189,7 +205,7 @@ export function DataTable<Row>({ label, rows, columns, rowKey, minWidth, empty =
     {shared.length > 0 && <p className="shared-values"><span className="shared-title">Same for every setup</span>
       {shared.map(({ item, cell }) => <span key={item.label} className="shared-value"><span>{item.label}</span><b><Value cell={cell} notes={notes} /></b></span>)}</p>}
     {shown.length > 3 && <p className="scroll-hint" aria-hidden="true">Swipe sideways for all {shown.length} columns</p>}
-    <Table.ScrollContainer minWidth={Math.min(minWidth, 180 + shown.length * 84)} className="data-scroll"
+    <StickyTable><Table.ScrollContainer minWidth={Math.min(minWidth, 180 + shown.length * 84)} className="data-scroll"
       scrollAreaProps={{ viewportProps: { tabIndex: 0, role: 'region', 'aria-label': `${label}, scroll for more columns` } }}>
       <Table aria-label={label} className={shown.length <= 4 ? 'data-table dim-table few-columns' : 'data-table dim-table'}>
       <Table.Thead>{grouped ? <>
@@ -204,7 +220,7 @@ export function DataTable<Row>({ label, rows, columns, rowKey, minWidth, empty =
           : <Table.Td key={item.label} data-label={item.label} data-numeric={numeric[position] || undefined}><Value cell={cell} notes={notes} />
             {position === barred && typeof cell !== 'string' && cell.fraction !== undefined && <span className="cell-bar" aria-hidden="true"><span style={{ width: `${cell.fraction * 100}%` }} /></span>}</Table.Td>
       })}</Table.Tr>)}</Table.Tbody>
-    </Table></Table.ScrollContainer>
+    </Table></Table.ScrollContainer></StickyTable>
     <Notes notes={notes} />
   </>
 }
