@@ -68,12 +68,12 @@ describe('scorecard page on the fixture', () => {
     expect(text(comparison)).toContain('Detection gap')
   })
 
-  test('a comparison states its basis when supported and says no verdict yet when evidence is missing', () => {
+  test('a comparison states its basis, stays provisional on one PR, and says no verdict yet when evidence is missing', () => {
     const subject = task('pr', [family('s', 'serious')])
     const verdict = (recoveries: Parameters<typeof review>[1]) => text(markup(build([subject], {
       a: [[subject, [review(subject, ['s'])]]], b: [[subject, [review(subject, recoveries)]]],
     }), 'scorecard', { dimension: 'comparison' }).split('compare-verdict')[1] ?? '')
-    expect(verdict([])).toContain('Serious problems: supported, prefers a, from 1 serious problem on 1 shared PR')
+    expect(verdict([])).toContain('Serious problems: provisional, prefers a, from 1 serious problem on 1 shared PR. Every serious problem compared is on one PR.')
     const pending = build([subject], { a: [[subject, [{ attempts: [], pending: true }]]], b: [[subject, [review(subject, ['s'])]]] })
     const held = text(markup(pending, 'scorecard', { dimension: 'comparison' }))
     expect(held).toContain('no verdict yet')
