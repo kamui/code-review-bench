@@ -209,7 +209,9 @@ export function Chart({ chosen = [], onPick, onCompare, highlight = null, publis
   </span>
   const letters = new Map(chosen.map((setup, index) => [setup.id, index ? 'B' : 'A']))
   const canCompare = onCompare && summaries.length > 1
-  const nextPick = chosen.length === 0 ? 'Pick A' : 'Pick B'
+  const nextPick = ['Pick A', 'Pick B', 'Swap B'][chosen.length]!
+  // With A and B both set, the next pick takes B's place and A stays.
+  const addPick = (id: string) => onPick?.([...chosen.slice(0, 1).map(setup => setup.id), id])
   const removePick = (id: string) => onPick?.(chosen.filter(setup => setup.id !== id).map(setup => setup.id))
   const compareLabel = ['Compare setups', 'Find setup B', 'Compare A/B'][chosen.length]
   const CompareIcon = chosen.length === 1 ? Search : ArrowLeftRight
@@ -363,11 +365,10 @@ export function Chart({ chosen = [], onPick, onCompare, highlight = null, publis
             const choice = letters.get(setup.id)
             return <div className="key-entry" key={setup.id}>
               {costKey && onPick && canCompare && <button type="button" className="pick-setup" aria-pressed={!!choice}
-                disabled={!choice && chosen.length === 2}
-                aria-label={`${choice ? 'Remove ' + choice : nextPick} · ${setupLabel(setup)}`} title={choice ? 'Remove from comparison' : 'Add to comparison'}
+                aria-label={`${choice ? 'Remove ' + choice : nextPick} · ${setupLabel(setup)}`} title={choice ? 'Remove from comparison' : chosen.length === 2 ? 'Use as setup B instead' : 'Add to comparison'}
                 onClick={event => {
                   if (choice) removePick(setup.id)
-                  else onPick([...chosen.map(item => item.id), setup.id])
+                  else addPick(setup.id)
                   // The comparison tray opens over the bottom of a phone screen.
                   const row = event.currentTarget
                   if (phoneKey) requestAnimationFrame(() => row.scrollIntoView({ block: 'nearest' }))
@@ -397,7 +398,7 @@ export function Chart({ chosen = [], onPick, onCompare, highlight = null, publis
         : <div className="twin">{panels.map((panel, index) => <div className="scatter-panel" key={panel.on} data-highlight={panel.on === 'cost' && highlight || undefined}>
           {index === 1 && comparison}
           <div className="chart-comparison">
-            <Scatter pick={onPick && canCompare && chosen.length < 2 ? { label: nextPick, add: id => onPick([...chosen.map(setup => setup.id), id]) } : undefined} emphasis={panel.on === 'cost' && highlight ? { kind: highlight, ids: costLabels } : undefined} letters={highlight ? undefined : letters} paired={paired} grouping={grouping} points={panel.points} dimensions={`${lowerFirst(measure)} against ${lowerFirst(axisLabels[panel.on])}`}
+            <Scatter pick={onPick && canCompare ? { label: nextPick, add: addPick } : undefined} emphasis={panel.on === 'cost' && highlight ? { kind: highlight, ids: costLabels } : undefined} letters={highlight ? undefined : letters} paired={paired} grouping={grouping} points={panel.points} dimensions={`${lowerFirst(measure)} against ${lowerFirst(axisLabels[panel.on])}`}
               onClearGroup={pinned && !(highlight && panel.on === 'cost') ? () => setPinnedGroup(null) : undefined}
               found={measure} axis={panel.on} scale={panel.scale} spotlight={panel.on === 'cost' && highlight ? null : pinned ?? previewGroup} marked={hovered?.id ?? linked?.id ?? null} labelIds={panel.on === 'cost' ? costLabels : topIds} onSelect={pinAndSelect} interactions={interactions} height={height} />
             {panel.on === 'cost' && highlight && emphasized.length > 0
@@ -610,6 +611,14 @@ function Scatter({ emphasis, pick, letters, paired, onClearGroup, grouping, poin
   const { ref, width } = useElementSize()
   const corner = useId()
   const [choices, setChoices] = useState<Plotted[]>([])
+  const svg = useRef<SVGSVGElement>(null)
+  const [previewSide, setPreviewSide] = useState<'flex-start' | 'flex-end'>()
+  // A tapped dot stays in view: its preview opens in the other half of the screen.
+  const openChoices = (next: Plotted[]) => {
+    const only = next.length === 1 ? next[0] : undefined
+    setPreviewSide(only && svg.current ? svg.current.getBoundingClientRect().top + py(only.y) > window.innerHeight / 2 ? 'flex-start' : 'flex-end' : undefined)
+    setChoices(next)
+  }
   const zeros = points.filter(point => point.x === 0).length
   const zeroBand = scale.kind === 'sqrt' && zeros > 2 ? Math.min(80, Math.max(60, width * .16)) : 0
   const labelSize = width >= 760 ? 14 : 13
@@ -637,7 +646,8 @@ function Scatter({ emphasis, pick, letters, paired, onClearGroup, grouping, poin
   }
   const sx = (point: Plotted) => zeroPositions.get(point) ?? px(point.x)
   const previewed = choices.length === 1 ? choices[0]?.summary.configuration.id : undefined
-  const markedPoint = points.find(point => point.summary.configuration.id === (previewed ?? marked))
+  const markedId = previewed ?? marked
+  const markedPoint = points.find(point => point.summary.configuration.id === markedId)
   const active = selected ? groupOf(selected) : markedPoint ? groupOf(markedPoint) : null
   // Methods run on unrelated models, so a resting line would draw a trend that nothing tested.
   const isolate = scale.kind === 'sqrt' || grouping === 'method'
@@ -704,12 +714,12 @@ function Scatter({ emphasis, pick, letters, paired, onClearGroup, grouping, poin
     placed.push(...placeLabels([request(point)], marks, fallback, distances, placed))
   }
   const markedRequest = markedPoint && request(markedPoint)
-  const lifted = markedPoint && markedRequest && width && !spotlight && !placed.some(label => label.id === marked)
+  const lifted = markedPoint && markedRequest && width && !spotlight && !placed.some(label => label.id === markedId)
     ? placeLabels([markedRequest], marks, bounds, distances)[0] : undefined
-  const labels = lifted ? [lifted, ...placed.filter(label => label.id !== marked && !overlaps(label.box, lifted.box))] : placed
+  const labels = lifted ? [lifted, ...placed.filter(label => label.id !== markedId && !overlaps(label.box, lifted.box))] : placed
   const xTicks = width ? spacedTicks(ticks(scale), px, tick => textWidth(tickLabel(axis, tick), labelSize)) : []
   return <div ref={ref} className="tradeoff" data-group={grouping}>
-    {width > 0 && <svg width={width} height={height} role="group" aria-label={`Plot of ${dimensions}. Lines connect tested setups for each ${grouping}${isolate ? ' on highlight' : ''}.`}>
+    {width > 0 && <svg ref={svg} width={width} height={height} role="group" aria-label={`Plot of ${dimensions}. Lines connect tested setups for each ${grouping}${isolate ? ' on highlight' : ''}.`}>
       <defs><linearGradient id={corner} x1="0" y1="0" x2="1" y2="1">
         <stop offset="0" stopColor="var(--brand-accent)" stopOpacity="0.09" /><stop offset="0.45" stopColor="var(--brand-accent)" stopOpacity="0" />
       </linearGradient></defs>
@@ -734,7 +744,7 @@ function Scatter({ emphasis, pick, letters, paired, onClearGroup, grouping, poin
       {emphasis?.kind === 'frontier' && ordered.filter(point => emphasis.ids.has(point.summary.configuration.id) && point !== markedPoint).map(point =>
         <circle key={point.summary.configuration.id} cx={sx(point)} cy={py(point.y)} r={8} className="mark-ring frontier-ring" data-bounded={point.bounded || undefined} />)}
       {markedPoint && <circle cx={sx(markedPoint)} cy={py(markedPoint.y)} r={9} className="mark-ring" style={{ stroke: color(markedPoint) }} />}
-      <ChartPoints emphasized={emphasis?.ids} letters={letters} onClearGroup={selected ? onClearGroup : undefined} found={found} onOverlap={setChoices} color={color} points={ordered} axis={axis} x={sx} y={py} muted={outside} onSelect={onSelect} interactions={interactions} />
+      <ChartPoints emphasized={emphasis?.ids} letters={letters} onClearGroup={selected ? onClearGroup : undefined} found={found} onOverlap={openChoices} color={color} points={ordered} axis={axis} x={sx} y={py} muted={outside} onSelect={onSelect} interactions={interactions} />
       {labels.map(label => {
         const point = points.find(item => item.summary.configuration.id === label.id)
         if (!point) return null
@@ -742,11 +752,12 @@ function Scatter({ emphasis, pick, letters, paired, onClearGroup, grouping, poin
         const combined = cluster && cluster.length > 1
         return <text key={`label-${label.id}`} x={label.x} y={label.y} textAnchor={label.anchor} dominantBaseline="middle"
           aria-hidden="true" fontSize={labelSize} onMouseEnter={event => { if (!combined) interactions.hover(label.id, event.currentTarget) }} onMouseLeave={interactions.unhover}
-          onClick={() => { interactions.unhover(); if (combined) setChoices(cluster); else onSelect(label.id) }}
-          data-emphasized={emphasis?.ids.has(label.id) || undefined} className={label.id === marked ? 'point-label marked' : marked && !spotlight ? 'point-label dimmed' : 'point-label'} style={{ fill: `color-mix(in srgb, ${color(point)} 45%, var(--ink))` }}>{labelText(point)}{minimumLabel(point) && <tspan fontSize="12" fill="var(--muted)"> Min</tspan>}</text>
+          onClick={() => { interactions.unhover(); if (combined) openChoices(cluster); else onSelect(label.id) }}
+          data-emphasized={emphasis?.ids.has(label.id) || undefined} className={label.id === markedId ? 'point-label marked' : markedId && !spotlight ? 'point-label dimmed' : 'point-label'} style={{ fill: `color-mix(in srgb, ${color(point)} 45%, var(--ink))` }}>{labelText(point)}{minimumLabel(point) && <tspan fontSize="12" fill="var(--muted)"> Min</tspan>}</text>
       })}
     </svg>}
     {choices.length > 0 && <Modal opened onClose={() => setChoices([])} attributes={{ header: { role: 'presentation' } }} centered size="sm" title={choices.length > 1 || !choices[0] ? 'Choose a setup' : setupLabel(choices[0].summary.configuration)} overlayProps={{ backgroundOpacity: choices.length > 1 ? .6 : .3 }}
+      styles={previewSide ? { inner: { alignItems: previewSide } } : undefined}
       classNames={{ title: 'nearby-title', content: 'nearby-setups' }} closeButtonProps={{ 'aria-label': 'Close setup choices' }}>
       {choices.map(point => {
         const { configuration } = point.summary

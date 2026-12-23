@@ -1,11 +1,11 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import type { ReactNode } from 'react'
 import { ActionIcon, Alert, Anchor, Badge, Button, Checkbox, Container, Group, Loader, Paper, Popover,
-  SegmentedControl, Select, Stack, Switch, Table, Tabs, Text, TextInput, Title, Tooltip, VisuallyHidden, useComputedColorScheme, useMantineColorScheme } from '@mantine/core'
+  SegmentedControl, Select, Stack, Switch, Table, Tabs, Text, TextInput, Title, Tooltip, VisuallyHidden } from '@mantine/core'
 import { useClickOutside, useMediaQuery } from '@mantine/hooks'
 import { Link, Navigate, useLocation, useMatch, useNavigate, useRouter, useSearch } from '@tanstack/react-router'
-import { ArrowDown, ArrowDownToLine, ArrowUp, ArrowUpDown, ArrowUpRight, Check, ChevronDown, ChevronRight, CircleDashed, CodeXml, Cpu, Database,
-  EyeOff, FileCheck2, Grid3x3, Hourglass, LayoutGrid, Moon, RotateCcw, Scale, Search, ShieldCheck, SlidersHorizontal, Sun, X } from 'lucide-react'
+import { ArrowDown, ArrowDownToLine, ArrowUp, ArrowUpDown, ArrowUpRight, Check, ChevronDown, ChevronRight, CircleDashed, Cpu, Database,
+  EyeOff, FileCheck2, Grid3x3, Hourglass, LayoutGrid, RotateCcw, Scale, Search, ShieldCheck, SlidersHorizontal, X } from 'lucide-react'
 import { datasetUrl, fetchDataset, impactBands, skillReleaseLabel } from '../lib/data'
 import type { Configuration, Dataset, Task } from '../lib/data'
 import { bandLabels, compact, conditionDifferences, datasetStatus, estimatorLabels, foundLabels, heroCounts, lowerBound, lowerFirst, measured, percent, reading, reasonCounts, share, summarize, upperFirst } from '../lib/metrics'
@@ -18,13 +18,13 @@ import { EvidenceDrawer } from './EvidenceDrawer'
 import { MethodologyViews } from './MethodologyViews'
 import { Overview, type OverviewHandle } from './Overview'
 import { costNote, costText, Disclosure, glossary, Notes, notesFor, PeerNote, StickyTable, Tag, Value } from './Reading'
+import { SiteHeader, type Page } from './SiteHeader'
 import { VendorMark } from './VendorMark'
 
 declare module '@tanstack/history' {
   interface HistoryState { openedHere?: boolean }
 }
 
-export type Page = 'scorecard' | 'tasks' | 'methodology'
 type LoadState = { kind: 'loading' } | { kind: 'failed'; message: string } | { kind: 'ready'; dataset: Dataset }
 const axisChoices: { label: string; value: Axis }[] = [{ label: 'Cost', value: 'cost' }, { label: 'Refuted or unproven', value: 'doubt' },
   { label: 'Refuted claims per review', value: 'refuted' }, { label: 'Tokens', value: 'tokens' }, { label: 'Time', value: 'time' }]
@@ -74,11 +74,11 @@ function EditionExplorer({ search }: { search: ExplorerSearch }) {
       .catch((error: unknown) => { if (!cancelled) setState({ kind: 'failed', message: error instanceof Error ? error.message : 'Unable to load benchmark data' }) })
     return () => { cancelled = true }
   }, [reload, search.edition])
-  const loading = <div className="loading"><Loader /><Text>Loading benchmark evidence…</Text></div>
+  const loading = <><SiteHeader page={page} edition={search.edition} /><main className="loading"><Loader /><Text role="status">Loading benchmark evidence…</Text></main></>
   if (page === 'scorecard' && (hash === 'tasks' || hash === 'methodology')) return <><Navigate to={`/${hash}`} replace />{loading}</>
   if (state.kind === 'loading') return loading
-  if (state.kind === 'failed') return <Container size="sm" py={100}><Alert color="red" title="Benchmark unavailable">{state.message}</Alert>
-    <Group mt="md"><Button onClick={() => setReload(value => value + 1)}>Retry</Button>{search.edition && <Link to="/" search={clearedSearch}>Main edition</Link>}</Group></Container>
+  if (state.kind === 'failed') return <><SiteHeader page={page} edition={search.edition} /><Container size="sm" py={100} component="main"><Alert color="red" title="Benchmark unavailable">{state.message}</Alert>
+    <Group mt="md"><Button onClick={() => setReload(value => value + 1)}>Retry</Button>{search.edition && <Link to="/" search={clearedSearch}>Main edition</Link>}</Group></Container></>
   return <Dashboard dataset={state.dataset} page={page} search={search} onSearch={onSearch} />
 }
 
@@ -140,8 +140,6 @@ export function Dashboard({ dataset: recorded, page, search, onSearch, now = new
   const inspection = inspectionOf(search, dataset)
   const inspect = (section?: Section) => (next: Inspection | null, within = section) => onSearch(inspectionParams(next), within)
   const [sort, setSort] = useState<{ column: ResultsColumn; direction: 'ascending' | 'descending' }>({ column: 'equalProblem', direction: 'descending' })
-  const { toggleColorScheme } = useMantineColorScheme()
-  const colorScheme = useComputedColorScheme('light')
   const experimentOnly = modelChoices.filter(model => !configurations.some(item => item.models.includes(model.value)))
   const editions = configurations.filter((item, index) => configurations.findIndex(other => other.method === item.method && other.reviewEdition === item.reviewEdition) === index)
   const activeIds = selected.filter(id => configurations.some(item => item.id === id && item.models.some(model => selectedModels.includes(model))))
@@ -233,19 +231,7 @@ export function Dashboard({ dataset: recorded, page, search, onSearch, now = new
   const excluded = grouping === 'model' ? experimentOnly.map(model => model.label)
     : [...new Set(dataset.configurations.filter(item => item.experimental && !configurations.some(other => other.method === item.method)).map(methodName))]
   return <SeriesGrouping.Provider value={grouping}>
-    <header className="site-header"><Container size="xl" className="nav-inner">
-      <Link className="brand" to="/" search={{ ...clearedSearch, edition: search.edition }} hash={undefined} aria-label="codereviewbench home"><span className="brand-mark"><CodeXml size={22} strokeWidth={2} /></span><span>code<span className="brand-review">review</span>bench<span className="brand-dot">.</span></span></Link>
-      <div className="header-links">
-        <nav className="top-nav" aria-label="Main navigation"><Link className="section-link" data-current={page === 'scorecard' || undefined} to="/" hash="scorecard" resetScroll={false} activeOptions={{ includeHash: true }}>Scorecard</Link><Link to="/tasks">Tasks</Link><Link to="/methodology">Methodology</Link></nav>
-        <a className="github-link" href="https://github.com/kamui/code-review-bench" target="_blank" rel="noreferrer" aria-label="GitHub repository">
-          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-            <path d="M15 22v-4a4.8 4.8 0 0 0-1-3.5c3 0 6-2 6-5.5.08-1.25-.27-2.48-1-3.5.28-1.15.28-2.35 0-3.5 0 0-1 0-3 1.5-2.64-.5-5.36-.5-8 0C6 2 5 2 5 2c-.3 1.15-.3 2.35 0 3.5A5.403 5.403 0 0 0 4 9c0 3.5 3 5.5 6 5.5-.39.49-.68 1.05-.85 1.65-.17.6-.22 1.23-.15 1.85v4" />
-            <path d="M9 18c-4.51 2-5-2-7-2" />
-          </svg><span className="github-label">GitHub</span>
-        </a>
-        <ActionIcon aria-label="Toggle color scheme" variant="subtle" color="gray" onClick={() => toggleColorScheme()}>{colorScheme === 'dark' ? <Sun size={19} /> : <Moon size={19} />}</ActionIcon>
-      </div>
-    </Container></header>
+    <SiteHeader page={page} edition={search.edition} />
     <Container size="xl" component="main" className="main-content">
       {search.inspect && !inspection && <p className="inline-notice" role="status">This link’s review evidence isn’t in these results. <button type="button" className="text-button" onClick={() => inspect()(null)}>Dismiss</button></p>}
       {lastPush && <p className="edition-cutoff">These reviews used the information available at the last push. The same PRs had different context in the main benchmark, so we report these results separately. <Link to="/" search={clearedSearch}>Back to the main scorecard</Link></p>}
@@ -416,7 +402,7 @@ export function Dashboard({ dataset: recorded, page, search, onSearch, now = new
       </section>}
 
       {page === 'methodology' && <section id="methodology" className="methodology-section"><div className="page-head"><Title order={1} className="page-title">How the benchmark is run and judged</Title><Text className="section-lede" maw={620}>How the pull requests were chosen, what each reviewer is shown, who decides what counts as a real problem, and where the method is weak.</Text></div>
-        <div className="methodology-body"><nav className="methodology-toc" aria-label="On this page"><p>On this page</p><a href="#pull-requests">{hero.tasks} pull requests, picked by hand</a><a href="#reviewer-view">What a reviewer is shown</a><a href="#answer-key">The answer key</a><a href="#rulings">Who decides what counts</a><a href="#grading">Grading</a><a href="#scorecard-reports">What the scorecard reports</a><a href="#limits">Known limits</a><a href="#terms">Terms used on the scorecard</a></nav>
+        <div className="methodology-body"><OnThisPage sections={[['pull-requests', `${hero.tasks} pull requests, picked by hand`], ['reviewer-view', 'What a reviewer is shown'], ['answer-key', 'The answer key'], ['rulings', 'Who decides what counts'], ['grading', 'Grading'], ['scorecard-reports', 'What the scorecard reports'], ['limits', 'Known limits'], ['terms', 'Terms used on the scorecard']]} />
         <div className="methodology-grid">
           <article className="principle" id="pull-requests"><span className="principle-icon" aria-hidden="true"><Database size={17} strokeWidth={2} /></span><h2>{hero.tasks} pull requests, picked by hand</h2><p>This edition uses {hero.tasks} pull requests from public open-source projects. They were picked by hand and are not a random sample.</p>
             {lastPush ? <><p>The same pull requests appear in the main edition. Their code changes match, but the information available at the last push differs. We grade the two sets of reviews separately.</p>
@@ -517,3 +503,23 @@ export function CoverageMatrix({ tasks }: { tasks: Task[] }) {
 
 const TaskShape = ({ task }: { task: Task }) => task.shape === 'pending evaluation'
   ? <span className="row-tag task-shape">Pending evaluation</span> : <Text size="xs" c="dimmed" mt={4} maw={340}>{upperFirst(task.shape)}</Text>
+
+function OnThisPage({ sections }: { sections: [id: string, label: string][] }) {
+  const [current, setCurrent] = useState<string>()
+  const ids = sections.map(([id]) => id).join(' ')
+  useEffect(() => {
+    let frame = 0
+    const update = () => {
+      frame = 0
+      const passed = ids.split(' ').filter(id => (document.getElementById(id)?.getBoundingClientRect().top ?? Infinity) < window.innerHeight / 3)
+      setCurrent(passed.at(-1))
+    }
+    const schedule = () => { frame ||= requestAnimationFrame(update) }
+    update()
+    window.addEventListener('scroll', schedule, { passive: true })
+    window.addEventListener('resize', schedule)
+    return () => { cancelAnimationFrame(frame); window.removeEventListener('scroll', schedule); window.removeEventListener('resize', schedule) }
+  }, [ids])
+  return <nav className="methodology-toc" aria-label="On this page"><p>On this page</p>
+    {sections.map(([id, label]) => <a key={id} href={`#${id}`} aria-current={current === id ? 'location' : undefined}>{label}</a>)}</nav>
+}

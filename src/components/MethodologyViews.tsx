@@ -184,7 +184,8 @@ export function MethodologyViews({ fullTable, dataset, configurations, cards, se
 
       <Tabs.Panel value="reliability" ><Stack>
         <TabIntro lede="How often a delivered review made a claim that was wrong or not shown to be right.">Rates divide distinct claims by admitted reviews, the denominator shown beside them. Unsupported claims are not proven false. A setup with no admitted review has no rate: silence from a failed trial is not reliability. Rates stay unavailable while a trial is pending or an admitted review awaits assessment.</TabIntro>
-        <Title order={4}>Claim outcomes per review</Title>
+        <SectionJumps sections={[['claim-outcomes', 'Claim outcomes'], ['claim-labels', 'Claim labels'], ['matched-prs', 'Matched PRs']]} />
+        <Title order={4} id="claim-outcomes" tabIndex={-1}>Claim outcomes per review</Title>
         <DataTable label="Claim outcomes per review" rows={rows} rowKey={key} tint={tint} minWidth={1300} columns={[setup,
           { label: 'Usable reviews / trials', value: row => `${row.card.delivery.admitted} / ${row.card.delivery.scheduled}` },
           { label: 'Graded / usable reviews', value: row => `${row.card.reliability.assessed} / ${row.card.reliability.admitted}` },
@@ -197,9 +198,9 @@ export function MethodologyViews({ fullTable, dataset, configurations, cards, se
           { label: 'Claims, out of scope', value: row => String(row.card.reliability.outcomes['scope-excluded'].distinct) },
           { label: 'Claims, repeated', value: row => String(row.card.reliability.duplicates) }, { label: 'Mixed-outcome items', value: row => String(row.card.reliability.mixedItems) }]} />
         <Text size="xs" c="dimmed" className="footnote">Claim counts are distinct claims in assessed admitted reviews. Repeated claims count extra occurrences; mixed items hold claims with different outcomes. Item counts measure volume, not reading time.</Text>
-        <Title order={4}>Claim labels per review</Title>
+        <Title order={4} id="claim-labels" tabIndex={-1}>Claim labels per review</Title>
         <ClaimLabels rows={rows.map(row => ({ id: key(row), configuration: row.configuration, rates: row.card.reliability.labelsPerAdmittedReview }))} />
-        <Title order={4}>Matched on commonly admitted PRs</Title>
+        <Title order={4} id="matched-prs" tabIndex={-1}>Matched on commonly admitted PRs</Title>
         <Group align="end"><Select label="Matched measure" aria-label="Matched measure" value={metric} w={360} allowDeselect={false}
           data={conditionalMetrics.map(item => ({ value: item, label: matchedLabels[item] }))} onChange={value => { const next = conditionalMetrics.find(item => item === value); if (next) setMetric(next) }} /></Group>
         <Text size="sm">{common.included.length} of {common.included.length + common.excluded.length} selected PRs are included: those where every selected setup has admitted reviews assessed well enough for this measure. Each included PR has equal weight.</Text>
@@ -500,6 +501,15 @@ function DeltaPlot({ comparison, name, colorA, colorB, onInspect }: {
 function TabIntro({ lede, children }: { lede: string; children?: ReactNode }) {
   return <div className="tab-intro"><Text className="tab-lede">{lede}</Text>
     {children && <Disclosure title="How this is measured"><Text size="sm" className="disclosure-body">{children}</Text></Disclosure>}</div>
+}
+
+/** Buttons rather than links: the page's hash already names the open section. */
+function SectionJumps({ sections }: { sections: [id: string, label: string][] }) {
+  return <nav className="section-jumps" aria-label="In this tab"><span>In this tab</span>{sections.map(([id, label]) => <button key={id} type="button" className="text-button" onClick={() => {
+    const heading = document.getElementById(id)
+    heading?.scrollIntoView()
+    heading?.focus({ preventScroll: true })
+  }}>{label}</button>)}</nav>
 }
 
 function PreExistingMatrix({ label, rows, name }: { label: PreExistingLabel; rows: { configuration: Configuration; card: Scorecard }[]; name: (taskId: string) => string }) {
