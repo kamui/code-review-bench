@@ -61,7 +61,7 @@ describe('scorecard page on the fixture', () => {
     const summary = comparison.split('aria-label="Setup comparison"')[1]?.split('</table>')[0] ?? ''
     expect(text(summary)).toContain('Serious problems found problems weighted equally')
     expect(text(summary)).toContain('Cost per trial')
-    expect(text(summary)).toContain('Reviews affected Refuted or unproven claims')
+    expect(text(summary)).toContain('Refuted or unproven Share of reviews with such a claim')
     expect(text(summary)).toContain('Median time Completed trials')
     expect(text(summary)).toContain('Usable reviews The rest count as catching nothing')
     expect(summary.match(/<td\b/g)).toHaveLength(10)
@@ -347,7 +347,7 @@ describe('overview', () => {
 
   test('leads with cost and shows refuted or unproven claims in the second chart', () => {
     expect(shown).toContain('Cost vs Serious problems found')
-    expect(shown).toContain('Reviews affected vs Serious problems found')
+    expect(shown).toContain('Refuted or unproven vs Serious problems found')
     expect(overview).toMatch(/class="comparison-head".*?<p>Share of admitted reviews with at least one refuted or unproven claim\.<\/p>/)
     expect(shown).toContain('Charts side by side')
     expect(markup(fixture, 'scorecard')).toContain('value="Refuted or unproven"')
@@ -373,11 +373,11 @@ describe('overview', () => {
       chosen={selected.slice(0, 2)} onPick={() => {}} onCompare={() => {}} /></MantineProvider>)
     const keys = stacked.match(/<aside class="method-key".*?<\/aside>/g) ?? []
     expect(keys).toHaveLength(2)
-    expect(text(keys[0]!)).toContain('Found Cost Affected')
+    expect(text(keys[0]!)).toContain('Found Cost Refuted or unproven')
     expect(keys[0]).toContain('aria-label="Found, sort ascending"')
     expect(keys[0]).toContain('aria-label="Cost, sort ascending"')
     expect(keys[1]).not.toContain('class="key-sort"')
-    expect(keys[0]).toContain('aria-label="What are affected reviews?"')
+    expect(keys[0]).toContain('aria-label="What does refuted or unproven mean?"')
     expect(keys[0]).toContain('aria-label="Compare A/B"')
     expect(keys[0]?.match(/from comparison"/g)).toHaveLength(2)
     expect(text(keys[1]!)).toContain('Found Time')
@@ -390,7 +390,7 @@ describe('overview', () => {
     const paired = renderToStaticMarkup(<MantineProvider><Chart summaries={summaries} detection={{ band: 'all', estimator: 'equalProblem' }}
       axis="cost" view="tradeoff" paired matching={{ included: 0, excluded: 0 }} onSelect={() => {}} /></MantineProvider>)
     expect(paired.match(/class="method-key"/g)).toHaveLength(1)
-    expect(text(paired)).toMatch(/\d+ models plotted Method Found Cost per trial Reviews affected/)
+    expect(text(paired)).toMatch(/\d+ models plotted Method Found Cost per trial Refuted or unproven/)
     expect(paired).not.toContain('href="#measure-lead"')
     expect(overview.match(/class="method-key"/g)).toHaveLength(1)
   })
@@ -400,7 +400,7 @@ describe('overview', () => {
     expect(main).toContain('checked="" value="model"')
     expect(main).toContain('aria-label="Lines connect methods tested with the same model"')
     expect(text(main)).toContain('Values are for each model’s highest-detection setup.')
-    expect(text(main)).toContain('Affected reviews contain a refuted or unproven claim.')
+    expect(text(main)).toContain('This is the share of admitted reviews with at least one refuted or unproven claim.')
     expect(text(main)).toMatch(/Models · (\d+) plotted .*?\1 of 4 models plotted/)
     expect(text(main)).not.toContain('By setup')
     expect(text(overview)).toContain('Lines connect tested methods for the same model')
@@ -427,7 +427,7 @@ describe('overview', () => {
     expect(text(methods)).toContain('Lines connect tested models for the same method')
     for (const rendered of [main, methods]) {
       expect(rendered).toContain('Cost vs Serious problems found')
-      expect(rendered).toContain('Reviews affected vs Serious problems found')
+      expect(rendered).toContain('Refuted or unproven vs Serious problems found')
     }
   })
 

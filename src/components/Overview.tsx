@@ -91,7 +91,7 @@ export function Overview({ ref, onCompare, publishedCount, onRestore, summaries,
   const sideBySide = paired && wide
   const chartHeight = phone ? (tall ? 426 : 374) : sideBySide ? 380 : wide && tall ? 552 : 480
   const second = axis === 'cost' ? 'doubt' : axis
-  const secondLabel = { doubt: 'Reviews affected', refuted: 'Refuted claims per review', time: 'Time', tokens: 'Output tokens' }[second]
+  const secondLabel = { doubt: 'Refuted or unproven', refuted: 'Refuted claims per review', time: 'Time', tokens: 'Output tokens' }[second]
   const reviewShare = second === 'doubt' && <p>Share of admitted reviews with at least one refuted or unproven claim.</p>
   const limit = phone ? firstRows.phone : firstRows.wide
   const active = focus ?? pinned

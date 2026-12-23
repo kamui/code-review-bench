@@ -33,11 +33,13 @@ const failureKinds: [RegExp, string][] = [
   [/controller stopped|processes disappeared/, 'lost the process that ran it'], [/expected one '|exit \d|exited \d/, 'left no usable report'],
 ]
 
+export const failureKind = (reason: string) => failureKinds.find(([pattern]) => pattern.test(reason))?.[1] ?? reason
+
 /** Groups the runner's messages, which hold commands and paths, into the reasons a reader needs. */
 export function failureSummary(reasons: Record<string, number>) {
   const counts = new Map<string, number>()
   for (const [reason, count] of Object.entries(reasons)) {
-    const kind = failureKinds.find(([pattern]) => pattern.test(reason))?.[1] ?? reason
+    const kind = failureKind(reason)
     counts.set(kind, (counts.get(kind) ?? 0) + count)
   }
   return Array.from(counts, ([kind, count]) => `${count} ${kind}`).join('; ') || 'None'
