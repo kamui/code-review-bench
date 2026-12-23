@@ -374,6 +374,9 @@ describe('overview', () => {
     const keys = stacked.match(/<aside class="method-key".*?<\/aside>/g) ?? []
     expect(keys).toHaveLength(2)
     expect(text(keys[0]!)).toContain('Found Cost Affected')
+    expect(keys[0]).toContain('aria-label="Found, sort ascending"')
+    expect(keys[0]).toContain('aria-label="Cost, sort ascending"')
+    expect(keys[1]).not.toContain('class="key-sort"')
     expect(keys[0]).toContain('aria-label="What are affected reviews?"')
     expect(keys[0]).toContain('aria-label="Compare A/B"')
     expect(keys[0]?.match(/from comparison"/g)).toHaveLength(2)
