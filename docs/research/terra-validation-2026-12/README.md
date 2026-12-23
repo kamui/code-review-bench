@@ -134,6 +134,29 @@ The [13 paid sessions](live.v1.json) span 503 s from first dispatch through last
 
 An optimistic projection assigns those same durations in plan order to the first free worker. The four workers finish in 392 s (i, k, w), 354 s (v, s, l), 359 s (n, r, j) and 360 s (u, o, p, y). Adding the 72.642 s parallel preflight above gives 464.642 s, or 3.15×. That leaves just **23.7 s** for all other overhead, including the three empty batches. This assumes immediate handoffs and combines two different measurements. The [separate 30-batch queue](../issue-527-intake/README.md#timing-and-limits) achieved 3.08× during first-pass grading on different inputs. Neither ratio measures a paired reduction in grading and audit wall time.
 
+### Four-worker controller replay, 2026-12-23
+
+The [offline replay](../../../rust/bench-tools/src/regrade/tests/replay.rs) runs the controller against the 16 batches in the [live control](live.v1.json), in their recorded order. Fake grading steps sleep for one fifth of the modeled duration. The controller still reserves, settles, maps serially and checks archives of its fixture workspaces. It includes setup and the final archive in elapsed time. All 13 session durations come from the control, totaling 1,465 s. The three deterministic empty batches still prepare and map.
+
+The [timing inputs](replay-inputs.v1.json) model two registry sizes. Three offline measurements per operation used the live Terra checkout at `8034f25e3d` and a larger checkout at `e906b19c20`. Both used the same optimized test profile. Setup loaded the selected inventory and computed coverage and fingerprints. Mapping loaded the inventory and validated the grade documents. For Terra the median setup fell from 24.53 to 7.02 s, loading from 3.39 to 2.30 s and mapping from 15.07 to 6.43 s. The replay uses 7.0 s for setup and rounds the slowest new map (7.45 s) up to 7.5 s. It subtracts the 1.1 s load saving from each measured parallel preflight group above and from the 4 s preparation and dispatch-gate estimates. Both scenarios allow 0.5 s for dispatch exit. For the larger inventory the replay uses 14.2 s for setup, 4.4 s each for preparation and dispatch gates, and 13.0 s per map.
+
+| Registry used to estimate step costs | Two initial preparations | Four initial preparations | Session seconds / four-preparation wall time |
+| --- | ---: | ---: | ---: |
+| Terra control selection | 490.7 s | 487.7 s | 3.004× |
+| Larger selection | 522.4 s | 531.2 s | 2.758× |
+
+Both columns use the same four paid slots and the same modeled step times for each row. Only the number of idle slots available for preparation changed between these runs. The Terra projection cleared the 488.33 s threshold by 0.63 s. This margin is smaller than the observed variation in local step measurements. The larger selection missed the threshold.
+
+Full base verification now hashes up to four files at once and combines their digests in the original directory order. On an existing Terra Base UI checkout with its dependency cache, two warm serial scans took 3.031 and 2.896 s. Two warm four-reader scans took 2.487 and 1.626 s. All four produced the same tree digest. The projection gives no credit for faster hashing. It uses estimated local step times, fixture-sized archives, and a clock that multiplies host scheduling and controller costs by five. The recorded live result remains 1.90×.
+
+Reproduce both scenarios from the repository root with zero provider calls.
+
+```sh
+CARGO_PROFILE_TEST_OPT_LEVEL=3 CARGO_PROFILE_TEST_DEBUG=0 CARGO_INCREMENTAL=0 \
+  cargo test --offline --locked --manifest-path rust/bench-tools/Cargo.toml --lib -- \
+  --exact regrade::tests::replay::recorded_queues_with_four_workers --ignored --nocapture
+```
+
 ## Offline second-pass verification, 2026-12-14
 
 The [Linux fixture](../../../rust/bench-tools/src/grade/base/tests.rs) checked the same synthetic read-only checkout and 64 MiB sparse cache file in eight successive child processes per run. Each child checked a pinned receipt and base. The test alternated the grading and audit filing command prefixes. Across two runs per mode, wall time was **36.798 s → 4.254 s**. Runs in execution order took 15.526 s without watches, 2.075 s and 2.179 s with watches, then 21.272 s without watches. Each watched run started a new controller and verified in full once, then reused the snapshot seven times. Both controls verified in full eight times.
