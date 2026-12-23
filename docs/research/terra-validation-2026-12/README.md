@@ -140,12 +140,32 @@ The [offline replay](../../../rust/bench-tools/src/regrade/tests/replay.rs) runs
 
 The [timing inputs](replay-inputs.v1.json) model two registry sizes. Three offline measurements per operation used the live Terra checkout at `8034f25e3d` and a larger checkout at `e906b19c20`. Both used the same optimized test profile. Setup loaded the selected inventory and computed coverage and fingerprints. Mapping loaded the inventory and validated the grade documents. For Terra the median setup fell from 24.53 to 7.02 s, loading from 3.39 to 2.30 s and mapping from 15.07 to 6.43 s. The replay uses 7.0 s for setup and rounds the slowest new map (7.45 s) up to 7.5 s. It subtracts the 1.1 s load saving from each measured parallel preflight group above and from the 4 s preparation and dispatch-gate estimates. Both scenarios allow 0.5 s for dispatch exit. For the larger inventory the replay uses 14.2 s for setup, 4.4 s each for preparation and dispatch gates, and 13.0 s per map.
 
+<details>
+<summary>Calibration samples and timed operations</summary>
+
+Times are seconds, in trial order. Each trial ran the earlier then newer validation code against both checkouts after restoring the verification evidence. The before code was `e906b19c20`. The after code for `current_grading.rs` matches `b311980967`.
+
+| Checkout and validation code | Setup | Load | Map validation |
+| --- | --- | --- | --- |
+| Terra, before | 27.62, 24.53, 20.70 | 3.39, 2.81, 3.51 | 15.07, 14.63, 23.77 |
+| Terra, after | 7.02, 6.70, 8.04 | 2.30, 2.06, 2.62 | 6.36, 7.45, 6.43 |
+| Larger, before | 52.70, 45.80, 62.44 | 6.18, 5.37, 5.87 | 35.97, 41.45, 35.54 |
+| Larger, after | 22.26, 13.61, 14.17 | 7.92, 3.74, 3.83 | 14.87, 10.52, 11.97 |
+
+The timing harness used `Instant::now()` around each operation below, with a fresh `current_grading::Root` for each operation and `bench/grading/current` as its input directory. Both binaries were built with the Cargo test profile and flags in the reproduction command.
+
+- **Setup** ran `load_current(root, current, true)`, then `coverage_status`. The earlier code called `fingerprints(root, current)`, the newer code called `fingerprint_rows` on the already loaded selection and documents.
+- **Load** ran `load_current(root, current, false)`.
+- **Map validation** ran the same load followed by `validate_documents(root, documents, selected, true)`. The map estimate excludes prepared-workspace checks, receipt construction, pruning and writes to grades and candidates. The replay runs its own reservation and archive I/O on small fixtures.
+
+</details>
+
 | Registry used to estimate step costs | Two initial preparations | Four initial preparations | Session seconds / four-preparation wall time |
 | --- | ---: | ---: | ---: |
 | Terra control selection | 490.7 s | 487.7 s | 3.004× |
 | Larger selection | 522.4 s | 531.2 s | 2.758× |
 
-Both columns use the same four paid slots and the same modeled step times for each row. Only the number of idle slots available for preparation changed between these runs. The Terra projection cleared the 488.33 s threshold by 0.63 s. This margin is smaller than the observed variation in local step measurements. The larger selection missed the threshold.
+Both columns use the same four simulated paid slots and the same modeled step times for each row. The scheduling comparison used `2347b04e60` for two initial preparations and `4b7092163f` for four. The Terra projection cleared the 488.33 s threshold by 0.63 s. Two repeats took 487.2 and 487.6 s for Terra, and 523.1 and 523.1 s for the larger selection. The Terra margin is smaller than the observed variation in local step measurements. The larger selection missed the threshold in all three runs.
 
 Full base verification now hashes up to four files at once and combines their digests in the original directory order. On an existing Terra Base UI checkout with its dependency cache, two warm serial scans took 3.031 and 2.896 s. Two warm four-reader scans took 2.487 and 1.626 s. All four produced the same tree digest. The projection gives no credit for faster hashing. It uses estimated local step times, fixture-sized archives, and a clock that multiplies host scheduling and controller costs by five. The recorded live result remains 1.90×.
 
