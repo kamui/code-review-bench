@@ -31,10 +31,22 @@ export const explorerSearch = z.object({
   chart: lenient(z.enum(chartViews)), axis: lenient(z.enum(axes)), band: lenient(z.enum(bands)), average: lenient(z.enum(estimators)),
   setups: lenient(z.string()), models: lenient(z.string()),
   compareA: lenient(z.string()), compareB: lenient(z.string()),
+  q: lenient(z.string()), area: lenient(z.string()), change: lenient(z.string()), technology: lenient(z.string()), concern: lenient(z.string()), problem: lenient(z.string()),
   dimension: lenient(z.enum(scorecardTabs)), inspect: lenient(z.string()), attempt: lenient(z.string()), drawer: lenient(z.enum(drawerTabs)),
 })
 export type ExplorerSearch = z.infer<typeof explorerSearch>
 export const clearedSearch = Object.fromEntries(Object.keys(explorerSearch.shape).map(key => [key, undefined])) as ExplorerSearch
+
+const inspectionKeys = ['inspect', 'attempt', 'drawer'] as const
+const stepKeys = ['chart', 'dimension', 'compareA', 'compareB'] as const
+
+/** What a change means for the Back button: a new view or an opened drawer is a step; a filter or a sort is not. */
+export function historyStep(search: ExplorerSearch, patch: ExplorerSearch): 'push' | 'replace' | 'close' {
+  const changed = (key: keyof ExplorerSearch) => key in patch && patch[key] !== search[key]
+  if (stepKeys.some(changed)) return 'push'
+  if (!search.inspect || !('inspect' in patch)) return patch.inspect ? 'push' : 'replace'
+  return patch.inspect === undefined && Object.keys(patch).every(key => inspectionKeys.some(item => item === key)) ? 'close' : 'replace'
+}
 
 export const unlessDefault = <T>(value: T, fallback: T) => value === fallback ? undefined : value
 

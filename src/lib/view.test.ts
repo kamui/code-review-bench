@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'bun:test'
 import { scorecardFixture } from './fixture'
-import { explorerSearch, inspectionOf, inspectionParams, listParam, listValue } from './view'
+import { explorerSearch, historyStep, inspectionOf, inspectionParams, listParam, listValue } from './view'
 
 describe('view links', () => {
   const known = ['a', 'b', 'c']
@@ -19,6 +19,15 @@ describe('view links', () => {
   test('any other selection is written in dataset order and read back without unknown or repeated ids', () => {
     expect(listParam(['c', 'a', 'a', 'gone'], known, ['a', 'b'])).toBe('a,c')
     expect(listValue('c,gone,a,c', known, ['a', 'b'])).toEqual(['c', 'a'])
+  })
+
+  test('Back undoes an opened drawer or a new view, and skips filters', () => {
+    expect(historyStep({}, { inspect: 'setup:a' })).toBe('push')
+    expect(historyStep({}, { dimension: 'usage' })).toBe('push')
+    expect(historyStep({ dimension: 'usage' }, { dimension: 'usage', band: 'all' })).toBe('replace')
+    expect(historyStep({ inspect: 'setup:a' }, { inspect: 'setup:a', attempt: 'run/att-1', drawer: undefined })).toBe('replace')
+    expect(historyStep({ inspect: 'setup:a' }, { inspect: undefined, attempt: undefined, drawer: undefined })).toBe('close')
+    expect(historyStep({ inspect: 'setup:a' }, { inspect: undefined, compareA: 'a' })).toBe('push')
   })
 
   test('an empty selection survives the link', () => {

@@ -10,7 +10,7 @@ import { leaderboard, matched, scorecard } from '../lib/scoring'
 import { Chart, compactSetupLabel, setupParts } from './Chart'
 import { PreExistingCatalog } from './EvidenceDrawer'
 import { CoverageMatrix, Dashboard } from './Explorer'
-import type { Page } from './Explorer'
+import type { Page } from './SiteHeader'
 import { scorecardTabs } from '../lib/view'
 import type { ExplorerSearch } from '../lib/view'
 import { MethodologyViews } from './MethodologyViews'
@@ -26,7 +26,7 @@ const markup = (dataset: Dataset, view: Page, search: ExplorerSearch = {}) => re
   <Dashboard dataset={dataset} page={view} search={search} onSearch={() => {}} now={now} /></MantineProvider></RouterContextProvider>)
 const page = (dataset: Dataset) => text(`${markup(dataset, 'scorecard', { dimension: 'table' })} ${markup(dataset, 'tasks')}`)
 
-function chart(dataset: Dataset, detection: DetectionView, view: 'setups' | 'tradeoff' = 'setups', axis: 'cost' | 'refuted' = 'cost', omit: string[] = [], highlightMinimums = false) {
+function chart(dataset: Dataset, detection: DetectionView, view: 'setups' | 'tradeoff' = 'setups', axis: 'cost' | 'refuted' = 'cost', omit: string[] = [], highlight: 'minimums' | 'frontier' | null = null) {
   const selected = dataset.configurations.filter(configuration => !configuration.experimental && !omit.includes(configuration.id))
   const board = leaderboard(dataset, { selected: selected.map(configuration => configuration.id), candidateTaskIds: dataset.tasks.map(item => item.id), concern: null })
   const common = matched(dataset, selected.map(configuration => configuration.id), board.selection, 'refuted')
@@ -35,7 +35,7 @@ function chart(dataset: Dataset, detection: DetectionView, view: 'setups' | 'tra
     return card.configurationId === configuration.id && refuted ? [summarize(configuration, card, detection, refuted.equalPr)] : []
   }))
   return text(renderToStaticMarkup(<MantineProvider><Chart summaries={summaries} detection={detection} matching={{ included: common.included.length, excluded: common.excluded.length }}
-    axis={axis} view={view} highlightMinimums={highlightMinimums} onSelect={() => {}} /></MantineProvider>))
+    axis={axis} view={view} highlight={highlight} onSelect={() => {}} /></MantineProvider>))
 }
 
 function panels(dataset: Dataset, taskIds = dataset.tasks.map(item => item.id)) {
@@ -66,6 +66,26 @@ describe('scorecard page on the fixture', () => {
     expect(text(summary)).toContain('Usable reviews The rest count as catching nothing')
     expect(summary.match(/<td\b/g)).toHaveLength(10)
     expect(text(comparison)).toContain('Detection gap')
+  })
+
+  test('a comparison states its basis when supported and says no verdict yet when evidence is missing', () => {
+    const subject = task('pr', [family('s', 'serious')])
+    const verdict = (recoveries: Parameters<typeof review>[1]) => text(markup(build([subject], {
+      a: [[subject, [review(subject, ['s'])]]], b: [[subject, [review(subject, recoveries)]]],
+    }), 'scorecard', { dimension: 'comparison' }).split('compare-verdict')[1] ?? '')
+    expect(verdict([])).toContain('Serious problems: supported, prefers a, from 1 serious problem on 1 shared PR')
+    const pending = build([subject], { a: [[subject, [{ attempts: [], pending: true }]]], b: [[subject, [review(subject, ['s'])]]] })
+    const held = text(markup(pending, 'scorecard', { dimension: 'comparison' }))
+    expect(held).toContain('no verdict yet')
+    expect(held).not.toContain('no clear preference')
+  })
+
+  test('two setups of one model that find the same share are listed by the cheaper one', () => {
+    const subject = task('pr', [family('s', 'serious')])
+    const tied = (cost: number) => [[subject, [review(subject, ['s'], { cost })]]] as Parameters<typeof build>[1][string]
+    const dataset = build([subject], { dear: tied(3), cheap: tied(1) })
+    for (const configuration of dataset.configurations) configuration.models = ['same']
+    expect(chart(dataset, { band: 'serious', estimator: 'equalProblem' }, 'tradeoff')).toContain('100.0% $1.00')
   })
 
   test('labels scrollable data regions and keeps the visible setup name available to voice control', () => {
@@ -571,8 +591,13 @@ describe('chart', () => {
     expect(setups).toContain('a Nothing cheaper finds more 100.0% Min $0.75 b Nothing cheaper finds more 50.0% $1.00')
     expect(setups).toContain('Min means actual cost may be higher.')
     const overview = chart(dataset, { band: 'all', estimator: 'equalProblem' }, 'tradeoff')
-    const minimums = chart(dataset, { band: 'all', estimator: 'equalProblem' }, 'tradeoff', 'cost', [], true)
-    expect(minimums).toContain('Setup Found Min cost a 100.0% $0.75 Partial usage records')
+    const minimums = chart(dataset, { band: 'all', estimator: 'equalProblem' }, 'tradeoff', 'cost', [], 'minimums')
+    expect(minimums).toContain('Setup Found Min cost a Full usage on 1 of 2 attempts 100.0% $0.75 Partial usage records')
+    const frontier = chart(dataset, { band: 'all', estimator: 'equalProblem' }, 'tradeoff', 'cost', [], 'frontier')
+    expect(frontier).toContain('Nothing cheaper finds more Setup Found Cost a 100.0% Min $0.75 b Only if a costs over $1.00 50.0% $1.00 A solid ring marks a setup that found more problems than every cheaper one. A dashed ring depends on a cost known only as a minimum.')
+    const exact = build([subject], { a: [[subject, [review(subject, ['s', 'o'])]]], b: [[subject, [review(subject, ['s'])]]] })
+    expect(chart(exact, { band: 'all', estimator: 'equalProblem' }, 'tradeoff', 'cost', [], 'frontier')).toContain('Each found more problems than every cheaper setup. This looks only')
+    expect(whole).toContain('Nothing cheaper finds more')
     expect(overview).toContain('Min $0.75')
     expect(overview.match(/Min means actual cost may be higher/g)).toHaveLength(1)
     expect(setups).not.toContain('No cost per trial for a')

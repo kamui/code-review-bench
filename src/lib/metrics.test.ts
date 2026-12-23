@@ -3,7 +3,7 @@ import { readFile } from 'node:fs/promises'
 import { z } from 'zod'
 import { datasetSchema, detailSchema } from './data'
 import { build, family, review, scorecardFixture, setup, task } from './fixture'
-import { conditionDifferences, datasetStatus, detectionLabel, duration, failureSummary, heroCounts, money, perReview, reasonCounts, share, summarize } from './metrics'
+import { conditionDifferences, datasetStatus, detectionLabel, duration, failureSummary, heroCounts, money, perReview, reasonCounts, share, shownNumber, summarize } from './metrics'
 import { leaderboard, matched, pairwise, recommend, scorecard } from './scoring'
 
 const exportedFile = (url: string) => `public${url.slice((process.env.BASE_PATH ?? '').replace(/\/+$/, '').length)}`
@@ -15,6 +15,11 @@ const summaries = standard.flatMap(configuration => {
   const card = board.cards.find(item => item.configurationId === configuration.id)
   const refuted = matched(imported, standard.map(item => item.id), board.selection, 'refuted').rows.find(row => row.configurationId === configuration.id)
   return card && refuted ? [summarize(configuration, card, { band: 'all', estimator: 'equalPr' }, refuted.equalPr)] : []
+})
+
+test('a displayed value orders by the number it starts with, in one unit', () => {
+  expect(['83.3%', 'Min $0.42', '6.3K', '983.9', '40 s', '2.6 min', '1.2 min to 3.0 min', '22 / 30', 'Unavailable', 'None'].map(shownNumber))
+    .toEqual([83.3, 0.42, 6300, 983.9, 40, 156, 72, 22, null, null])
 })
 
 test('failed runs are grouped by a plain reason, without their commands or paths', () => {

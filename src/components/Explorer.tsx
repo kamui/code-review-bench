@@ -1,26 +1,30 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import type { ReactNode } from 'react'
 import { ActionIcon, Alert, Anchor, Badge, Button, Checkbox, Container, Group, Loader, Paper, Popover,
-  SegmentedControl, Select, Stack, Switch, Table, Tabs, Text, TextInput, Title, Tooltip, VisuallyHidden, useComputedColorScheme, useMantineColorScheme } from '@mantine/core'
+  SegmentedControl, Select, Stack, Switch, Table, Tabs, Text, TextInput, Title, Tooltip, VisuallyHidden } from '@mantine/core'
 import { useClickOutside, useMediaQuery } from '@mantine/hooks'
-import { Link, Navigate, useLocation, useMatch, useNavigate, useSearch } from '@tanstack/react-router'
-import { ArrowDown, ArrowDownToLine, ArrowUp, ArrowUpDown, ArrowUpRight, Check, ChevronDown, ChevronRight, CircleDashed, CodeXml, Cpu, Database,
-  EyeOff, FileCheck2, Grid3x3, Hourglass, LayoutGrid, Moon, RotateCcw, Scale, Search, ShieldCheck, SlidersHorizontal, Sun, X } from 'lucide-react'
+import { Link, Navigate, useLocation, useMatch, useNavigate, useRouter, useSearch } from '@tanstack/react-router'
+import { ArrowDown, ArrowDownToLine, ArrowUp, ArrowUpDown, ArrowUpRight, Check, ChevronDown, ChevronRight, CircleDashed, Cpu, Database,
+  EyeOff, FileCheck2, Grid3x3, Hourglass, LayoutGrid, RotateCcw, Scale, Search, ShieldCheck, SlidersHorizontal, X } from 'lucide-react'
 import { datasetUrl, fetchDataset, impactBands, skillReleaseLabel } from '../lib/data'
 import type { Configuration, Dataset, Task } from '../lib/data'
-import { bandLabels, compact, conditionDifferences, datasetStatus, estimatorLabels, foundLabels, heroCounts, lowerBound, lowerFirst, measured, percent, reading, reasonCounts, share, summarize, upperFirst } from '../lib/metrics'
+import { bandLabels, compact, conditionDifferences, datasetStatus, estimatorLabels, foundLabels, heroCounts, lowerBound, lowerFirst, measured, percent, plural, reading, reasonCounts, share, summarize, upperFirst } from '../lib/metrics'
 import type { Axis, Reading } from '../lib/metrics'
 import { estimators, leaderboard, matched, meanTaskRecall, overviewOrder, pendingCandidates, referenceCoverage } from '../lib/scoring'
-import { axes, clearedSearch, comparisonPair, inspectionOf, inspectionParams, listParam, listValue, unlessDefault } from '../lib/view'
+import { axes, clearedSearch, comparisonPair, historyStep, inspectionOf, inspectionParams, listParam, listValue, unlessDefault } from '../lib/view'
 import type { ExplorerSearch, Inspection, Section } from '../lib/view'
 import { Chart, Mark, seriesColor, SeriesGrouping, setupParts } from './Chart'
 import { EvidenceDrawer } from './EvidenceDrawer'
 import { MethodologyViews } from './MethodologyViews'
 import { Overview, type OverviewHandle } from './Overview'
 import { costNote, costText, Disclosure, glossary, Notes, notesFor, PeerNote, StickyTable, Tag, Value } from './Reading'
+import { SiteHeader, type Page } from './SiteHeader'
 import { VendorMark } from './VendorMark'
 
-export type Page = 'scorecard' | 'tasks' | 'methodology'
+declare module '@tanstack/history' {
+  interface HistoryState { openedHere?: boolean }
+}
+
 type LoadState = { kind: 'loading' } | { kind: 'failed'; message: string } | { kind: 'ready'; dataset: Dataset }
 const axisChoices: { label: string; value: Axis }[] = [{ label: 'Cost', value: 'cost' }, { label: 'Refuted or unproven', value: 'doubt' },
   { label: 'Refuted claims per review', value: 'refuted' }, { label: 'Tokens', value: 'tokens' }, { label: 'Time', value: 'time' }]
@@ -42,17 +46,26 @@ function EditionExplorer({ search }: { search: ExplorerSearch }) {
   const page: Page = tasksPage ? 'tasks' : methodologyPage ? 'methodology' : 'scorecard'
   const hash = useLocation({ select: location => location.hash })
   const navigate = useNavigate()
+  const router = useRouter()
+  const openedHere = useLocation({ select: location => location.state.openedHere === true })
   // A state change keeps the section in the link but must not scroll the page to it.
-  const onSearch = (patch: ExplorerSearch, section?: Section) => navigate({ to: page === 'scorecard' ? '/' : `/${page}`, search: current => ({ ...current, ...patch }),
-    hash: section ?? true, replace: true, resetScroll: false, hashScrollIntoView: false })
+  const onSearch = async (patch: ExplorerSearch, section?: Section) => {
+    const step = historyStep(search, patch)
+    if (step === 'close' && openedHere) { router.history.back(); return }
+    await navigate({ to: page === 'scorecard' ? '/' : `/${page}`, search: current => ({ ...current, ...patch }), hash: section ?? true,
+      replace: step !== 'push', state: previous => ({ ...previous, openedHere: step === 'push' ? !!patch.inspect : previous.openedHere }), resetScroll: false, hashScrollIntoView: false })
+  }
   useEffect(() => {
     const section = search.chart === 'setups' && !search.dimension && (!hash || hash === 'scorecard') ? 'review-setups' : hash
     if (state.kind !== 'ready' || !section) return
     const scroll = () => document.getElementById(section)?.scrollIntoView()
     scroll()
-    // Charts take their height after the first paint, which moves the section.
-    const settled = setTimeout(scroll, 400)
-    return () => clearTimeout(settled)
+    // Charts take their height after the first paint, which moves the section. Stop once the reader takes over.
+    const timers = [400, 1000].map(delay => setTimeout(scroll, delay))
+    const stop = () => timers.forEach(clearTimeout)
+    const events = ['wheel', 'touchstart', 'keydown', 'pointerdown'] as const
+    for (const event of events) window.addEventListener(event, stop, { once: true, passive: true })
+    return () => { stop(); for (const event of events) window.removeEventListener(event, stop) }
   }, [state.kind])
   useEffect(() => {
     let cancelled = false
@@ -61,11 +74,11 @@ function EditionExplorer({ search }: { search: ExplorerSearch }) {
       .catch((error: unknown) => { if (!cancelled) setState({ kind: 'failed', message: error instanceof Error ? error.message : 'Unable to load benchmark data' }) })
     return () => { cancelled = true }
   }, [reload, search.edition])
-  const loading = <div className="loading"><Loader /><Text>Loading benchmark evidence…</Text></div>
+  const loading = <><SiteHeader page={page} edition={search.edition} /><main className="loading"><Loader /><Text role="status">Loading benchmark evidence…</Text></main></>
   if (page === 'scorecard' && (hash === 'tasks' || hash === 'methodology')) return <><Navigate to={`/${hash}`} replace />{loading}</>
   if (state.kind === 'loading') return loading
-  if (state.kind === 'failed') return <Container size="sm" py={100}><Alert color="red" title="Benchmark unavailable">{state.message}</Alert>
-    <Group mt="md"><Button onClick={() => setReload(value => value + 1)}>Retry</Button>{search.edition && <Link to="/" search={clearedSearch}>Main edition</Link>}</Group></Container>
+  if (state.kind === 'failed') return <><SiteHeader page={page} edition={search.edition} /><Container size="sm" py={100} component="main"><Alert color="red" title="Benchmark unavailable">{state.message}</Alert>
+    <Group mt="md"><Button onClick={() => setReload(value => value + 1)}>Retry</Button>{search.edition && <Link to="/" search={clearedSearch}>Main edition</Link>}</Group></Container></>
   return <Dashboard dataset={state.dataset} page={page} search={search} onSearch={onSearch} />
 }
 
@@ -114,19 +127,19 @@ export function Dashboard({ dataset: recorded, page, search, onSearch, now = new
     const next = axes.find(item => item === value)
     if (next) onSearch({ axis: unlessDefault(next, 'cost') }, 'scorecard')
   }
-  const [query, setQuery] = useState('')
-  const [area, setArea] = useState<string | null>(null)
-  const [change, setChange] = useState<string | null>(null)
-  const [technology, setTechnology] = useState<string | null>(null)
-  const [concern, setConcern] = useState<string | null>(null)
-  const [findingConcern, setFindingConcern] = useState<string | null>(null)
+  const labels = (key: keyof Task['profile']) => Array.from(new Set(dataset.tasks.flatMap(task => task.profile[key]))).sort()
+  const known = (choices: string[], value: string | undefined) => value !== undefined && choices.includes(value) ? value : null
+  const [query, setTypedQuery] = useState(search.q ?? '')
+  const setQuery = (value: string) => { setTypedQuery(value); onSearch({ q: value || undefined }) }
+  const filterBy = (key: 'area' | 'change' | 'technology' | 'concern' | 'problem') => (value: string | null) => { onSearch({ [key]: value ?? undefined }) }
+  const area = known(labels('areas'), search.area), change = known(labels('changeKinds'), search.change)
+  const technology = known(labels('technologies'), search.technology), concern = known(labels('concerns'), search.concern)
+  const findingConcern = known(dataset.tasks.flatMap(task => task.families.flatMap(family => family.concerns)), search.problem)
   const [filtersOpen, setFiltersOpen] = useState(false)
   const [optionsOpen, setOptionsOpen] = useState(false)
   const inspection = inspectionOf(search, dataset)
   const inspect = (section?: Section) => (next: Inspection | null, within = section) => onSearch(inspectionParams(next), within)
   const [sort, setSort] = useState<{ column: ResultsColumn; direction: 'ascending' | 'descending' }>({ column: 'equalProblem', direction: 'descending' })
-  const { toggleColorScheme } = useMantineColorScheme()
-  const colorScheme = useComputedColorScheme('light')
   const experimentOnly = modelChoices.filter(model => !configurations.some(item => item.models.includes(model.value)))
   const editions = configurations.filter((item, index) => configurations.findIndex(other => other.method === item.method && other.reviewEdition === item.reviewEdition) === index)
   const activeIds = selected.filter(id => configurations.some(item => item.id === id && item.models.some(model => selectedModels.includes(model))))
@@ -195,7 +208,6 @@ export function Dashboard({ dataset: recorded, page, search, onSearch, now = new
   const unresolved = summaries.some(row => row.card.reliability.outcomes.unresolved.distinct > 0)
   const status = datasetStatus(dataset)
   const differing = conditionDifferences(summaries.map(row => row.configuration)).map(difference => difference.name.toLowerCase())
-  const labels = (key: keyof Task['profile']) => Array.from(new Set(dataset.tasks.flatMap(task => task.profile[key]))).sort()
   const activeTaskFilters = [query, area, change, technology, concern, findingConcern].filter(Boolean).length
   const approvedFamilies = candidates.flatMap(task => task.families.filter(family => family.eligibility === 'approved'))
   const findingConcerns = Array.from(new Set([...approvedFamilies.flatMap(family => family.concerns), ...findingConcern ? [findingConcern] : []])).sort()
@@ -208,30 +220,18 @@ export function Dashboard({ dataset: recorded, page, search, onSearch, now = new
     setSelected(ids.every(id => selected.includes(id)) ? selected.filter(value => !ids.includes(value)) : [...selected, ...ids])
   }
   const restoreSelection = () => onSearch({ setups: undefined, models: undefined })
-  const resetFilters = () => { setQuery(''); setArea(null); setChange(null); setTechnology(null); setConcern(null); setFindingConcern(null) }
+  const resetFilters = () => { setTypedQuery(''); onSearch({ q: undefined, area: undefined, change: undefined, technology: undefined, concern: undefined, problem: undefined }) }
   const activeFilters = [
-    query && { label: `Search: ${query}`, clear: () => setQuery('') }, area && { label: `Code area: ${area}`, clear: () => setArea(null) },
-    change && { label: `Change: ${change}`, clear: () => setChange(null) }, technology && { label: `Technology: ${technology}`, clear: () => setTechnology(null) },
-    concern && { label: `Task concern: ${concern}`, clear: () => setConcern(null) }, findingConcern && { label: `Findings: ${findingConcern}`, clear: () => setFindingConcern(null) },
+    query && { label: `Search: ${query}`, clear: () => setQuery('') }, area && { label: `Code area: ${area}`, clear: () => filterBy('area')(null) },
+    change && { label: `Change: ${change}`, clear: () => filterBy('change')(null) }, technology && { label: `Technology: ${technology}`, clear: () => filterBy('technology')(null) },
+    concern && { label: `Task concern: ${concern}`, clear: () => filterBy('concern')(null) }, findingConcern && { label: `Findings: ${findingConcern}`, clear: () => filterBy('problem')(null) },
   ].flatMap(item => item ? [item] : [])
   const hero = heroCounts(dataset)
   const hasExperiments = dataset.configurations.some(item => item.experimental)
   const excluded = grouping === 'model' ? experimentOnly.map(model => model.label)
     : [...new Set(dataset.configurations.filter(item => item.experimental && !configurations.some(other => other.method === item.method)).map(methodName))]
   return <SeriesGrouping.Provider value={grouping}>
-    <header className="site-header"><Container size="xl" className="nav-inner">
-      <Link className="brand" to="/" search={{ ...clearedSearch, edition: search.edition }} hash={undefined} aria-label="codereviewbench home"><span className="brand-mark"><CodeXml size={22} strokeWidth={2} /></span><span>code<span className="brand-review">review</span>bench<span className="brand-dot">.</span></span></Link>
-      <div className="header-links">
-        <nav className="top-nav" aria-label="Main navigation"><Link className="section-link" data-current={page === 'scorecard' || undefined} to="/" hash="scorecard" resetScroll={false} activeOptions={{ includeHash: true }}>Scorecard</Link><Link to="/tasks">Tasks</Link><Link to="/methodology">Methodology</Link></nav>
-        <a className="github-link" href="https://github.com/kamui/code-review-bench" target="_blank" rel="noreferrer" aria-label="GitHub repository">
-          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-            <path d="M15 22v-4a4.8 4.8 0 0 0-1-3.5c3 0 6-2 6-5.5.08-1.25-.27-2.48-1-3.5.28-1.15.28-2.35 0-3.5 0 0-1 0-3 1.5-2.64-.5-5.36-.5-8 0C6 2 5 2 5 2c-.3 1.15-.3 2.35 0 3.5A5.403 5.403 0 0 0 4 9c0 3.5 3 5.5 6 5.5-.39.49-.68 1.05-.85 1.65-.17.6-.22 1.23-.15 1.85v4" />
-            <path d="M9 18c-4.51 2-5-2-7-2" />
-          </svg><span className="github-label">GitHub</span>
-        </a>
-        <ActionIcon aria-label="Toggle color scheme" variant="subtle" color="gray" onClick={() => toggleColorScheme()}>{colorScheme === 'dark' ? <Sun size={19} /> : <Moon size={19} />}</ActionIcon>
-      </div>
-    </Container></header>
+    <SiteHeader page={page} edition={search.edition} />
     <Container size="xl" component="main" className="main-content">
       {search.inspect && !inspection && <p className="inline-notice" role="status">This link’s review evidence isn’t in these results. <button type="button" className="text-button" onClick={() => inspect()(null)}>Dismiss</button></p>}
       {lastPush && <p className="edition-cutoff">These reviews used the information available at the last push. The same PRs had different context in the main benchmark, so we report these results separately. <Link to="/" search={clearedSearch}>Back to the main scorecard</Link></p>}
@@ -306,15 +306,16 @@ export function Dashboard({ dataset: recorded, page, search, onSearch, now = new
               {activeFilters.map(item => <button type="button" key={item.label} className="filter-chip" onClick={item.clear} aria-label={`Remove filter ${item.label}`}>{item.label}<X size={12} aria-hidden="true" /></button>)}
               <Link className="filter-link" to="/tasks">Edit filters</Link>
             </div>}
-            <Overview ref={overview} onCompare={openComparison} publishedCount={grouping === 'model' ? hero.models : hero.methods} onRestore={restoreSelection} grouping={grouping} summaries={summaries} detection={detection} axis={plotted} paired={paired}
-              comparison={<Select size="sm" aria-label="Second chart measure" allowDeselect={false} value={plotted} onChange={plotAgainst} data={plotChoices} />} onTable={tab => { onSearch({ chart: legacySetups ? undefined : search.chart, dimension: unlessDefault(tab, 'detection') }, 'dimensions'); document.getElementById('dimensions')?.scrollIntoView() }} matching={{ included: matchedRefuted.included.length, excluded: matchedRefuted.excluded.length }}
-              basis={{ problems: coverage.bands[band], withProblems, known: coverage.bands.all, prs: shared.length, awaiting: candidateCount }} onSelect={id => inspect('scorecard')({ kind: 'configuration', id })} />
+            {candidates.length === 0 && activeTaskFilters > 0 ? <div className="plot-empty" role="status"><span>No PR matches your task filters, so there is nothing to plot.</span>
+              <Button variant="default" size="sm" onClick={resetFilters}>Clear task filters</Button></div> : <Overview ref={overview} onCompare={openComparison} publishedCount={grouping === 'model' ? hero.models : hero.methods} onRestore={restoreSelection} grouping={grouping} summaries={summaries} detection={detection} axis={plotted} paired={paired}
+              comparison={<Select size="sm" aria-label="Second chart measure" allowDeselect={false} value={plotted} onChange={plotAgainst} data={plotChoices} />} onTable={tab => { onSearch({ chart: legacySetups ? undefined : search.chart, dimension: unlessDefault(tab, 'detection') }, 'dimensions'); const section = document.getElementById('dimensions'); section?.scrollIntoView(); section?.focus({ preventScroll: true }) }} matching={{ included: matchedRefuted.included.length, excluded: matchedRefuted.excluded.length }}
+              basis={{ problems: coverage.bands[band], withProblems, known: coverage.bands.all, prs: shared.length, awaiting: candidateCount }} onSelect={id => inspect('scorecard')({ kind: 'configuration', id })} />}
           </div>
           <div className="edition-notes" aria-label="Review method editions">
             {editions.filter(configuration => !configuration.builtin).map(configuration => <span className="edition-note" key={`${configuration.method}/${configuration.reviewEdition}`}>
               <strong>{setupParts(configuration).method}</strong>
               {configuration.experimental && <span className="row-tag">Experiment</span>}{' '}
-              <span className="edition-release">{lowerFirst(skillReleaseLabel(edition(configuration)))}</span>
+              <span className="edition-release">{skillReleaseLabel(edition(configuration)).toLowerCase()}</span>
               <PeerNote configurations={edition(configuration)} className="edition-peer" />
               {configuration.reviewChange && <Anchor className="edition-change" href={configuration.reviewChange.url} target="_blank" rel="noreferrer" title={configuration.reviewChange.summary}>Review changed<ArrowUpRight size={12} aria-hidden="true" /></Anchor>}
             </span>)}
@@ -364,15 +365,15 @@ export function Dashboard({ dataset: recorded, page, search, onSearch, now = new
           aria-expanded={filtersOpen} onClick={() => setFiltersOpen(open => !open)}>Filters{activeTaskFilters > 0 && ` · ${activeTaskFilters} active`}</Button>
         <Paper withBorder radius="lg" p="lg" className="filter-panel" data-open={filtersOpen || undefined}>
           <div className="task-filters"><TextInput label="Search" aria-label="Search tasks" placeholder="Search repository, PR, or behavior" value={query} onChange={event => setQuery(event.currentTarget.value)} leftSection={<Search size={16} />} />
-            <FilterSelect label="Code area" aria-label="Code area" all="All code areas" data={labels('areas')} value={area} onChange={setArea} />
-            <FilterSelect label="Change kind" aria-label="Change kind" all="All change kinds" data={labels('changeKinds')} value={change} onChange={setChange} />
-            <FilterSelect label="Technology" aria-label="Technology" all="All technologies" data={labels('technologies')} value={technology} onChange={setTechnology} />
-            <FilterSelect label="Tasks tagged" aria-label="Task review concern" all="Any task tag" data={labels('concerns')} value={concern} onChange={setConcern} />
-            <FilterSelect label="Count problems tagged" aria-label="Finding concern" all="Any problem tag" data={findingConcerns} value={findingConcern} onChange={setFindingConcern} />
+            <FilterSelect label="Code area" all="All code areas" data={labels('areas')} value={area} onChange={filterBy('area')} />
+            <FilterSelect label="Change kind" all="All change kinds" data={labels('changeKinds')} value={change} onChange={filterBy('change')} />
+            <FilterSelect label="Technology" all="All technologies" data={labels('technologies')} value={technology} onChange={filterBy('technology')} />
+            <FilterSelect label="Tasks tagged" all="Any task tag" data={labels('concerns')} value={concern} onChange={filterBy('concern')} />
+            <FilterSelect label="Count problems tagged" all="Any problem tag" data={findingConcerns} value={findingConcern} onChange={filterBy('problem')} />
           </div>
           <div className="task-filters-foot">
             <Text size="xs" c="dimmed">{findingConcern ? `Detection counts only the ${plural(concernReferences, `${findingConcern.toLowerCase()} reference`)} on these PRs.` : 'Detection counts every approved reference.'} Filters also narrow the <Link className="filter-link" to="/" hash="scorecard">scorecard</Link> comparison.</Text>
-            <Button variant="default" size="xs" leftSection={<RotateCcw size={13} aria-hidden="true" />} onClick={resetFilters}>Reset filters</Button>
+            <Button variant="default" size="xs" leftSection={<RotateCcw size={13} aria-hidden="true" />} disabled={!activeTaskFilters} onClick={resetFilters}>Reset filters</Button>
           </div>
         </Paper>
         <Tabs defaultValue="catalog" className="task-tabs"><Tabs.List><Tabs.Tab value="catalog" leftSection={<Database size={15} />}>Task catalog</Tabs.Tab><Tabs.Tab value="coverage" leftSection={<Grid3x3 size={15} />}>Coverage gaps</Tabs.Tab></Tabs.List>
@@ -388,8 +389,8 @@ export function Dashboard({ dataset: recorded, page, search, onSearch, now = new
                   {pending > 0 && <Text size="xs" c="dimmed" mt={4}>{pending} awaiting eligibility</Text>}
                   {!!task.preExistingProblems?.length && <Text size="xs" c="dimmed" mt={4}>{plural(task.preExistingProblems.length, 'pre-existing problem')}</Text>}</Table.Td>
                 <Table.Td data-label={foundLabels[band]}><DetectionBar result={meanTaskRecall(board.cards.filter(card => activeIds.includes(card.configurationId)), task.id, band)} /></Table.Td><Table.Td data-label="In comparison">{sharedIds.has(task.id) ? <span className="included-label"><Check size={14} aria-hidden="true" /> Included</span>
-                  : <Tooltip label="At least one selected setup has no result for this PR"><span className="missing-label" tabIndex={0}><CircleDashed size={14} aria-hidden="true" /> Missing results</span></Tooltip>}</Table.Td>
-                <Table.Td className="row-open"><ActionIcon aria-label={`Inspect ${task.repo} PR ${task.pr}`} variant="subtle" color="gray" onClick={open}><ChevronRight size={18} /></ActionIcon></Table.Td></Table.Tr>
+                  : <Tooltip label="At least one selected setup has no result for this PR"><span className="missing-label" tabIndex={0} onClick={event => event.stopPropagation()}><CircleDashed size={14} aria-hidden="true" /> Missing results</span></Tooltip>}</Table.Td>
+                <Table.Td className="row-open"><ActionIcon tabIndex={-1} aria-hidden="true" variant="subtle" color="gray" onClick={open}><ChevronRight size={18} /></ActionIcon></Table.Td></Table.Tr>
             })}</Table.Tbody></Table></Table.ScrollContainer>
             {candidates.some(task => meanTaskRecall(board.cards.filter(card => activeIds.includes(card.configurationId)), task.id, band).annotations.length > 0)
               && <Text size="xs" c="dimmed" mt="sm" className="footnote">A dotted underline marks a mean that counts unresolved detection decisions as zero credit; hover it for the count.</Text>}
@@ -401,7 +402,7 @@ export function Dashboard({ dataset: recorded, page, search, onSearch, now = new
       </section>}
 
       {page === 'methodology' && <section id="methodology" className="methodology-section"><div className="page-head"><Title order={1} className="page-title">How the benchmark is run and judged</Title><Text className="section-lede" maw={620}>How the pull requests were chosen, what each reviewer is shown, who decides what counts as a real problem, and where the method is weak.</Text></div>
-        <div className="methodology-body"><nav className="methodology-toc" aria-label="On this page"><p>On this page</p><a href="#pull-requests">{hero.tasks} pull requests, picked by hand</a><a href="#reviewer-view">What a reviewer is shown</a><a href="#answer-key">The answer key</a><a href="#rulings">Who decides what counts</a><a href="#grading">Grading</a><a href="#scorecard-reports">What the scorecard reports</a><a href="#limits">Known limits</a><a href="#terms">Terms used on the scorecard</a></nav>
+        <div className="methodology-body"><OnThisPage sections={[['pull-requests', `${hero.tasks} pull requests, picked by hand`], ['reviewer-view', 'What a reviewer is shown'], ['answer-key', 'The answer key'], ['rulings', 'Who decides what counts'], ['grading', 'Grading'], ['scorecard-reports', 'What the scorecard reports'], ['limits', 'Known limits'], ['terms', 'Terms used on the scorecard']]} />
         <div className="methodology-grid">
           <article className="principle" id="pull-requests"><span className="principle-icon" aria-hidden="true"><Database size={17} strokeWidth={2} /></span><h2>{hero.tasks} pull requests, picked by hand</h2><p>This edition uses {hero.tasks} pull requests from public open-source projects. They were picked by hand and are not a random sample.</p>
             {lastPush ? <><p>The same pull requests appear in the main edition. Their code changes match, but the information available at the last push differs. We grade the two sets of reviews separately.</p>
@@ -446,14 +447,15 @@ function Limit({ text }: { text: string }) {
 function StatusNotice({ label, limits, unresolved, children }: { label: string; limits: string[]; unresolved: boolean; children: ReactNode }) {
   const title = limits.length ? 'Provisional' : 'Reliability measurements are provisional'
   const summary = <p className="status-summary">{limits.length > 0 && 'Saved reviews, delivery and usage remain available. Unresolved detection outcomes receive zero credit, with an explanation. Measures blocked by missing evidence are unavailable, with their reasons. '}
-    {unresolved && 'Some claim assessments are unresolved. Reliability measurements are provisional.'}</p>
+    {unresolved && !limits.length && 'Some claim assessments are unresolved. Reliability measurements are provisional.'}</p>
   const icon = <Hourglass className="status-icon" size={15} strokeWidth={2} aria-hidden="true" />
   const [open, setOpen] = useState(false)
   const outside = useClickOutside<HTMLDetailsElement>(() => setOpen(false))
   return <aside className="status-notice" aria-label="Result status">
     {limits.length ? <details ref={outside} className="status-details" open={open} onToggle={event => setOpen(event.currentTarget.open)}
+      onBlur={event => { if (event.relatedTarget && !event.currentTarget.contains(event.relatedTarget)) setOpen(false) }}
       onKeyDown={event => { if (event.key === 'Escape') setOpen(false) }}><summary>{icon}<span className="status-title">{title}</span><span className="status-more"><span className="visually-hidden">What is still open ({limits.length})</span><ChevronDown size={14} aria-hidden="true" /></span></summary>
-      <div className="status-body"><strong>{label} · {plural(limits.length, 'open check')}</strong>{summary}<ul>{limits.map(limit => <Limit key={limit} text={limit} />)}</ul>{children}</div></details>
+      <div className="status-body"><strong>{label} · {plural(limits.length, 'open check')}</strong><ul>{limits.map(limit => <Limit key={limit} text={limit} />)}</ul>{children}{summary}</div></details>
       : <div className="status-line">{icon}<span className="status-title"><span className="status-label">{label}</span>{title}</span>{summary}{children}</div>}
   </aside>
 }
@@ -475,12 +477,11 @@ const concerns = ['Security', 'Performance', 'Scalability', 'Architecture', 'Rel
 const anyValue = '*'
 
 // The "All …" choice stands for no filter, so the list always shows which choice is current.
-function FilterSelect({ all, data, value, onChange, ...props }: { label: string; 'aria-label': string; all: string; data: (string | { value: string; label: string })[]; value: string | null; onChange: (value: string | null) => void }) {
+function FilterSelect({ all, data, value, onChange, ...props }: { label: string; all: string; data: (string | { value: string; label: string })[]; value: string | null; onChange: (value: string | null) => void }) {
   return <Select {...props} allowDeselect={false} data={[{ value: anyValue, label: all }, ...data.map(item => typeof item === 'string' ? { value: item, label: item } : item)]} value={value ?? anyValue}
     onChange={next => onChange(next === anyValue ? null : next)} />
 }
 
-const plural = (count: number, word: string) => `${count} ${word}${count === 1 ? '' : 's'}`
 
 export function CoverageMatrix({ tasks }: { tasks: Task[] }) {
   const labels = Array.from(new Set([...concerns, ...tasks.flatMap(task => [...task.profile.concerns, ...task.families.flatMap(family => family.concerns)])]))
@@ -502,3 +503,23 @@ export function CoverageMatrix({ tasks }: { tasks: Task[] }) {
 
 const TaskShape = ({ task }: { task: Task }) => task.shape === 'pending evaluation'
   ? <span className="row-tag task-shape">Pending evaluation</span> : <Text size="xs" c="dimmed" mt={4} maw={340}>{upperFirst(task.shape)}</Text>
+
+function OnThisPage({ sections }: { sections: [id: string, label: string][] }) {
+  const [current, setCurrent] = useState<string>()
+  const ids = sections.map(([id]) => id).join(' ')
+  useEffect(() => {
+    let frame = 0
+    const update = () => {
+      frame = 0
+      const passed = ids.split(' ').filter(id => (document.getElementById(id)?.getBoundingClientRect().top ?? Infinity) < window.innerHeight / 3)
+      setCurrent(passed.at(-1))
+    }
+    const schedule = () => { frame ||= requestAnimationFrame(update) }
+    update()
+    window.addEventListener('scroll', schedule, { passive: true })
+    window.addEventListener('resize', schedule)
+    return () => { cancelAnimationFrame(frame); window.removeEventListener('scroll', schedule); window.removeEventListener('resize', schedule) }
+  }, [ids])
+  return <nav className="methodology-toc" aria-label="On this page"><p>On this page</p>
+    {sections.map(([id, label]) => <a key={id} href={`#${id}`} aria-current={current === id ? 'location' : undefined}>{label}</a>)}</nav>
+}

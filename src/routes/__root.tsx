@@ -1,6 +1,7 @@
-import { createRootRoute, HeadContent, Link, Outlet, Scripts } from '@tanstack/react-router'
+import { createRootRoute, HeadContent, Outlet, Scripts } from '@tanstack/react-router'
 import { ColorSchemeScript, createTheme, MantineProvider, mantineHtmlProps, Popover, SegmentedControl, Select, Tooltip } from '@mantine/core'
 import { ChevronDown } from 'lucide-react'
+import { NotFound } from '../components/SiteHeader'
 import mantineStylesheet from '@mantine/core/styles.css?url'
 import geistStylesheet from '@fontsource-variable/geist/wght.css?url'
 import geistMonoStylesheet from '@fontsource-variable/geist-mono/wght.css?url'
@@ -22,7 +23,7 @@ const theme = createTheme({
     Select: Select.extend({ defaultProps: { rightSection: <ChevronDown size={15} strokeWidth={2} aria-hidden="true" />, rightSectionPointerEvents: 'none', checkIconPosition: 'right',
       comboboxProps: { shadow: 'lg', radius: 'md', offset: 6, transitionProps: { transition: 'pop', duration: 120 } } } }),
     SegmentedControl: SegmentedControl.extend({ defaultProps: { radius: 'md', withItemsBorders: false } }),
-    Tooltip: Tooltip.extend({ defaultProps: { radius: 'md', openDelay: 120 } }),
+    Tooltip: Tooltip.extend({ defaultProps: { radius: 'md', openDelay: 120, events: { hover: true, focus: true, touch: true } } }),
     Popover: Popover.extend({ defaultProps: { shadow: 'lg', radius: 'md' } }),
   },
 })
@@ -37,8 +38,7 @@ export const Route = createRootRoute({
       { name: 'code-review-bench-canary', content: canary }],
     links: [{ rel: 'icon', type: 'image/svg+xml', href: `${import.meta.env.BASE_URL}favicon.svg` }, { rel: 'stylesheet', href: mantineStylesheet }, { rel: 'stylesheet', href: geistStylesheet }, { rel: 'stylesheet', href: geistMonoStylesheet }, { rel: 'stylesheet', href: stylesheet }],
   }),
-  notFoundComponent: () => <main className="mantine-Container-root main-content not-found"><h1 className="page-title">Page not found</h1>
-    <p>This address doesn’t match a page on the site.</p><Link to="/">Open the scorecard</Link></main>,
+  notFoundComponent: NotFound,
   component: () => <html lang="en" {...mantineHtmlProps}><head><ColorSchemeScript defaultColorScheme="auto" /><HeadContent /></head>
     <body><p hidden>{canary}</p><MantineProvider theme={theme} defaultColorScheme="auto"><Outlet /></MantineProvider><Scripts /></body></html>,
 })

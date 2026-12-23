@@ -11,7 +11,7 @@ import type { Axis as ChartAxis, DetectionView, Reading, Summary } from '../lib/
 import type { Configuration } from '../lib/data'
 import { labelSegments, overviewFirstDirection, overviewOrder } from '../lib/scoring'
 import type { LabelSegment, Measure, OverviewColumn, Scorecard } from '../lib/scoring'
-import { Chart, EmptySelection, Mark, seriesColor, SetupName, setupParts } from './Chart'
+import { Chart, EmptySelection, type Highlight, Mark, seriesColor, SetupName, setupParts } from './Chart'
 import { segmentLabels, trueSegments } from './ClaimLabels'
 import { VendorMark } from './VendorMark'
 import { costScaleNote, costText, Glossed, GuideItem, KeyTerms, Notes, notesFor, PeerBadge, Value } from './Reading'
@@ -71,7 +71,7 @@ export function Overview({ ref, onCompare, publishedCount, onRestore, summaries,
 }) {
   const [tipState, setTip] = useState<Tip | null>(null)
   const [picks, setPicks] = useState<string[]>([])
-  const [showMinimums, setShowMinimums] = useState(false)
+  const [highlight, setHighlight] = useState<Highlight | null>(null)
   const [focus, setFocus] = useState<string | null>(null)
   const [pinned, setPinned] = useState<string | null>(null)
   const [opened, setOpened] = useState<Column[]>([])
@@ -79,7 +79,7 @@ export function Overview({ ref, onCompare, publishedCount, onRestore, summaries,
   useImperativeHandle(ref, () => ({
     plotPair(a, b) {
       setPicks([a, b])
-      setShowMinimums(false)
+      setHighlight(null)
       setPinned(null)
       setFocus(null)
       setPlotRevision(revision => revision + 1)
@@ -108,10 +108,12 @@ export function Overview({ ref, onCompare, publishedCount, onRestore, summaries,
   const plottedCosts = summaries.filter(summary => summary.detection !== null && summary.cost !== null)
   const minimums = plottedCosts.filter(summary => summary.card.cost.perTrial.kind === 'atLeast').length
   const canHighlight = minimums > 0 && minimums < plottedCosts.length
+  const highlightButton = (kind: Highlight, label: string) => <button type="button" className="text-button" aria-pressed={highlight === kind}
+    onClick={() => setHighlight(highlight === kind ? null : kind)}>{highlight === kind ? 'Clear highlight' : label}</button>
+  const frontierToggle = plottedCosts.length > 2 && <span className="cost-caveat lead-note">{highlightButton('frontier', 'Nothing cheaper finds more')}</span>
   const costNote = minimums > 0 && <span className="cost-caveat">
     {plottedCosts.length === 1 ? 'Actual cost' : `${minimums} of ${plottedCosts.length} costs`} may be higher.{' '}
-    {canHighlight && <button type="button" className="text-button" aria-pressed={showMinimums}
-      onClick={() => setShowMinimums(!showMinimums)}>{showMinimums ? 'Clear highlight' : 'Show minimums'}</button>}
+    {canHighlight && highlightButton('minimums', 'Show minimums')}
   </span>
   const costScale = logScale(costs.length ? costs : [0.1, 1])
   const times = summaries.flatMap(summary => { const time = measured(summary.card.time.summary); return time ? [time.q1, time.q3] : [] })
@@ -185,21 +187,25 @@ export function Overview({ ref, onCompare, publishedCount, onRestore, summaries,
         <header className="measure-head">
           <div className="lead-title">
             <h3 id="measure-lead" tabIndex={-1}>{!sideBySide && 'Cost vs '}{foundLabels[detection.band]}</h3>
-            <p className="lead-about">{scope}{!sideBySide && costNote && <span className="lead-note">{costNote}</span>}</p>
+            <p className="lead-about">{scope}{!sideBySide && costNote && <span className="lead-note">{costNote}</span>}{!sideBySide && frontierToggle}</p>
           </div>
           {sideBySide && <>
-            <div className="panel-title"><h4>Cost per trial</h4>{costNote && <p>{costNote}</p>}</div>
+            <div className="panel-title"><h4>Cost per trial</h4>{costNote && <p>{costNote}</p>}{frontierToggle && <p>{frontierToggle}</p>}</div>
             <div className="panel-title"><div className="panel-measure"><h4>{secondLabel}</h4>{comparison}</div>{reviewShare}</div>
           </>}
         </header>
-        <Chart key={`${grouping}-${plotRevision}`} onCompare={onCompare} chosen={chosen} onPick={setPicks} highlightMinimums={canHighlight && showMinimums} publishedCount={publishedCount} grouping={grouping} sharedKey={wide === false || sideBySide} summaries={summaries} detection={detection} matching={matching} axis="cost" beside={second} paired={sideBySide} view="tradeoff"
+        <Chart key={`${grouping}-${plotRevision}`} onCompare={onCompare} onShowAll={onTable && (() => onTable('table'))} chosen={chosen} onPick={setPicks} highlight={highlight === 'minimums' && !canHighlight ? null : highlight} publishedCount={publishedCount} grouping={grouping} sharedKey={wide === false || sideBySide} summaries={summaries} detection={detection} matching={matching} axis="cost" beside={second} paired={sideBySide} view="tradeoff"
           comparison={!sideBySide && <header className="comparison-head"><div><h3 id="measure-comparison" tabIndex={-1}>{secondLabel} vs {foundLabels[detection.band]}</h3>{reviewShare}</div>{comparison}</header>} height={chartHeight} onSelect={onSelect} linked={{ id: active, point: setFocus, pin }}
           guide={<><GuideItem label="Terms"><KeyTerms terms={['Review setup', 'Known problem', 'Impact band', 'Problems or PRs weighted equally', 'Refuted or unproven', 'Admitted review']} /></GuideItem>
             <GuideItem label="Comparison">{basis.known} known problems across the shared PRs.{basis.awaiting > 0 && ` ${basis.awaiting} pending candidate${basis.awaiting === 1 ? '' : 's'}.`}</GuideItem>
             {weight(detection, basis) && <GuideItem label="Weight">{weight(detection, basis)}</GuideItem>}
             <GuideItem label="Charts below">Each ranks the setups by one measure, on its own scale; a setup without a value comes last. No single number ranks the setups. Select a setup to open its evidence.</GuideItem></>} />
       </section>
-      <header className="measure-section-head"><h3>At a glance</h3><p>Every chart below sorts the setups by one measure, on its own scale. Full numbers has every value.</p></header>
+    </div>
+    <details className="glance">
+      <summary><span><h3>At a glance</h3><span className="glance-about">Five charts, each sorting the setups by one measure: problems found, problem claims, refuted or unproven, cost and time.</span></span>
+        <span className="glance-toggle"><span className="glance-show">Show charts</span><span className="glance-hide">Hide charts</span><ChevronDown size={15} aria-hidden="true" /></span></summary>
+      <div className="measure-grid">
       {columns.map(column => {
         const panel = panels[column], id = `measure-${column}`
         const clear = column === 'doubt' ? summaries.filter(summary => summary.doubt === 0) : []
@@ -217,7 +223,7 @@ export function Overview({ ref, onCompare, publishedCount, onRestore, summaries,
               <VisuallyHidden role="columnheader">Setup</VisuallyHidden><VisuallyHidden role="columnheader">{panel.title}</VisuallyHidden>
               <span className="measure-ticks" aria-hidden="true">{panel.axis.map(tick => tick.label && <span key={tick.at} data-edge={tick.at <= 0 ? 'start' : tick.at >= 100 ? 'end' : undefined} style={{ left: `${tick.at}%` }}>{tick.label}</span>)}</span>
             </div>
-            {ordered(column).filter(summary => !folded?.has(summary) || summary.configuration.id === active).filter((summary, index) => opened.includes(column) || index < limit || summary.configuration.id === active).map(summary => {
+            {ordered(column).filter(summary => !folded?.has(summary) || summary.configuration.id === pinned).filter((summary, index) => opened.includes(column) || index < limit || summary.configuration.id === pinned).map(summary => {
               const { configuration } = summary
               const cell = readings.get(configuration.id)![column]
               const { draw, more, description } = marks(column, summary)
@@ -236,8 +242,9 @@ export function Overview({ ref, onCompare, publishedCount, onRestore, summaries,
             {opened.includes(column) ? <><ChevronUp size={14} aria-hidden="true" />Show fewer</> : <><ChevronDown size={14} aria-hidden="true" />Show all {summaries.length} setups</>}</button>}
         </section>
       })}
-    </div>
-    <Notes notes={notes} />
+      </div>
+      <Notes notes={notes} />
+    </details>
     {tipState && <div className={tipState.below ? 'chart-tip below' : 'chart-tip'} role="presentation" style={{ left: tipState.left, top: tipState.top }}>
       <strong><SetupName configuration={tipState.configuration} mark={false} /></strong>
       {tipState.lines.map(line => <span key={line.label} className="tip-row"><span className="tip-label">{line.label}</span><b>{line.value}</b>{line.note && <span className="tip-note">{line.note}</span>}</span>)}</div>}
