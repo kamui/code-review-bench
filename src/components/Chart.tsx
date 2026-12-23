@@ -222,19 +222,20 @@ export function Chart({ chosen = [], onPick, onCompare, highlightMinimums, publi
     <CompareIcon size={14} aria-hidden="true" />{phoneKey ? ['Compare', 'Find B', 'Compare A/B'][chosen.length] : compareLabel}
   </button>
   const menuLabel = pinned ? `Pick B from another ${grouping}` : `Find ${grouping}`
-  const groupMenu = phoneKey && <Menu position="top-start" width="min(358px, 100vw - 24px)" returnFocus={false} middlewares={{ flip: true, shift: true, size: { padding: 12, apply: ({ availableHeight, elements }) => {
+  const groupMenu = phoneKey && <Menu position="top-start" width="min(358px, 100vw - 24px)" withInitialFocusPlaceholder={false} returnFocus={false} middlewares={{ flip: true, shift: true, size: { padding: 12, apply: ({ availableHeight, elements }) => {
     elements.floating.style.maxHeight = `${Math.min(availableHeight, 500)}px`
   } } }} onClose={() => menuRef.current?.focus({ preventScroll: true })}>
     <Menu.Target><button ref={menuRef} type="button" className="find-group" aria-label={menuLabel}>
       {!pinned && lineKey}{menuLabel}<ChevronDown size={14} aria-hidden="true" />
     </button></Menu.Target>
-    <Menu.Dropdown className="group-list">
-      <Menu.Label>Most found per {grouping} · cost per trial</Menu.Label>
+    <Menu.Dropdown className="group-list" aria-description={`Highest detection per ${grouping} and cost per trial. Min means actual cost may be higher.`}>
+      <Menu.Label aria-hidden="true">Most found per {grouping} · cost per trial</Menu.Label>
       {[...tops].filter(([group]) => group !== pinned).sort(([, a], [, b]) => groupName(a.summary.configuration).localeCompare(groupName(b.summary.configuration), 'en', { ignorePunctuation: true, numeric: true })).map(([group, top]) => {
         const { configuration } = top.summary
+        const parts = setupParts(configuration)
+        const detail = [parts[other], parts.effort].filter(Boolean).join(' · ')
         const price = formatMetric('cost', top.x, top.starred)
-        return <Menu.Item key={group} aria-label={groupName(configuration)}
-          aria-description={`${percent(top.y)} found, ${top.bounded ? 'at least ' : ''}${price} per trial with ${setupParts(configuration)[other]}`}
+        return <Menu.Item key={group} aria-description={deliveryNote(top.summary)}
           leftSection={<Mark configuration={configuration} color={seriesColor(configuration, grouping)} />}
           onClick={() => {
             setPinnedGroup(group)
@@ -246,7 +247,8 @@ export function Chart({ chosen = [], onPick, onCompare, highlightMinimums, publi
             })
           }}>
           <span className="group-option"><span>{groupName(configuration)}</span><b>{percent(top.y)}</b>
-            <span>{top.bounded && <small>Min </small>}{price}</span>
+            <span>{top.bounded && <small>{minimum('')}</small>}{price}</span>
+            <span className="group-detail">{detail}<Undelivered summary={top.summary} /></span>
           </span>
         </Menu.Item>
       })}
@@ -275,7 +277,7 @@ export function Chart({ chosen = [], onPick, onCompare, highlightMinimums, publi
       {valuesFor(point).map(({ on, text, reason, bounded }) => <span key={on} className="key-value" title={reason}>{bounded && <span className="minimum">{minimum('')}</span>}{text}</span>)}
     </>
     const groupLabel = <>{groupCount}{total && ` of ${total}`} {grouping}{(total ?? groupCount) !== 1 && 's'}{tops.size > groupCount ? ` · ${tops.size} editions` : ' plotted'}</>
-    const rowGuide = `Each row shows the setup with the highest detection rate for that ${grouping}, and its cost.`
+    const rowGuide = `Values are for each ${grouping}’s highest-detection setup.`
     const affected = 'Affected reviews contain a refuted or unproven claim.'
     const costKey = axes.includes('cost')
     const costDetails = costKey && !sharedKey
@@ -321,7 +323,7 @@ export function Chart({ chosen = [], onPick, onCompare, highlightMinimums, publi
           <span>One dot per setup. {rowGuide}</span>
         </div>}
       </div>}
-      {phoneKey && !selectedOnly && <p className="key-scope">Values are for each {grouping}’s highest-detection setup.</p>}
+      {phoneKey && !selectedOnly && <p className="key-scope">{rowGuide}</p>}
       {costKey && !phoneKey && chosen.length > 0 && <div className="compare-bar">{choices}{compare}</div>}
       {paired && boundNote}
       <div className="key-heading"><span>{groupLabel}</span>{sharedKey && <span className="key-secondary">{byModel ? 'Method' : 'Model'}</span>}<span>{sortHeading('detection', 'Found')}</span>
@@ -461,8 +463,13 @@ export function Chart({ chosen = [], onPick, onCompare, highlightMinimums, publi
 }
 
 /** A trial without an admitted review counts as catching nothing, so a gap changes how to read the rate. */
-function Undelivered({ summary: { admitted, trials } }: { summary: Summary }) {
-  return admitted < trials && <span className="undelivered" title={`${trials - admitted} of ${trials} trials delivered no usable review and count as catching nothing.`}> · {admitted}/{trials} reviews</span>
+function deliveryNote({ admitted, trials }: Summary) {
+  if (admitted < trials) return `${trials - admitted} of ${trials} trials delivered no usable review and count as catching nothing.`
+}
+
+function Undelivered({ summary }: { summary: Summary }) {
+  const note = deliveryNote(summary)
+  return note && <span className="undelivered" title={note}> · {summary.admitted}/{summary.trials} reviews</span>
 }
 
 const Marked = ({ text }: { text: string }) => isMinimum(text) ? <><span className="minimum">{minimum('')}</span>{text.slice(minimum('').length)}</> : text

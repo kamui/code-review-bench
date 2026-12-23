@@ -381,6 +381,8 @@ describe('overview', () => {
     expect(keys[0]).toContain('aria-label="Compare A/B"')
     expect(keys[0]?.match(/from comparison"/g)).toHaveLength(2)
     expect(text(keys[1]!)).toContain('Found Time')
+    expect(text(keys[1]!)).toContain('Values are for each model’s highest-detection setup.')
+    expect(text(keys[1]!)).not.toContain('and its cost')
     expect(keys[1]).not.toContain('Compare A/B')
   })
 
