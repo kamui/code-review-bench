@@ -65,6 +65,16 @@ describe('label placement', () => {
     expect(label?.y).toBe(58)
   })
 
+  test('shifts a label above an edge point when the direct route is blocked', () => {
+    const bounds = { left: 0, top: 0, right: 200, bottom: 100 }
+    const [label] = placeLabels([{ id: 'edge', x: 196, y: 62, width: 100, height: 14 }],
+      [{ left: 80, top: 45, right: 175, bottom: 85 }], bounds, [12, 28])
+    expect(label?.anchor).toBe('middle')
+    expect(label?.leader).toBe(true)
+    expect(label?.box.right).toBeLessThanOrEqual(bounds.right)
+    expect(label?.box.bottom).toBeLessThan(45)
+  })
+
   test('never overlaps marks or other labels and drops labels with no free position', () => {
     const bounds = { left: 0, top: 0, right: 200, bottom: 100 }
     const marks = [{ left: 44, top: 44, right: 56, bottom: 56 }, { left: 52, top: 44, right: 64, bottom: 56 }]
@@ -107,16 +117,12 @@ describe('tooltip placement', () => {
     const tip = plotTip(shell, rect(475, 260, 10, 10), size, 600, { ...empty, peers, labels: [rect(400, 100, 110, 440)] })
     expect(tip?.left).toBeGreaterThan(510)
   })
-  test('uses the space above the plot before hiding the key or a labeled point', () => {
+  test('keeps the heading clear and uses the key side when labels fill the plot', () => {
     const plot = rect(0, 280, 600, 400)
     const labels = [rect(0, 325, 600, 300)]
-    const tip = plotTip(shell, rect(520, 310, 10, 10), size, 700, { ...empty, plot, ceiling: 60, labels })!
-    expect(tip.left + size.width).toBeLessThanOrEqual(plot.right)
-    expect(tip.top).toBeGreaterThanOrEqual(60)
-    expect(tip.top + size.height).toBeLessThan(310)
-    const limited = plotTip(shell, rect(520, 310, 10, 10), size, 700, { ...empty, plot, ceiling: 260, labels })!
-    expect(limited.top).toBeGreaterThanOrEqual(260)
-    expect(limited.left).toBeGreaterThanOrEqual(plot.right)
+    const tip = plotTip(shell, rect(520, 310, 10, 10), size, 700, { ...empty, plot, labels })!
+    expect(tip.top).toBeGreaterThanOrEqual(plot.top)
+    expect(tip.left).toBeGreaterThanOrEqual(plot.right)
   })
   test('keeps a tooltip near its mark even when distant space has fewer dots', () => {
     const dots = [rect(180, 265, 9, 9), rect(790, 265, 9, 9)]

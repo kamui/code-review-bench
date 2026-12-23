@@ -102,17 +102,19 @@ export function placeLabels(requests: LabelRequest[], obstacles: Box[], bounds: 
   const labels = previous.map(label => label.box)
   const placed: LabelPlacement[] = []
   for (const request of requests) {
+    const half = request.width / 2 + 2
+    const centerOffset = Math.max(bounds.left + half, Math.min(request.x, bounds.right - half)) - request.x
     const found = distances.flatMap(distance => {
       const diagonal = distance * 0.72
       const candidates: [number, number, LabelPlacement['anchor']][] = [
         [distance, 0, 'start'], [-distance, 0, 'end'], [diagonal, -diagonal, 'start'], [diagonal, diagonal, 'start'],
-        [-diagonal, -diagonal, 'end'], [-diagonal, diagonal, 'end'], [0, -distance - 2, 'middle'], [0, distance + 2, 'middle'],
+        [-diagonal, -diagonal, 'end'], [-diagonal, diagonal, 'end'], [centerOffset, -distance - 2, 'middle'], [centerOffset, distance + 2, 'middle'],
       ]
       return candidates.map(([dx, dy, anchor]) => {
         const x = request.x + dx, y = request.y + dy
         const left = anchor === 'start' ? x : anchor === 'end' ? x - request.width : x - request.width / 2
         const box = { left: left - 2, top: y - request.height / 2 - 1, right: left + request.width + 2, bottom: y + request.height / 2 + 1 }
-        return { id: request.id, x, y, anchor, box, leader: distance > 12 }
+        return { id: request.id, x, y, anchor, box, leader: distance > 12 || (anchor === 'middle' && dx !== 0) }
       })
     }).find(({ box, leader, x, y }) => {
       if (box.left < bounds.left || box.right > bounds.right || box.top < bounds.top || box.bottom > bounds.bottom) return false
@@ -149,12 +151,12 @@ export function groupPaths<T extends { x: number; y: number }>(points: T[], key:
 export type TipPlace = { left: number; top: number; below: boolean }
 
 export function plotTip(shell: Box, mark: Box, size: { width: number; height: number }, viewport: number,
-  { plot, labels, dots, peers, ceiling = plot.top }: { plot: Box; ceiling?: number; labels: Box[]; dots: Box[]; peers: Box[] }) {
+  { plot, labels, dots, peers }: { plot: Box; labels: Box[]; dots: Box[]; peers: Box[] }) {
   const { width, height } = size
   const gap = 12
   const x = (mark.left + mark.right) / 2, y = (mark.top + mark.bottom) / 2
   const maxTop = Math.max(0, viewport - height - gap)
-  const minTop = Math.min(maxTop, Math.max(gap, ceiling, plot.top - height))
+  const minTop = Math.min(maxTop, Math.max(gap, plot.top))
   const right = shell.right - width
   const lefts = new Set([shell.left, right, plot.left, plot.right - width, x - width / 2, mark.left - gap - width, mark.right + gap])
   const tops = new Set([minTop, maxTop, plot.bottom - height, y - height / 2, mark.top - gap - height, mark.bottom + gap])

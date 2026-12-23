@@ -291,7 +291,7 @@ Each dot represents a setup. “By model” groups setups that use the same mode
 
 On desktop the stacked cost chart shows “Found”, “Cost” and “Affected” together, even when the second chart shows time or another measure. “Affected” explains which reviews count. On phones, Filters includes the skill experiment switch. When experiments are on, the chip above the chart turns them off.
 
-Expand a group in the cost key and use “Pick A” to choose a setup. Use “Pick B” to choose another from the same group or a different one, then select “Compare A/B”. Switching between model and method keeps both choices. Removing a setup with filters also removes it from the pair.
+Expand a group in the cost key and use “Pick A” to choose a setup. Use “Pick B” to choose another from the same group or a different one, then select “Compare A/B”. On phones, “Pick B from another model” opens the other groups without clearing A. Switching between model and method keeps both choices. Removing a setup with filters also removes it from the pair.
 
 Choose “Compare setups” in the cost key or “Compare” below the phone plot to open a pair. Highlighting a group starts the comparison with the first two setups shown for that group when available. Without a highlight, the comparison reuses the saved pair or starts with the first two setups in detection order. “Charts” returns to the plot. The setup fields accept full method names even when the phone shows a shorter label.
 
