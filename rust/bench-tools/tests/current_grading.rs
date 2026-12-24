@@ -8,8 +8,8 @@ use bench_tools::sha256::hex_digest;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
-use std::sync::mpsc::channel;
-use std::time::Duration;
+use std::sync::mpsc::{TryRecvError, channel};
+use std::time::{Duration, Instant};
 
 fn root(name: &str) -> PathBuf {
     let path = std::env::temp_dir().join(format!("{name}-{}", std::process::id()));
@@ -229,5 +229,50 @@ fn a_pinned_fifo_never_holds_up_validation() {
     assert!(malformed.starts_with("current claim: "), "{malformed}");
     let pinned = validated_in_time(&root, claims(&fifo));
     assert!(pinned.ends_with("fifo: not a regular file"), "{pinned}");
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn a_fifo_swapped_in_during_a_read_never_holds_up_validation() {
+    let directory = linked_record("swapped-fifo");
+    let attempts = directory.join(ATTEMPT).parent().unwrap().to_path_buf();
+    std::fs::rename(directory.join(ATTEMPT), attempts.join("filed.json")).unwrap();
+    nix::unistd::mkfifo(&attempts.join("fifo"), nix::sys::stat::Mode::S_IRWXU).unwrap();
+    let lead_to = {
+        let (next, attempt) = (attempts.join("next"), directory.join(ATTEMPT));
+        move |name: &str| {
+            std::os::unix::fs::symlink(name, &next).unwrap();
+            std::fs::rename(&next, &attempt).unwrap();
+        }
+    };
+    lead_to("filed.json");
+
+    let root = opened(&directory);
+    let claims = claims(&pin(REVIEW, r#"{"items": [{"text": "a"}]}"#));
+    let (send, receive) = channel();
+    std::thread::spawn(move || {
+        for _ in 0..500 {
+            send.send(validate(&root, &claims)).unwrap();
+        }
+    });
+    let mut finished = 0;
+    let mut last = Instant::now();
+    loop {
+        lead_to("fifo");
+        lead_to("filed.json");
+        match receive.try_recv() {
+            Ok(result) => {
+                if result.is_err() {
+                    let refused = message(result);
+                    assert!(refused.ends_with(": not a regular file"), "{refused}");
+                }
+                finished += 1;
+                last = Instant::now();
+            }
+            Err(TryRecvError::Empty) => assert!(last.elapsed() < Duration::from_secs(10)),
+            Err(TryRecvError::Disconnected) => break,
+        }
+    }
+    assert_eq!(finished, 500);
     std::fs::remove_dir_all(directory).unwrap();
 }

@@ -1,14 +1,15 @@
 //! Files one command reads more than once. A pinned review is named by its claims, its grades and its batch's
 //! fingerprint, and each of them hashes and parses it.
 
-use super::{R, cannot_read, unreadable};
+use super::{R, cannot_read, eq, unreadable};
 use crate::pyjson::Value;
-use crate::pytext::PyPath;
+use crate::pytext::{self, PyPath};
 use crate::pyvalue::{self, Raised};
 use crate::sha256;
 use std::collections::HashMap;
-use std::fs::Metadata;
-use std::os::unix::fs::MetadataExt;
+use std::fs::{File, Metadata};
+use std::io::Read;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -27,18 +28,21 @@ struct Identity {
 }
 
 impl Identity {
-    fn of(path: &PyPath) -> Option<Self> {
-        metadata(path).as_ref().and_then(Self::read)
+    /// The file `path` leads to now.
+    fn at(path: &PyPath) -> Option<Self> {
+        std::fs::metadata(path.to_path_buf())
+            .ok()
+            .map(|found| Self::of(&found))
     }
 
-    fn read(found: &Metadata) -> Option<Self> {
-        found.is_file().then(|| Self {
+    fn of(found: &Metadata) -> Self {
+        Self {
             device: found.dev(),
             inode: found.ino(),
             size: found.size(),
             modified: (found.mtime(), found.mtime_nsec()),
             changed: (found.ctime(), found.ctime_nsec()),
-        })
+        }
     }
 
     fn settled(&self, at: SystemTime) -> bool {
@@ -49,8 +53,43 @@ impl Identity {
     }
 }
 
-fn metadata(path: &PyPath) -> Option<Metadata> {
-    std::fs::metadata(path.to_path_buf()).ok()
+/// The file at `path`, open for reading. Only an open file can be refused by its type: whatever the path led to
+/// before may have been replaced. Without `O_NONBLOCK`, opening a FIFO waits for a writer.
+fn open(path: &PyPath) -> pyvalue::Py<File> {
+    if path.as_bytes().contains(&0) {
+        return Err(Raised::Value("embedded null byte".into()));
+    }
+    let file = File::options()
+        .read(true)
+        .custom_flags(nix::libc::O_NONBLOCK)
+        .open(path.to_path_buf())
+        .map_err(|error| failed(path, &error))?;
+    let found = file.metadata().map_err(|error| failed(path, &error))?;
+    if !found.is_file() && !found.is_dir() {
+        return Err(Raised::Os("not a regular file".into()));
+    }
+    Ok(file)
+}
+
+fn failed(path: &PyPath, error: &std::io::Error) -> Raised {
+    Raised::Os(pytext::os_error(error, path.as_bytes()))
+}
+
+/// The bytes of an open file, with its identity when that can stand for them: it was settled at `at`, stayed the same
+/// throughout the read, and belongs to the file `path` leads to afterwards.
+fn read(file: File, path: &PyPath, at: SystemTime) -> pyvalue::Py<(Vec<u8>, Option<Identity>)> {
+    let identity = || {
+        file.metadata()
+            .map(|found| Identity::of(&found))
+            .map_err(|error| failed(path, &error))
+    };
+    let before = identity()?;
+    let mut bytes = Vec::new();
+    (&file)
+        .read_to_end(&mut bytes)
+        .map_err(|error| failed(path, &error))?;
+    let unchanged = identity()? == before && Identity::at(path) == Some(before);
+    Ok((bytes, (unchanged && before.settled(at)).then_some(before)))
 }
 
 struct Known {
@@ -85,9 +124,7 @@ impl Files {
             Raised::Os(message) => cannot_read(path.as_bytes(), &message),
             other => other.into(),
         })?;
-        let sha256 = sha256::hex_digest(&bytes);
-        self.keep(path, identity, |known| known.sha256 = Some(sha256.clone()));
-        Ok(sha256)
+        Ok(self.digest(path, &bytes, identity))
     }
 
     /// `read_json(path)`.
@@ -98,8 +135,58 @@ impl Files {
         let (bytes, identity) = self
             .contents(path)
             .map_err(|raised| unreadable(path, raised))?;
+        self.parsed(path, &bytes, identity)
+    }
+
+    /// `json` of a file whose hash is `sha256`, or `None` when it has another. The hash and the document come from the
+    /// same bytes, which `sha256` followed by `json` cannot promise.
+    pub(super) fn pinned_json(&self, path: &PyPath, sha256: &Value) -> R<Option<Arc<Value>>> {
+        let document = self.known(path, |known| {
+            let hash = known.sha256.clone()?;
+            eq(&Value::Str(hash), sha256).then(|| known.document.clone())?
+        });
+        if document.is_some() {
+            return Ok(document);
+        }
+        let Some((bytes, identity)) = self.pinned(path, sha256)? else {
+            return Ok(None);
+        };
+        self.parsed(path, &bytes, identity).map(Some)
+    }
+
+    /// `Path.read_text(encoding="utf-8")` of a file whose hash is `sha256`, or `None` when it has another.
+    pub(super) fn pinned_text(&self, path: &PyPath, sha256: &Value) -> R<Option<String>> {
+        let Some((bytes, _)) = self.pinned(path, sha256)? else {
+            return Ok(None);
+        };
+        Ok(Some(pyvalue::decoded(&bytes)?))
+    }
+
+    fn pinned(&self, path: &PyPath, sha256: &Value) -> R<Option<(Vec<u8>, Option<Identity>)>> {
+        let (bytes, identity) = self
+            .contents(path)
+            .map_err(|raised| unreadable(path, raised))?;
+        let hash = self.digest(path, &bytes, identity);
+        Ok(eq(&Value::Str(hash), sha256).then_some((bytes, identity)))
+    }
+
+    /// The hash of bytes just read, taken from an earlier read of the same unchanged file when there was one.
+    fn digest(&self, path: &PyPath, bytes: &[u8], identity: Option<Identity>) -> String {
+        let earlier = identity.and_then(|identity| {
+            let read = self.read.lock().unwrap();
+            let known = read.get(path.as_bytes())?;
+            (known.identity == identity).then(|| known.sha256.clone())?
+        });
+        earlier.unwrap_or_else(|| {
+            let sha256 = sha256::hex_digest(bytes);
+            self.keep(path, identity, |known| known.sha256 = Some(sha256.clone()));
+            sha256
+        })
+    }
+
+    fn parsed(&self, path: &PyPath, bytes: &[u8], identity: Option<Identity>) -> R<Arc<Value>> {
         let document =
-            Arc::new(pyvalue::load_bytes(&bytes).map_err(|raised| unreadable(path, raised))?);
+            Arc::new(pyvalue::load_bytes(bytes).map_err(|raised| unreadable(path, raised))?);
         self.keep(path, identity, |known| {
             known.document = Some(document.clone());
         });
@@ -112,7 +199,7 @@ impl Files {
             let known = read.get(path.as_bytes())?;
             (known.identity, part(known)?)
         };
-        (Identity::of(path) == Some(identity)).then_some(found)
+        (Identity::at(path) == Some(identity)).then_some(found)
     }
 
     fn keep(&self, path: &PyPath, identity: Option<Identity>, set: impl Fn(&mut Known)) {
@@ -133,23 +220,9 @@ impl Files {
         set(known);
     }
 
-    /// The file's bytes, with the identity it had throughout the read when that identity can stand for them. A FIFO
-    /// or device is refused, since reading one can wait forever.
     fn contents(&self, path: &PyPath) -> pyvalue::Py<(Vec<u8>, Option<Identity>)> {
         let at = (self.clock)();
-        let found = metadata(path);
-        if found
-            .as_ref()
-            .is_some_and(|found| !found.is_file() && !found.is_dir())
-        {
-            return Err(Raised::Os("not a regular file".into()));
-        }
-        let before = found.as_ref().and_then(Identity::read);
-        let bytes = pyvalue::read_bytes(path)?;
-        let identity = before.filter(|identity| {
-            identity.settled(at) && Identity::of(path).as_ref() == Some(identity)
-        });
-        Ok((bytes, identity))
+        read(open(path)?, path, at)
     }
 }
 
@@ -157,6 +230,13 @@ impl Files {
 mod tests {
     use super::*;
     use std::fs;
+    use std::path::PathBuf;
+
+    fn scratch(name: &str) -> PathBuf {
+        let directory = crate::test_scratch(name).join(std::process::id().to_string());
+        fs::create_dir_all(&directory).unwrap();
+        directory.canonicalize().unwrap()
+    }
 
     #[test]
     fn a_file_changed_within_two_seconds_of_its_read_is_not_kept() {
@@ -176,9 +256,7 @@ mod tests {
 
     #[test]
     fn a_file_is_read_again_once_it_changes() {
-        let directory = crate::test_scratch("current-files").join(std::process::id().to_string());
-        fs::create_dir_all(&directory).unwrap();
-        let directory = directory.canonicalize().unwrap();
+        let directory = scratch("current-files");
         let root = PyPath::new(directory.as_os_str().as_encoded_bytes());
         let file = directory.join("review.json");
         let path = root.join(b"review.json");
@@ -216,6 +294,55 @@ mod tests {
         fs::remove_file(&file).unwrap();
         assert!(files.sha256(&path).is_err());
         assert!(files.json(&path).is_err());
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn a_file_swapped_in_for_the_open_is_not_kept_as_the_file_swapped_back() {
+        let directory = scratch("current-files-swapped");
+        let path = PyPath::new(directory.as_os_str().as_encoded_bytes()).join(b"attempt.json");
+        let lead_to = |name: &str| {
+            let _ = fs::remove_file(path.to_path_buf());
+            std::os::unix::fs::symlink(name, path.to_path_buf()).unwrap();
+        };
+        fs::write(directory.join("a"), "[1]").unwrap();
+        fs::write(directory.join("b"), "[2]").unwrap();
+        let later = SystemTime::now() + Duration::from_secs(60);
+
+        lead_to("b");
+        let opened = open(&path).unwrap();
+        lead_to("a");
+        let (bytes, identity) = read(opened, &path, later).unwrap();
+        assert_eq!(bytes, b"[2]");
+        assert!(identity.is_none());
+
+        let (bytes, identity) = read(open(&path).unwrap(), &path, later).unwrap();
+        assert_eq!(bytes, b"[1]");
+        assert!(identity.is_some());
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn a_pinned_file_is_read_as_the_bytes_its_hash_names() {
+        let directory = scratch("current-files-pinned");
+        let path = PyPath::new(directory.as_os_str().as_encoded_bytes()).join(b"review.json");
+        let hash = |text: &str| Value::Str(sha256::hex_digest(text.as_bytes()));
+        let files = Files {
+            clock: || SystemTime::now() + Duration::from_secs(60),
+            ..Files::default()
+        };
+        fs::write(path.to_path_buf(), "[1]").unwrap();
+        assert!(eq(&Value::Str(files.sha256(&path).unwrap()), &hash("[1]")));
+        let document = files.pinned_json(&path, &hash("[1]")).unwrap().unwrap();
+        assert_eq!(document.py_str(), "[1]");
+        let again = files.pinned_json(&path, &hash("[1]")).unwrap().unwrap();
+        assert!(Arc::ptr_eq(&document, &again));
+
+        fs::write(path.to_path_buf(), "[2, 3]").unwrap();
+        assert!(files.pinned_json(&path, &hash("[1]")).unwrap().is_none());
+        assert!(files.pinned_text(&path, &hash("[1]")).unwrap().is_none());
+        let text = files.pinned_text(&path, &hash("[2, 3]")).unwrap();
+        assert_eq!(text.as_deref(), Some("[2, 3]"));
         fs::remove_dir_all(directory).unwrap();
     }
 }

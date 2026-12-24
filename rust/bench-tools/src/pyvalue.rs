@@ -371,7 +371,8 @@ pub fn read_text(path: &PyPath) -> Py<String> {
     decoded(&read_bytes(path)?)
 }
 
-fn decoded(bytes: &[u8]) -> Py<String> {
+/// `read_text` of a file whose contents are `bytes`.
+pub fn decoded(bytes: &[u8]) -> Py<String> {
     let text = pytext::decode_utf8(bytes).map_err(Raised::Value)?;
     Ok(pytext::universal_newlines(&text))
 }

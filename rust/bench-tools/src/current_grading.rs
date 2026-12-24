@@ -425,6 +425,13 @@ pub fn file_hash(path: &PyPath) -> R<String> {
     }
 }
 
+fn hash_changed<T>(pin: &Value) -> R<T> {
+    inconsistent(format!(
+        "source hash changed: {}",
+        item(pin, "path")?.py_str()
+    ))
+}
+
 /// An embedded schema and the validator that keeps its compiled patterns.
 struct Schema {
     document: Value,
@@ -455,9 +462,22 @@ impl Root {
         self.files.json(path)
     }
 
-    /// `read_json(resolve_pin(pin))`.
+    /// `read_json(resolve_pin(pin))`, parsed from the bytes whose hash was checked.
     fn pinned_json(&self, pin: &Value) -> R<Arc<Value>> {
-        self.json(&self.resolve_pin(pin)?)
+        self.pinned_json_at(&self.local_value(item(pin, "path")?)?, pin)
+    }
+
+    /// `pinned_json` of a pin already resolved to `path`.
+    fn pinned_json_at(&self, path: &PyPath, pin: &Value) -> R<Arc<Value>> {
+        let document = self.files.pinned_json(path, item(pin, "sha256")?)?;
+        document.map_or_else(|| hash_changed(pin), Ok)
+    }
+
+    /// `resolve_pin(pin).read_text(encoding="utf-8")`, decoded from the bytes whose hash was checked.
+    fn pinned_text(&self, pin: &Value) -> R<String> {
+        let path = self.local_value(item(pin, "path")?)?;
+        let text = self.files.pinned_text(&path, item(pin, "sha256")?)?;
+        text.map_or_else(|| hash_changed(pin), Ok)
     }
 
     /// `local_path(name, root)`: a path strictly inside the repository.
@@ -496,10 +516,9 @@ impl Root {
 
     /// `resolve_pin(pin, root)`: the pinned file, refused when its bytes changed.
     pub fn resolve_pin(&self, pin: &Value) -> R<PyPath> {
-        let name = item(pin, "path")?;
-        let path = self.local_value(name)?;
+        let path = self.local_value(item(pin, "path")?)?;
         if !eq(&Value::Str(self.files.sha256(&path)?), item(pin, "sha256")?) {
-            return inconsistent(format!("source hash changed: {}", name.py_str()));
+            return hash_changed(pin);
         }
         Ok(path)
     }
@@ -932,7 +951,7 @@ fn attempt_facts(
         let relative = beside(root, path, item(normalized, "path")?)?;
         let review_path = root.local(relative.as_bytes())?;
         review = root.pin_file(&review_path)?;
-        let document = root.json(&review_path)?;
+        let document = root.pinned_json_at(&review_path, &review)?;
         require(
             eq(
                 get(&document, "parse_status")?,
@@ -1267,8 +1286,7 @@ pub fn inventory_from(root: &Root, registry_name: &[u8]) -> R<Value> {
                 "path".into(),
                 Value::Str(concat_text("bench/", item(correction, "path")?)?),
             );
-            let receipt = root.resolve_pin(&Value::Object(pin))?;
-            let billing = read_json(&receipt)?;
+            let billing = root.pinned_json(&Value::Object(pin))?;
             let wanted = obj(vec![("run", run_value.clone()), ("arm", arm_value.clone())]);
             require(
                 pyvalue::contains(item(&billing, "sources")?, &wanted)?,
@@ -1719,7 +1737,7 @@ pub fn source_item(root: &Root, link: &Value, target: &Value) -> R<(Value, Value
         *item_text == spelled,
         "claim source item id is not canonical",
     )?;
-    let document = root.json(&path)?;
+    let document = root.pinned_json_at(&path, review)?;
     let items = item(&document, "items")?;
     let count = length(items)?;
     let below = negative
@@ -1809,8 +1827,9 @@ pub(crate) fn confirmed_serious(root: &Root, decision: &Value) -> R<bool> {
         if !independent(check, true)? {
             continue;
         }
-        let source = root.resolve_pin(item(check, "source")?)?;
-        let Ok(before) = read_json(&source) else {
+        let pin = item(check, "source")?;
+        let source = root.resolve_pin(pin)?;
+        let Ok(before) = root.pinned_json_at(&source, pin) else {
             continue;
         };
         if before.as_object().is_none()
@@ -2075,7 +2094,7 @@ fn validate_sources(root: &Root, documents: &Documents, selected: &Value) -> R<S
                     item(decision, "id")?.py_str()
                 ),
             )?;
-            let receipt = pyvalue::read_text(&root.resolve_pin(item(decision, "receipt")?)?)?;
+            let receipt = root.pinned_text(item(decision, "receipt")?)?;
             require(
                 pyvalue::contains(&Value::Str(receipt), item(decision, "receipt_scope")?)?,
                 format!(
@@ -2486,7 +2505,7 @@ fn validate_sources(root: &Root, documents: &Documents, selected: &Value) -> R<S
         )?;
         seen.push(key.clone());
         let scope = item(ruling, "receipt_scope")?;
-        let receipt = pyvalue::read_text(&root.resolve_pin(item(ruling, "receipt")?)?)?;
+        let receipt = root.pinned_text(item(ruling, "receipt")?)?;
         require(
             pyvalue::contains(&Value::Str(receipt), scope)?,
             format!("{ruling_id}: ruling scope is not in saved receipt"),
