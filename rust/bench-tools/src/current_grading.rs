@@ -437,7 +437,6 @@ pub struct Root {
     pub(crate) repo: ruling::Repo,
     schemas: Mutex<HashMap<&'static str, Arc<Mutex<Schema>>>>,
     files: files::Files,
-    sources: Mutex<Option<Arc<Sources>>>,
 }
 
 impl Root {
@@ -448,7 +447,6 @@ impl Root {
             path,
             schemas: Mutex::default(),
             files: files::Files::default(),
-            sources: Mutex::default(),
         })
     }
 
@@ -499,21 +497,8 @@ impl Root {
     /// `resolve_pin(pin, root)`: the pinned file, refused when its bytes changed.
     pub fn resolve_pin(&self, pin: &Value) -> R<PyPath> {
         let name = item(pin, "path")?;
-        let known = name
-            .as_str()
-            .and_then(|name| self.files.pinned(&self.path, name));
-        let (path, sha256) = match known {
-            Some(known) => known,
-            None => {
-                let path = self.local_value(name)?;
-                let sha256 = self.files.sha256(&path)?;
-                if let Some(name) = name.as_str() {
-                    self.files.pin(name, &path);
-                }
-                (path, sha256)
-            }
-        };
-        if !eq(&Value::Str(sha256), item(pin, "sha256")?) {
+        let path = self.local_value(name)?;
+        if !eq(&Value::Str(self.files.sha256(&path)?), item(pin, "sha256")?) {
             return inconsistent(format!("source hash changed: {}", name.py_str()));
         }
         Ok(path)
@@ -1984,95 +1969,28 @@ const OUTCOMES: [(&str, &[&str]); 5] = [
     ),
 ];
 
-/// The documents a batch is graded against, which filing a grade does not change.
-const SOURCES: [&str; 4] = ["reference", "adjudication", "claim", "credit"];
-
-/// The sources a command validated last against its inventory, by what they hold.
+/// The catalog, rulings and claims that candidates and grades are checked against.
 struct Sources {
-    selected: Value,
-    documents: [Value; 4],
     tasks: Dict,
     references: Dict,
     decisions: Dict,
     claims: Dict,
 }
 
-/// Whether two values are written alike. Python's equality holds `1`, `1.0` and `True` equal, which a schema does not.
-fn identical(left: &Value, right: &Value) -> bool {
-    match (left, right) {
-        (Value::Null, Value::Null) => true,
-        (Value::Bool(left), Value::Bool(right)) => left == right,
-        (Value::Int(left), Value::Int(right)) | (Value::Str(left), Value::Str(right)) => {
-            left == right
-        }
-        (Value::Float(left), Value::Float(right)) => left.to_bits() == right.to_bits(),
-        (Value::Array(left), Value::Array(right)) => {
-            left.len() == right.len()
-                && left
-                    .iter()
-                    .zip(right)
-                    .all(|(left, right)| identical(left, right))
-        }
-        (Value::Object(left), Value::Object(right)) => {
-            left.len() == right.len()
-                && left
-                    .iter()
-                    .zip(right.iter())
-                    .all(|((name, left), (other, right))| name == other && identical(left, right))
-        }
-        _ => false,
-    }
-}
-
-impl Sources {
-    fn hold(&self, documents: &Documents, selected: &Value) -> bool {
-        identical(&self.selected, selected)
-            && SOURCES
-                .iter()
-                .zip(&self.documents)
-                .all(|(kind, known)| identical(known, documents.get(kind)))
-    }
-}
-
-/// `validate_documents(documents, selected, root, grades)`. Every pinned file is checked each time. What the sources
-/// say is judged again only when they or the inventory differ from the ones `root` validated last, so a mapping
-/// validates its new candidates and grades against the sources it just loaded.
+/// `validate_documents(documents, selected, root, grades)`.
 pub fn validate_documents(
     root: &Root,
     documents: &Documents,
     selected: &Value,
     grades: bool,
 ) -> R<()> {
-    let known = root
-        .sources
-        .lock()
-        .unwrap()
-        .clone()
-        .filter(|known| known.hold(documents, selected));
-    let mut checks: Vec<(&'static str, bool)> = Vec::new();
-    for kind in KINDS {
-        if known.is_none() || !SOURCES.contains(&kind) {
-            checks.push((kind, false));
-        }
-        checks.push((kind, true));
-    }
-    together(&checks, |(kind, pins)| {
-        if *pins {
-            verify_pins(root, documents.get(kind))
-        } else {
-            root.validate_schema(kind, documents.get(kind))
-        }
+    together(&KINDS, |kind| {
+        root.validate_schema(kind, documents.get(kind))?;
+        verify_pins(root, documents.get(kind))
     })?
     .into_iter()
     .collect::<R<()>>()?;
-    let sources = match known {
-        Some(known) => known,
-        None => {
-            let sources = Arc::new(validate_sources(root, documents, selected)?);
-            *root.sources.lock().unwrap() = Some(sources.clone());
-            sources
-        }
-    };
+    let sources = validate_sources(root, documents, selected)?;
     let candidates = validate_candidates(root, documents, &sources)?;
     if grades {
         validate_grades(
@@ -2596,8 +2514,6 @@ fn validate_sources(root: &Root, documents: &Documents, selected: &Value) -> R<S
         )?;
     }
     Ok(Sources {
-        selected: selected.clone(),
-        documents: SOURCES.map(|kind| documents.get(kind).clone()),
         tasks,
         references,
         decisions,
@@ -4689,34 +4605,5 @@ mod tests {
             results.into_iter().collect::<R<Vec<_>>>(),
             Err(Failure::Inconsistent(b"item 3".to_vec()))
         );
-    }
-
-    #[test]
-    fn unchanged_sources_are_judged_once_and_any_other_again() {
-        let root = Root::new(env!("CARGO_MANIFEST_DIR").as_bytes()).unwrap();
-        let selected = pyvalue::loads(r#"{"tasks": [], "batches": []}"#).unwrap();
-        let check = |claims: &str| {
-            let documents = Documents {
-                kinds: [
-                    ("reference", r#"{"schema_version": 1, "targets": []}"#),
-                    ("adjudication", r#"{"schema_version": 1, "decisions": []}"#),
-                    ("claim", claims),
-                    ("credit", r#"{"schema_version": 1, "rulings": []}"#),
-                    ("candidate", r#"{"schema_version": 1, "candidates": []}"#),
-                    ("grade", r#"{"schema_version": 1, "batches": []}"#),
-                ]
-                .map(|(kind, text)| (kind, pyvalue::loads(text).unwrap()))
-                .to_vec(),
-                remedy_policy: None,
-                redacted: Vec::new(),
-            };
-            validate_documents(&root, &documents, &selected, false)
-        };
-        check(r#"{"schema_version": 1, "claims": []}"#).unwrap();
-        let known = || root.sources.lock().unwrap().clone().unwrap();
-        let first = known();
-        check(r#"{"schema_version": 1, "claims": []}"#).unwrap();
-        assert!(Arc::ptr_eq(&first, &known()), "judged once");
-        check(r#"{"schema_version": true, "claims": []}"#).unwrap_err();
     }
 }

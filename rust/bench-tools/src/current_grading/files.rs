@@ -28,16 +28,17 @@ struct Identity {
 
 impl Identity {
     fn of(path: &PyPath) -> Option<Self> {
-        std::fs::metadata(path.to_path_buf())
-            .ok()
-            .filter(Metadata::is_file)
-            .map(|found| Self {
-                device: found.dev(),
-                inode: found.ino(),
-                size: found.size(),
-                modified: (found.mtime(), found.mtime_nsec()),
-                changed: (found.ctime(), found.ctime_nsec()),
-            })
+        metadata(path).as_ref().and_then(Self::read)
+    }
+
+    fn read(found: &Metadata) -> Option<Self> {
+        found.is_file().then(|| Self {
+            device: found.dev(),
+            inode: found.ino(),
+            size: found.size(),
+            modified: (found.mtime(), found.mtime_nsec()),
+            changed: (found.ctime(), found.ctime_nsec()),
+        })
     }
 
     fn settled(&self, at: SystemTime) -> bool {
@@ -46,6 +47,10 @@ impl Identity {
             .and_then(|earlier| i64::try_from(earlier.as_secs()).ok())
             .is_some_and(|earlier| self.changed.0 < earlier && self.modified.0 < earlier)
     }
+}
+
+fn metadata(path: &PyPath) -> Option<Metadata> {
+    std::fs::metadata(path.to_path_buf()).ok()
 }
 
 struct Known {
@@ -59,8 +64,6 @@ struct Known {
 pub(super) struct Files {
     clock: fn() -> SystemTime,
     read: Mutex<HashMap<Vec<u8>, Known>>,
-    /// Where each pinned name led when its file was hashed.
-    pinned: Mutex<HashMap<String, PyPath>>,
 }
 
 impl Default for Files {
@@ -68,30 +71,11 @@ impl Default for Files {
         Self {
             clock: SystemTime::now,
             read: Mutex::default(),
-            pinned: Mutex::default(),
         }
     }
 }
 
 impl Files {
-    /// The file `name` led to and its hash, while following `name` still reaches the identity that was hashed.
-    pub(super) fn pinned(&self, root: &PyPath, name: &str) -> Option<(PyPath, String)> {
-        let path = self.pinned.lock().unwrap().get(name)?.clone();
-        let (identity, sha256) = {
-            let read = self.read.lock().unwrap();
-            let known = read.get(path.as_bytes())?;
-            (known.identity, known.sha256.clone()?)
-        };
-        (Identity::of(&root.join(name.as_bytes())) == Some(identity)).then_some((path, sha256))
-    }
-
-    pub(super) fn pin(&self, name: &str, path: &PyPath) {
-        self.pinned
-            .lock()
-            .unwrap()
-            .insert(name.to_string(), path.clone());
-    }
-
     /// `file_hash(path)`.
     pub(super) fn sha256(&self, path: &PyPath) -> R<String> {
         if let Some(sha256) = self.known(path, |known| known.sha256.clone()) {
@@ -149,10 +133,18 @@ impl Files {
         set(known);
     }
 
-    /// The file's bytes, with the identity it had throughout the read when that identity can stand for them.
+    /// The file's bytes, with the identity it had throughout the read when that identity can stand for them. A FIFO
+    /// or device is refused, since reading one can wait forever.
     fn contents(&self, path: &PyPath) -> pyvalue::Py<(Vec<u8>, Option<Identity>)> {
         let at = (self.clock)();
-        let before = Identity::of(path);
+        let found = metadata(path);
+        if found
+            .as_ref()
+            .is_some_and(|found| !found.is_file() && !found.is_dir())
+        {
+            return Err(Raised::Os("not a regular file".into()));
+        }
+        let before = found.as_ref().and_then(Identity::read);
         let bytes = pyvalue::read_bytes(path)?;
         let identity = before.filter(|identity| {
             identity.settled(at) && Identity::of(path).as_ref() == Some(identity)
@@ -191,8 +183,6 @@ mod tests {
         let file = directory.join("review.json");
         let path = root.join(b"review.json");
         fs::write(&file, "[1]").unwrap();
-        fs::write(directory.join("other.json"), "[2]").unwrap();
-        std::os::unix::fs::symlink("review.json", directory.join("link.json")).unwrap();
         let written = fs::metadata(&file).unwrap().modified().unwrap();
         let hash = |text: &str| sha256::hex_digest(text.as_bytes());
 
@@ -210,15 +200,6 @@ mod tests {
         assert_eq!(files.sha256(&path).unwrap(), hash("[1]"));
         let first = files.json(&path).unwrap();
         assert!(Arc::ptr_eq(&first, &files.json(&path).unwrap()));
-        files.pin("link.json", &path);
-        assert_eq!(
-            files.pinned(&root, "link.json"),
-            Some((path.clone(), hash("[1]")))
-        );
-
-        fs::remove_file(directory.join("link.json")).unwrap();
-        std::os::unix::fs::symlink("other.json", directory.join("link.json")).unwrap();
-        assert_eq!(files.pinned(&root, "link.json"), None);
 
         // The kernel stamps changes from a clock that ticks every few milliseconds.
         std::thread::sleep(Duration::from_millis(50));
