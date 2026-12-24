@@ -31,6 +31,16 @@ pub trait Remote {
     ) -> Result<(), Error>;
     /// Add `archive` to the release under its file name, never replacing an asset. `Err` means it never ran.
     fn upload(&mut self, repository: &str, tag: &str, archive: &PyPath) -> Result<Upload, Error>;
+    /// Whether the tag names a release that is not a draft.
+    fn has_release(&mut self, _repository: &str, _tag: &str) -> Result<bool, Error> {
+        Err(Error::Io(
+            "this remote cannot look up a release".to_string(),
+        ))
+    }
+    /// Publish an empty release under a new tag. `Err` means the command never ran.
+    fn create_release(&mut self, _repository: &str, _tag: &str) -> Result<Upload, Error> {
+        Err(Error::Io("this remote cannot create a release".to_string()))
+    }
 }
 
 /// `gh`, with `evidence_store.GitHub`'s argument lists.
@@ -203,6 +213,57 @@ impl Remote for GitHub {
             pytext::repr_str(repository),
         ];
         Ok(Upload::Failed(Error::Io(process_error(&listed, status))))
+    }
+
+    fn has_release(&mut self, repository: &str, tag: &str) -> Result<bool, Error> {
+        let route = format!("repos/{repository}/releases/tags/{}", quote(tag));
+        let output = Command::new("gh")
+            .args(["api", &route])
+            .output()
+            .map_err(|error| spawn_error(&error))?;
+        if output.status.success() {
+            return Ok(true);
+        }
+        let message = String::from_utf8_lossy(&output.stderr);
+        if message.contains("(HTTP 404)") {
+            return Ok(false);
+        }
+        Err(Error::Io(format!(
+            "{} {}",
+            called_process_error(&["gh", "api", &route], output.status),
+            message.trim()
+        )))
+    }
+
+    fn create_release(&mut self, repository: &str, tag: &str) -> Result<Upload, Error> {
+        let title = format!(
+            "Benchmark evidence {}",
+            tag.strip_prefix("evidence-").unwrap_or(tag)
+        );
+        let arguments = [
+            "release",
+            "create",
+            tag,
+            "--repo",
+            repository,
+            "--title",
+            &title,
+            "--notes",
+            "Immutable benchmark evidence payloads.",
+        ];
+        // `gh` prints the release's address, which is not this command's output.
+        let status = Command::new("gh")
+            .args(arguments)
+            .stdout(Stdio::null())
+            .status()
+            .map_err(|error| spawn_error(&error))?;
+        if status.success() {
+            return Ok(Upload::Done);
+        }
+        let command: Vec<&str> = std::iter::once("gh").chain(arguments).collect();
+        Ok(Upload::Failed(Error::Io(called_process_error(
+            &command, status,
+        ))))
     }
 }
 

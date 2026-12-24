@@ -1476,6 +1476,39 @@ enum EvidenceCommand {
         #[arg(long, allow_negative_numbers = true)]
         root: Option<OsString>,
     },
+    /// Fail when a finished run's transcript archives or raw logs are in no published manifest and
+    /// bench/evidence/unpublished.json does not list the run, or when a listed run no longer matches its entry.
+    ///
+    /// Hidden as `pinned` is.
+    #[command(infer_long_args = true, hide = true)]
+    CheckRuns {
+        #[arg(long, allow_negative_numbers = true)]
+        root: Option<OsString>,
+    },
+    /// Publish the transcript archives, raw logs and dependency caches of finished runs that no published manifest
+    /// holds: map, check, pack, create the release if absent, upload, verify cold, and write the manifest and receipt.
+    /// Run it again after an interruption.
+    ///
+    /// Hidden as `pinned` is.
+    #[command(infer_long_args = true, hide = true)]
+    PublishRun {
+        /// A run directory, bench/runs/<id>; repeat it to publish several runs in one release.
+        #[arg(long, required = true)]
+        run: Vec<PathBuf>,
+        /// Names the release evidence-NAME-vN and its manifest NAME-vN; one run's id by default.
+        #[arg(long)]
+        name: Option<String>,
+        /// Where the runs' dependency cache archives are; ~/.t3/bench-cache by default.
+        #[arg(long)]
+        cache_root: Option<PathBuf>,
+        #[arg(long, value_parser = python_int, default_value = "1073741824")]
+        part_bytes: String,
+        /// Run every local check and print what would be published, without uploading or writing anything.
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        root: Option<OsString>,
+    },
     /// Restore an exact package copy from the recorded recovery release.
     #[command(infer_long_args = true)]
     Recover {
@@ -3666,9 +3699,14 @@ fn run_evidence(command: EvidenceCommand) -> Result<ExitCode, ExitCode> {
             .map_err(String::into_bytes),
         );
     }
-    if let EvidenceCommand::Pinned { root } = &command {
-        let root = evidence_root(root.as_deref())?;
-        return match evidence::pinned::check(&root.to_path_buf()) {
+    if let EvidenceCommand::Pinned { root } | EvidenceCommand::CheckRuns { root } = &command {
+        let root = evidence_root(root.as_deref())?.to_path_buf();
+        let checked = if matches!(command, EvidenceCommand::Pinned { .. }) {
+            evidence::pinned::check(&root)
+        } else {
+            evidence::runs::check(&root)
+        };
+        return match checked {
             Ok(report) => {
                 let mut lines = report.problems.clone();
                 lines.push(report.summary);
@@ -3716,6 +3754,28 @@ fn run_evidence(command: EvidenceCommand) -> Result<ExitCode, ExitCode> {
             &PyPath::new(pytext::os_bytes(&out)),
         )
         .map(|_| "publish: verified".to_string()),
+        EvidenceCommand::PublishRun {
+            run,
+            name,
+            cache_root,
+            part_bytes,
+            dry_run,
+            root,
+        } => {
+            let root = evidence_root(root.as_deref())?.to_path_buf();
+            let options = evidence::publish_run::Options {
+                runs: run,
+                name,
+                cache_root: cache_root.unwrap_or_else(provision::default_cache_root),
+                part_bytes,
+                dry_run,
+            };
+            bench_tools::redaction::Rules::load()
+                .map_err(|error| evidence::Error::Violation(error.0))
+                .and_then(|rules| {
+                    evidence::publish_run::publish_run(&mut store, &root, &options, &rules)
+                })
+        }
         EvidenceCommand::Fetch {
             manifest,
             root,
@@ -3815,6 +3875,7 @@ fn run_evidence(command: EvidenceCommand) -> Result<ExitCode, ExitCode> {
         }
         EvidenceCommand::RestoreLocal { .. }
         | EvidenceCommand::Pinned { .. }
+        | EvidenceCommand::CheckRuns { .. }
         | EvidenceCommand::Inventory { .. }
         | EvidenceCommand::Reconcile { .. } => {
             unreachable!("handled above")

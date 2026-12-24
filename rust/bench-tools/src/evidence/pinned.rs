@@ -10,7 +10,7 @@ use super::{Error, Result, manifests, validate, violation};
 use crate::pyjson::{self, Duplicates, Value};
 use crate::pytext::PyPath;
 use crate::schema::Validator;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 
@@ -32,7 +32,7 @@ pub struct Report {
     pub summary: String,
 }
 
-fn load(root: &Path, file: &str) -> Result<Value> {
+pub(super) fn load(root: &Path, file: &str) -> Result<Value> {
     let path = root.join(file);
     let text = std::fs::read_to_string(&path)
         .map_err(|error| Error::Io(crate::pytext::os_error(&error, path.as_os_str().as_bytes())))?;
@@ -40,7 +40,7 @@ fn load(root: &Path, file: &str) -> Result<Value> {
         .map_err(|error| violation(format!("{file}: {error}")))
 }
 
-fn names(directory: &Path) -> Vec<String> {
+pub(super) fn names(directory: &Path) -> Vec<String> {
     let mut names: Vec<String> = std::fs::read_dir(directory)
         .into_iter()
         .flatten()
@@ -50,8 +50,12 @@ fn names(directory: &Path) -> Vec<String> {
     names
 }
 
-fn hash_of<'a>(entry: &'a Value, key: &str) -> Option<&'a str> {
-    entry.as_object()?.get(key)?.as_str()
+pub(super) fn get<'a>(entry: &'a Value, key: &str) -> Option<&'a Value> {
+    entry.as_object()?.get(key)
+}
+
+pub(super) fn text<'a>(entry: &'a Value, key: &str) -> Option<&'a str> {
+    get(entry, key)?.as_str()
 }
 
 fn research_manifests(root: &Path, directory: &str, found: &mut Vec<String>) {
@@ -100,8 +104,8 @@ pub fn pins(root: &Path) -> Result<BTreeSet<Pin>> {
             .and_then(Value::as_array)
             .unwrap_or_default();
         for entry in identities {
-            if hash_of(entry, "name").is_some_and(|name| name.starts_with(CACHE_ARCHIVE)) {
-                pin(&file, hash_of(entry, "sha256"));
+            if text(entry, "name").is_some_and(|name| name.starts_with(CACHE_ARCHIVE)) {
+                pin(&file, text(entry, "sha256"));
             }
         }
     }
@@ -114,7 +118,7 @@ pub fn pins(root: &Path) -> Result<BTreeSet<Pin>> {
             .and_then(|manifest| manifest.get("targets")?.as_array())
             .unwrap_or_default();
         for entry in targets {
-            pin(&file, hash_of(entry, "sha256"));
+            pin(&file, text(entry, "sha256"));
         }
     }
     for name in names(&root.join("bench/policies")) {
@@ -132,24 +136,39 @@ pub fn pins(root: &Path) -> Result<BTreeSet<Pin>> {
                 .and_then(|target| target.get("dependency_supplement"));
             pin(
                 &file,
-                supplement.and_then(|supplement| hash_of(supplement, "sha256")),
+                supplement.and_then(|supplement| text(supplement, "sha256")),
             );
         }
     }
     Ok(pins)
 }
 
-fn published(root: &Path) -> Result<BTreeSet<String>> {
-    let mut hashes = BTreeSet::new();
-    for (_, document) in manifests(&PyPath::new(root.as_os_str().as_bytes()))? {
-        for package in validate(&document, true)?.packages {
-            hashes.extend(package.members.into_iter().map(|member| member.sha256));
-        }
-    }
-    Ok(hashes)
+/// The members of every published manifest.
+pub struct Published {
+    pub(super) paths: HashSet<String>,
+    pub(super) hashes: HashSet<String>,
 }
 
-fn exceptions(root: &Path) -> Result<BTreeSet<Pin>> {
+impl Published {
+    pub fn load(root: &Path) -> Result<Self> {
+        let mut published = Self {
+            paths: HashSet::new(),
+            hashes: HashSet::new(),
+        };
+        for (_, document) in manifests(&PyPath::new(root.as_os_str().as_bytes()))? {
+            for package in validate(&document, true)?.packages {
+                for member in package.members {
+                    published.paths.insert(member.path);
+                    published.hashes.insert(member.sha256);
+                }
+            }
+        }
+        Ok(published)
+    }
+}
+
+/// `bench/evidence/unpublished.json`, checked against its schema.
+pub(super) fn exceptions_document(root: &Path) -> Result<Value> {
     let document = load(root, EXCEPTIONS)?;
     let schema = pyjson::loads(SCHEMA, Duplicates::KeepLast)
         .map_err(|error| Error::Io(format!("unpublished schema: {error}")))?;
@@ -159,6 +178,11 @@ fn exceptions(root: &Path) -> Result<BTreeSet<Pin>> {
     if !errors.is_empty() {
         return Err(violation(format!("{EXCEPTIONS}: {}", errors.join("; "))));
     }
+    Ok(document)
+}
+
+pub(super) fn exceptions(root: &Path) -> Result<BTreeSet<Pin>> {
+    let document = exceptions_document(root)?;
     let entries = document
         .as_object()
         .and_then(|document| document.get("unpublished")?.as_array())
@@ -166,8 +190,8 @@ fn exceptions(root: &Path) -> Result<BTreeSet<Pin>> {
     let mut listed = BTreeSet::new();
     for entry in entries {
         let pin = Pin {
-            file: hash_of(entry, "file").unwrap_or_default().to_string(),
-            sha256: hash_of(entry, "sha256").unwrap_or_default().to_string(),
+            file: text(entry, "file").unwrap_or_default().to_string(),
+            sha256: text(entry, "sha256").unwrap_or_default().to_string(),
         };
         if !listed.insert(pin.clone()) {
             return Err(violation(format!(
@@ -181,7 +205,7 @@ fn exceptions(root: &Path) -> Result<BTreeSet<Pin>> {
 
 pub fn check(root: &Path) -> Result<Report> {
     let pinned = pins(root)?;
-    let published = published(root)?;
+    let published = Published::load(root)?.hashes;
     let listed = exceptions(root)?;
     let unpublished: BTreeSet<&Pin> = pinned
         .iter()

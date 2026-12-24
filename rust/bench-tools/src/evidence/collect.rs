@@ -130,6 +130,22 @@ fn logical_path(run: &PyPath, record: &PyPath, recorded: &Value) -> Result<Vec<u
         .to_vec())
 }
 
+/// [`logical_path`] for a record and run named relative to the repository.
+pub(super) fn repository_path(run: &str, record: &str, recorded: &Value) -> super::Result<String> {
+    logical_path(
+        &PyPath::new(run.as_bytes()),
+        &PyPath::new(record.as_bytes()),
+        recorded,
+    )
+    .map(|path| String::from_utf8_lossy(&path).into_owned())
+    .map_err(|failure| {
+        super::violation(format!(
+            "{record}: {}",
+            String::from_utf8_lossy(failure.message())
+        ))
+    })
+}
+
 /// `Path(text).expanduser()`. Only `~` itself is expanded, from `HOME`; another user's home is refused as Python
 /// refuses an unknown user's.
 fn expanduser(text: &str) -> Result<PyPath> {
