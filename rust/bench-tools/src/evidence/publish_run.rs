@@ -2,7 +2,8 @@
 //!
 //! It maps the run's archives with [`collect`], selects each transcript archive and raw log that no manifest holds and
 //! each dependency cache archive the runs used that no manifest holds, then packs, publishes, verifies and writes the
-//! receipt with [`publication`] and [`restoration_receipt`], whose refusals all apply. The name takes the first
+//! receipt with [`publication`] and [`restoration_receipt`], whose refusals all apply. A cache archive must pass the
+//! redaction check too. The name takes the first
 //! version, `-v1` on, without a manifest, so an interrupted publication resumes under the same release tag and a run
 //! that gained a record publishes only that record.
 //!
@@ -20,6 +21,7 @@ use crate::pyjson::{Object, Value};
 use crate::pytext::PyPath;
 use crate::redaction::Rules;
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
@@ -44,6 +46,8 @@ struct Item {
     path: String,
     kind: &'static str,
     sha256: Option<String>,
+    /// `unpublished.json` lists the hash, and publishing it makes that entry stale.
+    excused: bool,
 }
 
 fn py(path: &Path) -> PyPath {
@@ -168,7 +172,8 @@ fn caches(root: &Path, run: &Run, found: &mut BTreeMap<String, Cache>) -> Result
     Ok(())
 }
 
-/// Refuse a raw log that does not name the session its record does.
+/// Refuse the raw log of a valid review that does not name the session its record does. A client that stopped early
+/// may have printed nothing.
 fn check_log(root: &Path, folder: &str, log: &Path) -> Result<()> {
     let record = format!("{folder}/skill-attempt.json");
     if !root.join(&record).is_file() {
@@ -212,12 +217,23 @@ fn items(
                     Need::Archive { path, sha256, .. } => (path, Some(sha256.clone())),
                     Need::Log { path } => (path, None),
                 };
-                let source = root.join(path);
+                let mut source = root.join(path);
+                if !source.is_file()
+                    && sha256.is_some()
+                    && let Some(recorded) = get(&record.document, "transcript_archive")
+                        .and_then(|archive| text(archive, "path"))
+                        .and_then(|recorded| collect::recorded_path(root, recorded))
+                {
+                    // A dry run does not collect the archive into the checkout.
+                    source = recorded;
+                }
                 if !source.is_file() {
                     absent.push(path.clone());
                     continue;
                 }
-                if sha256.is_none() {
+                if sha256.is_none()
+                    && text(&record.document, "disposition") == Some("valid completed")
+                {
                     check_log(root, &format!("{RUNS}/{}/{}", run.id, record.id), &source)?;
                 }
                 items.push(Item {
@@ -225,6 +241,7 @@ fn items(
                     path: path.clone(),
                     kind: "evidence",
                     sha256,
+                    excused: false,
                 });
             }
             if items.len() > before {
@@ -239,10 +256,10 @@ fn items(
             continue;
         }
         let source = provision::archive_path(cache_root, &target, Some(&sha256));
+        if excused && (!source.is_file() || digest(&py(&source))? != sha256) {
+            continue;
+        }
         if !source.is_file() {
-            if excused {
-                continue;
-            }
             absent.push(format!(
                 "cache archive {sha256} of {target} in {}",
                 cache_root.display()
@@ -256,6 +273,7 @@ fn items(
             path,
             kind: "reproducibility",
             sha256: Some(sha256),
+            excused,
         });
     }
     if !absent.is_empty() {
@@ -301,6 +319,12 @@ fn select(
     let selected =
         publication::select_with(&selection, output, &options.part_bytes, &py(root), rules)?;
     for (item, input) in items.iter().zip(&selected.inputs) {
+        // `select_with` reads only evidence, and the standing authorization covers a cache only when it is clean.
+        if item.kind == "reproducibility" {
+            let data = std::fs::read(&item.source)
+                .map_err(|error| super::os_failure(&error, item.source.as_os_str().as_bytes()))?;
+            publication::redacted_already(&data, &item.source.display().to_string(), rules)?;
+        }
         if item
             .sha256
             .as_ref()
@@ -348,19 +372,19 @@ fn remove_staging(root: &Path, name: &str) -> Result<()> {
 }
 
 /// Verify each published version of `name` that has no receipt, write the receipt and drop the version's local
-/// package. Returns the receipts written.
+/// package. Returns the files to commit.
 fn settle(store: &mut Store<'_>, root: &Path, name: &str) -> Result<Vec<String>> {
     let mut written = Vec::new();
     for version in 1.. {
         let name = format!("{name}-v{version}");
-        let manifest = root.join(manifest_path(&name));
-        if !manifest.is_file() {
+        let manifest = manifest_path(&name);
+        if !root.join(&manifest).is_file() {
             break;
         }
         let receipt = receipt_path(&name);
         if !root.join(&receipt).is_file() {
-            restoration_receipt(store, &py(&manifest), &py(&root.join(&receipt)))?;
-            written.push(receipt);
+            restoration_receipt(store, &py(&root.join(&manifest)), &py(&root.join(&receipt)))?;
+            written.extend([manifest, receipt]);
         }
         remove_staging(root, &name)?;
     }
@@ -392,6 +416,14 @@ pub fn publish_run(
             ));
         }
     };
+    if name.is_empty()
+        || name.starts_with(['.', '-'])
+        || !name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte))
+    {
+        return Err(violation(format!("not a plain release name: {name}")));
+    }
     let mut runs = Vec::new();
     for id in &ids {
         let mut run = publishable(root, id)?;
@@ -405,7 +437,29 @@ pub fn publish_run(
         runs.push(run);
     }
     let published = Published::load(root)?;
-    let (items, subjects) = items(root, &runs, &published, &options.cache_root)?;
+    let (items, subjects) = items(root, &runs, &published, &root.join(&options.cache_root))?;
+    let mappings: Vec<String> = ids
+        .iter()
+        .map(|id| format!("{RUNS}/{id}/transcripts.json"))
+        .collect();
+    let mut remaining = String::new();
+    for run in &runs {
+        let lost = run
+            .records
+            .iter()
+            .flat_map(|record| &record.needs)
+            .filter(|need| {
+                matches!(need, Need::Archive { lost: true, .. }) && !published.holds(need)
+            })
+            .count();
+        if lost > 0 {
+            let _ = write!(
+                remaining,
+                "\nno copy holds {lost} transcript archives of {}; list the run in {EXCEPTIONS} with that reason",
+                run.id
+            );
+        }
+    }
     if items.is_empty() {
         let written = if options.dry_run {
             Vec::new()
@@ -413,10 +467,20 @@ pub fn publish_run(
             settle(store, root, &name)?
         };
         return Ok(if written.is_empty() {
-            "publish-run: nothing left to publish".to_string()
+            format!("publish-run: nothing left to publish{remaining}")
         } else {
-            format!("publish-run: verified; commit {}", written.join(" "))
+            format!(
+                "publish-run: verified\ncommit {} {}{remaining}",
+                written.join(" "),
+                mappings.join(" ")
+            )
         });
+    }
+    if items.iter().any(|item| item.excused) {
+        let _ = write!(
+            remaining,
+            "\nremove the entries of the published cache archives from {EXCEPTIONS}"
+        );
     }
     let version = (1..)
         .map(|version| format!("{name}-v{version}"))
@@ -441,7 +505,7 @@ pub fn publish_run(
     );
     if options.dry_run {
         return Ok(format!(
-            "publish-run: dry run, nothing uploaded or written; would publish {what}"
+            "publish-run: dry run, nothing uploaded or written; would publish {what}{remaining}"
         ));
     }
     make_dirs(&parent(&py(&output)))?;
@@ -454,14 +518,10 @@ pub fn publish_run(
         &py(&root.join(&manifest)),
         rules,
     )?;
-    let receipts = settle(store, root, &name)?;
-    let mappings: Vec<String> = ids
-        .iter()
-        .map(|id| format!("{RUNS}/{id}/transcripts.json"))
-        .collect();
+    let written = settle(store, root, &name)?;
     Ok(format!(
-        "publish-run: published and verified {what}\ncommit {manifest} {} {}",
-        receipts.join(" "),
+        "publish-run: published and verified {what}\ncommit {} {}{remaining}",
+        written.join(" "),
         mappings.join(" ")
     ))
 }

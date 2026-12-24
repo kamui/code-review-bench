@@ -146,6 +146,11 @@ pub(super) fn repository_path(run: &str, record: &str, recorded: &Value) -> supe
     })
 }
 
+/// Where the collector looks for an archive that is not at its repository path: the one its record names.
+pub(super) fn recorded_path(root: &std::path::Path, recorded: &str) -> Option<std::path::PathBuf> {
+    Some(root.join(expanduser(recorded).ok()?.to_path_buf()))
+}
+
 /// `Path(text).expanduser()`. Only `~` itself is expanded, from `HOME`; another user's home is refused as Python
 /// refuses an unknown user's.
 fn expanduser(text: &str) -> Result<PyPath> {

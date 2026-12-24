@@ -70,17 +70,17 @@ Repeat `--run` to publish several runs in one release, and name it with `--name`
 
 1. maps the archives in `transcripts.json`, as `evidence collect` does, when a record is not mapped yet;
 2. selects each transcript archive and `stdout.jsonl` that no published manifest holds, and each dependency cache archive the runs used that no manifest holds, from `--cache-root` (`~/.t3/bench-cache` by default);
-3. refuses an unfinished run, a missing file, an archive whose hash is not the recorded one, a log that does not name its record's session, and anything the [redaction check](#redaction) would change or cannot rewrite. It needs the redaction values file;
+3. refuses an unfinished run, a missing file, an archive whose hash is not the recorded one, a skill review's log that does not name its session, and any file, caches included, that the [redaction check](#redaction) would change or cannot rewrite. It needs the redaction values file;
 4. packs under `.cache/evidence/publish/`, creates the release `evidence-<name>-v<N>` if it is absent, then publishes and verifies as [below](#package-publish-and-verify);
 5. writes `bench/evidence/manifests/<name>-v<N>.json` and `bench/evidence/receipts/<name>-v<N>-restoration.json`, and prints the files to commit.
 
 `--dry-run` makes the same checks and uploads and writes nothing. After an interruption, run the command again: it resumes under the same release. A record filed after a publication goes out alone under the next version. Git keeps no hash of a `stdout.jsonl`, so the command can tell another session's log from the right one, but not a shortened one.
 
-`bench-tools evidence check-runs` fails for a finished run that has a transcript archive or `stdout.jsonl` in no published manifest. CI runs it as `bun run verify:runs`. It reads tracked records only: the archive hash in `transcripts.json`, else in `attempt.json`, and the log's path for each attempt of a `claude-skill`, `codex-skill` or `antigravity-skill` arm, whose runner files one.
+`bench-tools evidence check-runs` fails for a finished run that has a transcript archive or `stdout.jsonl` in no published manifest. CI runs it as `bun run verify:runs`. It reads tracked records only: the archive hash in `transcripts.json`, else in `attempt.json`, and the log's path. Each record of a skill arm needs a log. A `claude-builtin` or `review-code` record needs one when it has a `stderr.txt`, which `file-attempt` files with the log since 2026-12-24; earlier logs of those arms stayed in the attempt workspace. A `codex` record needs none, since its `stdout.txt` is in Git.
 
-A run is finished when every cell in its manifest's `planned_cells` has a valid review, or when it has a `transcripts.json`. A frozen or partly filed run has neither and can be committed; the check only names it. Close a run that stops early with `evidence collect --run`, then publish it.
+A run is finished when every cell in its manifest's `planned_cells` has a valid review, when it has a `transcripts.json`, or when `bench/scoreboard.current.json` cites it. Any other run is open, such as one that is frozen or partly filed. An open run can be committed, and the check only names it. The records cannot show that an open run has stopped for good, so close such a run with `evidence collect --run`, then publish it. When you resume a closed run, publish what it has filed before each merge.
 
-`runs` in `bench/evidence/unpublished.json` lists the exceptions. Each names the run, a reason, and in `records` how many of its records lack published evidence. The check fails when that number is no longer right, so remove the entry when you publish the run. `publish-run` refuses a listed run.
+`runs` in `bench/evidence/unpublished.json` lists the exceptions. Each names the run, a reason, and in `records` how many of its records lack published evidence. The check fails when that number is no longer right, so remove the entry when you publish the run. `publish-run` refuses a listed run. To withhold only some of a run's files, publish the rest [by hand](#package-publish-and-verify), then list the run with the number of records that lack evidence.
 
 ### Standing authorization
 

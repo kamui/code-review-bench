@@ -209,6 +209,15 @@ impl Remote for Forge {
 }
 
 fn publish_with(root: &Path, forge: &mut Forge, dry_run: bool) -> Result<String, String> {
+    publish_as(root, forge, dry_run, None)
+}
+
+fn publish_as(
+    root: &Path,
+    forge: &mut Forge,
+    dry_run: bool,
+    name: Option<&str>,
+) -> Result<String, String> {
     let mut disk = System;
     let mut store = Store {
         remote: forge,
@@ -218,8 +227,8 @@ fn publish_with(root: &Path, forge: &mut Forge, dry_run: bool) -> Result<String,
     };
     let options = Options {
         runs: vec![PathBuf::from("bench/runs").join(RUN)],
-        name: None,
-        cache_root: root.join("cache"),
+        name: name.map(ToString::to_string),
+        cache_root: PathBuf::from("cache"),
         part_bytes: "1073741824".to_string(),
         dry_run,
     };
@@ -460,6 +469,124 @@ fn missing_and_changed_files_are_refused() {
 }
 
 #[test]
+fn a_stopped_client_may_have_printed_no_session() {
+    let root = filed("silent");
+    file_attempt(&root, "att-003", "t-one", "stopped: launch failure", "");
+    write(
+        &root,
+        &format!("{}/stdout.jsonl", attempt_path("att-003")),
+        "",
+    );
+    publish(&root, &mut Forge::default()).unwrap();
+    assert_eq!(problems(&root), Vec::<String>::new());
+}
+
+#[test]
+fn a_dry_run_finds_an_archive_filed_outside_the_checkout_as_the_collector_does() {
+    let root = filed("outside");
+    let outside = root.join("elsewhere/att-001.tar.gz");
+    fs::create_dir_all(outside.parent().unwrap()).unwrap();
+    fs::rename(root.join(archive_path("att-001")), &outside).unwrap();
+    let record = format!("{}/attempt.json", attempt_path("att-001"));
+    let text = fs::read_to_string(root.join(&record)).unwrap();
+    write(
+        &root,
+        &record,
+        text.replace(&archive_path("att-001"), outside.to_str().unwrap()),
+    );
+    let mut forge = Forge::default();
+    publish_with(&root, &mut forge, true).unwrap();
+    publish(&root, &mut forge).unwrap();
+    assert!(members(&root, MANIFEST).contains(&archive_path("att-001")));
+    fs::remove_file(root.join(MANIFEST)).unwrap();
+    fs::remove_file(root.join(archive_path("att-001"))).unwrap();
+    fs::remove_file(&outside).unwrap();
+    assert!(
+        publish_with(&root, &mut forge, true)
+            .unwrap_err()
+            .contains("1 evidence files are missing")
+    );
+}
+
+#[test]
+fn a_scored_run_is_required_though_it_stopped_early() {
+    let root = repository("scored");
+    file_attempt(&root, "att-001", "t-one", "valid completed", "");
+    assert_eq!(problems(&root), Vec::<String>::new());
+    write(
+        &root,
+        "bench/scoreboard.current.json",
+        format!(r#"{{"sources": [{{"run": "runs/{RUN}"}}]}}"#),
+    );
+    assert_eq!(problems(&root), [unpublished(1, 1)]);
+}
+
+#[test]
+fn a_built_in_review_needs_its_log_when_one_was_filed() {
+    let root = filed("builtin");
+    write(
+        &root,
+        "bench/arms/skill-arm.json",
+        r#"{"id": "skill-arm", "kind": "claude-builtin"}"#,
+    );
+    write(
+        &root,
+        &format!("{}/stderr.txt", attempt_path("att-001")),
+        "",
+    );
+    let line = publish_with(&root, &mut Forge::default(), true).unwrap();
+    assert!(
+        line.contains("2 transcript archives, 1 raw logs"),
+        "att-002 predates the filing of built-in logs: {line}"
+    );
+}
+
+#[test]
+fn a_lost_archive_needs_an_exception() {
+    let root = filed("lost");
+    fs::remove_file(root.join(archive_path("att-002"))).unwrap();
+    let sha = "9".repeat(64);
+    let entries: Vec<String> = ["att-001", "att-002"]
+        .iter()
+        .map(|id| {
+            let (sha, status) = if *id == "att-001" {
+                (hash(b"transcripts of att-001"), "verified")
+            } else {
+                (sha.clone(), "missing")
+            };
+            format!(
+                r#"{{"attempt": "{}/attempt.json", "path": "{}", "sha256": "{sha}", "status": "{status}"}}"#,
+                attempt_path(id),
+                archive_path(id)
+            )
+        })
+        .collect();
+    write(
+        &root,
+        &format!("bench/runs/{RUN}/transcripts.json"),
+        format!("[{}]", entries.join(", ")),
+    );
+    let line = publish(&root, &mut Forge::default()).unwrap();
+    assert!(
+        line.ends_with(&format!(
+            "no copy holds 1 transcript archives of {RUN}; list the run in {EXCEPTIONS} with that reason"
+        )),
+        "{line}"
+    );
+    except(&root, &listed(RUN, 1));
+    assert_eq!(problems(&root), Vec::<String>::new());
+}
+
+#[test]
+fn a_release_name_is_a_plain_file_name() {
+    let root = filed("name");
+    for name in ["team/run", "../run", "", ".run"] {
+        let refused = publish_as(&root, &mut Forge::default(), true, Some(name)).unwrap_err();
+        assert!(refused.contains("not a plain release name"), "{refused}");
+    }
+}
+
+#[test]
 fn an_interrupted_publication_resumes_under_the_same_release() {
     for fault in [
         Fault::RejectedRelease,
@@ -489,7 +616,9 @@ fn an_interrupted_publication_resumes_under_the_same_release() {
     fs::remove_file(root.join(RECEIPT)).unwrap();
     assert_eq!(
         publish(&root, &mut forge).unwrap(),
-        format!("publish-run: verified; commit {RECEIPT}")
+        format!(
+            "publish-run: verified\ncommit {MANIFEST} {RECEIPT} bench/runs/{RUN}/transcripts.json"
+        )
     );
     assert!(root.join(RECEIPT).is_file());
 }
@@ -512,13 +641,42 @@ fn a_rebuilt_cache_the_run_used_is_published_unless_a_manifest_holds_it() {
     file_attempt(&root, "att-001", "t-one", "valid completed", &note);
     file_attempt(&root, "att-002", "t-two", "valid completed", "");
     assert!(refusal(&root).contains(&format!("cache archive {sha} of t-one")));
-    write(&root, &format!("cache/archives/t-one.{sha}.tar.gz"), cache);
+    let stored = format!("cache/archives/t-one.{sha}.tar.gz");
+    write(&root, &stored, cache);
     let mut forge = Forge::default();
     let line = publish(&root, &mut forge).unwrap();
     assert!(line.contains("2 raw logs and 1 cache archives"), "{line}");
     assert!(members(&root, MANIFEST).contains(&format!(
         "artifacts/reproducibility/archives/t-one.{sha}.tar.gz"
     )));
+}
+
+#[test]
+fn a_cache_must_pass_the_redaction_check() {
+    let root = repository("dirty-cache");
+    let cache = format!(
+        "{{\"organizationUuid\": \"{}\"}}",
+        "11111111-2222-3333-4444-555555555555"
+    );
+    let sha = hash(cache.as_bytes());
+    write(
+        &root,
+        "bench/targets/t-one/target.json",
+        format!(
+            r#"{{"provisioning": {{"dependency_identity": [{{"name": "cache archive (npm)", "sha256": "{sha}"}}]}}}}"#
+        ),
+    );
+    write(&root, &format!("cache/archives/t-one.{sha}.tar.gz"), cache);
+    file_attempt(&root, "att-001", "t-one", "valid completed", "");
+    file_attempt(&root, "att-002", "t-two", "valid completed", "");
+    assert!(refusal(&root).contains("account identifiers"));
+    let excused = format!(
+        r#"{{"schema_version": 1, "unpublished": [{{"file": "bench/targets/t-one/target.json", "sha256": "{sha}", "reason": "Lost."}}]}}"#
+    );
+    write(&root, EXCEPTIONS, excused);
+    fs::remove_dir_all(root.join("cache")).unwrap();
+    write(&root, "cache/archives/t-one.tar.gz", "an older build");
+    publish(&root, &mut Forge::default()).unwrap();
 }
 
 #[test]
