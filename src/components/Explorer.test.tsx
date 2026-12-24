@@ -74,6 +74,10 @@ describe('scorecard page on the fixture', () => {
       a: [[subject, [review(subject, ['s'])]]], b: [[subject, [review(subject, recoveries)]]],
     }), 'scorecard', { dimension: 'comparison' }).split('compare-verdict')[1] ?? '')
     expect(verdict([])).toContain('Serious problems: provisional, prefers a, from 1 serious problem on 1 shared PR. Every serious problem compared is on one PR.')
+    const quiet = task('quiet', [family('m', 'other-material')])
+    const pair = build([subject, quiet], { a: [[subject, [review(subject, ['s'])]], [quiet, [review(quiet, ['m'])]]], b: [[subject, [review(subject, [])]], [quiet, [review(quiet, [])]]] })
+    for (const band of ['serious', 'all', 'other-material'] as const) expect(text(markup(pair, 'scorecard', { dimension: 'comparison', band })))
+      .toContain('from 1 serious problem on 1 shared PR. Every serious problem compared is on one PR.')
     const pending = build([subject], { a: [[subject, [{ attempts: [], pending: true }]]], b: [[subject, [review(subject, ['s'])]]] })
     const held = text(markup(pending, 'scorecard', { dimension: 'comparison' }))
     expect(held).toContain('no verdict yet')

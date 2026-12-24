@@ -631,7 +631,7 @@ describe('recommendation limits', () => {
   test('an ordering that holds under every assignment stays provisional while labels are unknown', () => {
     const data = build([pr], { a: [[pr, [review(pr, ['s', 'u1'])]]], b: [[pr, [review(pr, [])]]] })
     expect(compare(data)).toEqual({ kind: 'provisional', prefer: 'a',
-      reasons: ['Holds under all 32 assignments of 5 unknown impact labels; the labels remain unapproved.', 'Every serious problem compared is on one PR.'] })
+      reasons: ['Holds under all 32 assignments of 5 unknown impact labels; the labels remain unapproved.', 'Every serious or unlabelled problem compared is on one PR.'] })
   })
 
   test('candidates, an incomplete audit and too many unknown labels each prevent a recommendation', () => {
@@ -661,6 +661,9 @@ describe('recommendation limits', () => {
     expect(verdicts([first, quiet])).toEqual({ impact: { kind: 'provisional', prefer: 'a', reasons: ['Every serious problem compared is on one PR.'] },
       reliability: { kind: 'supported', prefer: 'a', reasons: [] } })
     expect(verdicts([first, second])).toEqual({ impact: { kind: 'supported', prefer: 'a', reasons: [] }, reliability: { kind: 'supported', prefer: 'a', reasons: [] } })
+    const unlabelled = task('unlabelled', [family('u')]), stable = 'Holds under all 2 assignments of 1 unknown impact label; the labels remain unapproved.'
+    expect(verdicts([first, unlabelled]).impact).toEqual({ kind: 'provisional', prefer: 'a', reasons: [stable] })
+    expect(verdicts([unlabelled, quiet]).impact).toEqual({ kind: 'provisional', prefer: 'a', reasons: [stable, 'Every serious or unlabelled problem compared is on one PR.'] })
   })
 
   test('reliability is recommended only on matched, resolved and audited evidence', () => {

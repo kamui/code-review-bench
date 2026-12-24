@@ -711,7 +711,7 @@ function impactRecommendation(a: Scorecard, b: Scorecard): Recommendation {
   if (signs.size > 1 || direction === undefined) return { kind: 'none', reasons: [`The serious-detection ordering changes across assignments of ${plural(unknown.length, 'unknown impact label', 'unknown impact labels')}.`] }
   const prefer = direction > 0 ? a.configurationId : direction < 0 ? b.configurationId : null
   const limits = [...unknown.length ? [`Holds under all ${2 ** unknown.length} assignments of ${plural(unknown.length, 'unknown impact label', 'unknown impact labels')}; the labels remain unapproved.`] : [],
-    ...onePr(a.families.filter(row => row.impact === 'serious' || row.impact === 'unknown').map(row => row.taskId), 'Every serious problem compared is on one PR.')]
+    ...onePr(a.families.filter(row => row.impact === 'serious' || row.impact === 'unknown').map(row => row.taskId), `Every serious ${unknown.length ? 'or unlabelled ' : ''}problem compared is on one PR.`)]
   return { kind: limits.length ? 'provisional' : 'supported', prefer, reasons: limits }
 }
 
