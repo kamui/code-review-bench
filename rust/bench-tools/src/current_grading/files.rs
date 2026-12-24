@@ -200,6 +200,13 @@ mod tests {
             clock: || SystemTime::now() + Duration::from_secs(60),
             ..Files::default()
         };
+        let unsettled = Files {
+            clock: || UNIX_EPOCH,
+            ..Files::default()
+        };
+        assert_eq!(unsettled.sha256(&path).unwrap(), hash("[1]"));
+        unsettled.json(&path).unwrap();
+        assert!(unsettled.read.lock().unwrap().is_empty());
         assert_eq!(files.sha256(&path).unwrap(), hash("[1]"));
         let first = files.json(&path).unwrap();
         assert!(Arc::ptr_eq(&first, &files.json(&path).unwrap()));
