@@ -101,7 +101,7 @@ The kernel in `src/lib/scoring.ts` computes every measure across reviews; see [s
 - **Advice benefit.** A sampled description with its population, selection and limits. Volume earns nothing.
 - **Cost and time.** Usage of every attempt per scheduled trial, priced with dated rates, and time for completed trials. Missing usage is unavailable, not zero. Grading and setup costs are separate.
 - **Unavailable.** A measure without its evidence is unavailable with a reason and a count, never zero and never replaced by another measure.
-- **Recommendation.** Per dimension only, and none while the audit is incomplete, a candidate awaits a ruling or coverage is partial. Unknown impact labels make an impact preference provisional at most.
+- **Recommendation.** Per dimension only, and none while the audit is incomplete, a candidate awaits a ruling or coverage is partial. Unknown impact labels make an impact preference provisional at most. So does evidence from one PR, for either dimension.
 
 ## Explorer
 

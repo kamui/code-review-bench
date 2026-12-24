@@ -98,7 +98,8 @@ export function MethodologyViews({ fullTable, dataset, configurations, cards, se
   // A withheld recommendation is not a tie: the reasons say what is still missing.
   const recommendation = (label: string, result: NonNullable<typeof advice>['impact'], basis?: string) => <Text size="sm" key={label}><b>{label}:</b> {result.kind === 'none' ? 'no verdict yet'
     : `${result.kind}, ${result.prefer ? `prefers ${short(result.prefer)}` : 'no preference'}${basis ? `, from ${basis}` : ''}`}{result.reasons.length > 0 && `. ${result.reasons.join(' ')}`}</Text>
-  const seriousBasis = comparison && `${plural(referenceCoverage(dataset, { ...selection, taskIds: comparison.taskIds }).bands.serious, 'serious problem')} on ${plural(comparison.taskIds.length, 'shared PR')}`
+  const seriousPrs = a && b ? pairwise(a.card, b.card, 'serious').taskIds : []
+  const seriousBasis = `${plural(referenceCoverage(dataset, { ...selection, taskIds: seriousPrs }).bands.serious, 'serious problem')} on ${plural(seriousPrs.length, 'shared PR')}`
   const adviceTable = <DataTable label="Supported advice benefit, sampled" rows={rows} rowKey={key} tint={tint} minWidth={900} columns={[setup,
     { label: 'Sampled: benefit supported', value: row => String(row.card.advice.supported) }, { label: 'Sampled: benefit unsupported', value: row => String(row.card.advice.unsupported) },
     { label: 'Sampled: unresolved', value: row => String(row.card.advice.unresolved) },
@@ -355,7 +356,7 @@ export function MethodologyViews({ fullTable, dataset, configurations, cards, se
           </div>
           {advice && <div className="compare-verdict"><Text size="sm" fw={700}>What the evidence supports</Text>{advice.impact.kind === 'none' && advice.reliability.kind === 'none' && advice.impact.reasons.join() === advice.reliability.reasons.join()
             ? recommendation('Serious problems and claim reliability', advice.impact)
-            : <>{recommendation('Serious problems', advice.impact, seriousBasis || undefined)}{recommendation('Claim reliability', advice.reliability)}</>}
+            : <>{recommendation('Serious problems', advice.impact, seriousBasis)}{recommendation('Claim reliability', advice.reliability)}</>}
             <Text size="xs" c="dimmed" className="footnote">A preference is limited to its own dimension. Nothing here names a best setup overall.</Text></div>}
           <DeltaPlot comparison={comparison} name={name} colorA={tint(a)} colorB={tint(b)} onInspect={id => onInspect({ kind: 'task', id })} />
           {comparison.pending > 0 && <Text size="sm">Pending comparisons on {comparison.pending} PRs.</Text>}

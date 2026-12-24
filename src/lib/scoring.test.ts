@@ -317,7 +317,7 @@ describe('reliability, remedies and controls', () => {
     expect(result.rows.map(row => value(row.equalPr))).toEqual([2, 1])
     expect(value(card(data, 'b').reliability.outcomes.refuted.perAdmittedReview)).toBe(1.5)
     expect(recommend(data, card(data, 'a'), card(data, 'b'), everything(data)).reliability).toEqual({ kind: 'provisional', prefer: 'b',
-      reasons: ['1 selected PR is outside the matched comparison.', 'a admitted only part of its trials on 1 matched PR.'] })
+      reasons: ['1 selected PR is outside the matched comparison.', 'a admitted only part of its trials on 1 matched PR.', 'Only one PR could be matched.'] })
   })
 
   test('only audited clean controls receive a clean percentage and missing output is not silence', () => {
@@ -631,13 +631,13 @@ describe('recommendation limits', () => {
   test('an ordering that holds under every assignment stays provisional while labels are unknown', () => {
     const data = build([pr], { a: [[pr, [review(pr, ['s', 'u1'])]]], b: [[pr, [review(pr, [])]]] })
     expect(compare(data)).toEqual({ kind: 'provisional', prefer: 'a',
-      reasons: ['Holds under all 32 assignments of 5 unknown impact labels; the labels remain unapproved.'] })
+      reasons: ['Holds under all 32 assignments of 5 unknown impact labels; the labels remain unapproved.', 'Every serious or unlabelled problem compared is on one PR.'] })
   })
 
   test('candidates, an incomplete audit and too many unknown labels each prevent a recommendation', () => {
     const labelled = task('pr', [family('s', 'serious')])
     const cells = (subject: Task) => ({ a: [[subject, [review(subject, ['s'])]]], b: [[subject, [review(subject, [])]]] } satisfies Parameters<typeof build>[1])
-    expect(compare(build([labelled], cells(labelled)))).toEqual({ kind: 'supported', prefer: 'a', reasons: [] })
+    expect(compare(build([labelled], cells(labelled)))).toMatchObject({ kind: 'provisional', prefer: 'a' })
     expect(compare(build([labelled], cells(labelled), { audit: 'unassessed' }))).toEqual({ kind: 'none', reasons: ['The evaluator audit is not complete.'] })
     const candidate = task('pr', [family('s', 'serious'), family('new', 'unknown', { eligibility: 'pending' })])
     expect(compare(build([candidate], cells(candidate)))).toEqual({ kind: 'none', reasons: ['1 candidate family awaits an eligibility ruling.'] })
@@ -649,10 +649,27 @@ describe('recommendation limits', () => {
     expect(compare(build([none], { a: [[none, [review(none, ['m'])]]], b: [[none, [review(none, [])]]] }))).toEqual({ kind: 'none', reasons: ['No reference is labelled serious.'] })
   })
 
+  test('a preference that rests on one PR is provisional, and a second PR with the evidence supports it', () => {
+    const first = task('first', [family('s1', 'serious'), family('s2', 'serious')]), second = task('second', [family('s3', 'serious')]), quiet = task('quiet', [family('m', 'other-material')])
+    const verdicts = (tasks: Task[]) => {
+      const data = build(tasks, { a: tasks.map((subject): [Task, Attempt[]] => [subject, [review(subject, subject.families.map(item => item.id))]]),
+        b: tasks.map((subject): [Task, Attempt[]] => [subject, [claims(subject, [claim('wrong', 'refuted')])]]) })
+      return recommend(data, card(data, 'a'), card(data, 'b'), everything(data))
+    }
+    expect(verdicts([first])).toEqual({ impact: { kind: 'provisional', prefer: 'a', reasons: ['Every serious problem compared is on one PR.'] },
+      reliability: { kind: 'provisional', prefer: 'a', reasons: ['Only one PR could be matched.'] } })
+    expect(verdicts([first, quiet])).toEqual({ impact: { kind: 'provisional', prefer: 'a', reasons: ['Every serious problem compared is on one PR.'] },
+      reliability: { kind: 'supported', prefer: 'a', reasons: [] } })
+    expect(verdicts([first, second])).toEqual({ impact: { kind: 'supported', prefer: 'a', reasons: [] }, reliability: { kind: 'supported', prefer: 'a', reasons: [] } })
+    const unlabelled = task('unlabelled', [family('u')]), stable = 'Holds under all 2 assignments of 1 unknown impact label; the labels remain unapproved.'
+    expect(verdicts([first, unlabelled]).impact).toEqual({ kind: 'provisional', prefer: 'a', reasons: [stable] })
+    expect(verdicts([unlabelled, quiet]).impact).toEqual({ kind: 'provisional', prefer: 'a', reasons: [stable, 'Every serious or unlabelled problem compared is on one PR.'] })
+  })
+
   test('reliability is recommended only on matched, resolved and audited evidence', () => {
     const subject = task('pr', [])
     const data = build([subject], { a: [[subject, [claims(subject, [])]]], b: [[subject, [claims(subject, [claim('wrong', 'refuted')])]]] })
-    expect(recommend(data, card(data, 'a'), card(data, 'b'), everything(data)).reliability).toEqual({ kind: 'supported', prefer: 'a', reasons: [] })
+    expect(recommend(data, card(data, 'a'), card(data, 'b'), everything(data)).reliability).toMatchObject({ kind: 'provisional', prefer: 'a' })
     const open = build([subject], { a: [[subject, [claims(subject, [claim('open', 'unresolved')])]]], b: [[subject, [claims(subject, [claim('wrong', 'refuted')])]]] })
     expect(recommend(open, card(open, 'a'), card(open, 'b'), everything(open)).reliability)
       .toEqual({ kind: 'none', reasons: ['Unresolved claims on the matched PRs could change the comparison.'] })

@@ -688,6 +688,9 @@ function evidenceLimits(a: Scorecard, b: Scorecard) {
     [a, b].flatMap(card => card.coverage.missing.length ? [`${card.configurationId} ran ${card.coverage.ran} of ${card.coverage.selected} selected PRs.`] : [])].flat()
 }
 
+/** One PR cannot show that a preference holds beyond it. */
+const onePr = (taskIds: string[], reason: string) => new Set(taskIds).size === 1 ? [reason] : []
+
 function impactRecommendation(a: Scorecard, b: Scorecard): Recommendation {
   const unknown = a.families.filter(row => row.impact === 'unknown').map(row => row.familyId)
   const reasons = [...evidenceLimits(a, b), ...[a, b].some(card => card.families.some(row => row.unresolved > 0 && row.impact !== 'other-material'))
@@ -707,8 +710,9 @@ function impactRecommendation(a: Scorecard, b: Scorecard): Recommendation {
   const [direction] = signs
   if (signs.size > 1 || direction === undefined) return { kind: 'none', reasons: [`The serious-detection ordering changes across assignments of ${plural(unknown.length, 'unknown impact label', 'unknown impact labels')}.`] }
   const prefer = direction > 0 ? a.configurationId : direction < 0 ? b.configurationId : null
-  return unknown.length ? { kind: 'provisional', prefer, reasons: [`Holds under all ${2 ** unknown.length} assignments of ${plural(unknown.length, 'unknown impact label', 'unknown impact labels')}; the labels remain unapproved.`] }
-    : { kind: 'supported', prefer, reasons: [] }
+  const limits = [...unknown.length ? [`Holds under all ${2 ** unknown.length} assignments of ${plural(unknown.length, 'unknown impact label', 'unknown impact labels')}; the labels remain unapproved.`] : [],
+    ...onePr(a.families.filter(row => row.impact === 'serious' || row.impact === 'unknown').map(row => row.taskId), `Every serious ${unknown.length ? 'or unlabelled ' : ''}problem compared is on one PR.`)]
+  return { kind: limits.length ? 'provisional' : 'supported', prefer, reasons: limits }
 }
 
 function reliabilityRecommendation(dataset: Dataset, a: Scorecard, b: Scorecard, selection: Selection): Recommendation {
@@ -721,7 +725,7 @@ function reliabilityRecommendation(dataset: Dataset, a: Scorecard, b: Scorecard,
   const direction = sign((rates.value[1] ?? 0) - (rates.value[0] ?? 0))
   const limits = [...refuted.excluded.length ? [`${plural(refuted.excluded.length, 'selected PR is', 'selected PRs are')} outside the matched comparison.`] : [],
     ...refuted.rows.flatMap(row => row.selectivelyAdmitted
-      ? [`${row.configurationId} admitted only part of its trials on ${plural(row.selectivelyAdmitted, 'matched PR', 'matched PRs')}.`] : [])]
+      ? [`${row.configurationId} admitted only part of its trials on ${plural(row.selectivelyAdmitted, 'matched PR', 'matched PRs')}.`] : []), ...onePr(refuted.included, 'Only one PR could be matched.')]
   return { kind: limits.length ? 'provisional' : 'supported', prefer: direction > 0 ? a.configurationId : direction < 0 ? b.configurationId : null, reasons: limits }
 }
 
