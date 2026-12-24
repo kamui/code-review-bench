@@ -56,11 +56,21 @@ struct Known {
 
 /// The hashes and parsed documents of the files read so far. Each stands only while the filesystem reports the
 /// identity the file had before and after it was read; any change is read again.
-#[derive(Default)]
 pub(super) struct Files {
+    clock: fn() -> SystemTime,
     read: Mutex<HashMap<Vec<u8>, Known>>,
     /// Where each pinned name led when its file was hashed.
     pinned: Mutex<HashMap<String, PyPath>>,
+}
+
+impl Default for Files {
+    fn default() -> Self {
+        Self {
+            clock: SystemTime::now,
+            read: Mutex::default(),
+            pinned: Mutex::default(),
+        }
+    }
 }
 
 impl Files {
@@ -87,7 +97,7 @@ impl Files {
         if let Some(sha256) = self.known(path, |known| known.sha256.clone()) {
             return Ok(sha256);
         }
-        let (bytes, identity) = read(path).map_err(|raised| match raised {
+        let (bytes, identity) = self.contents(path).map_err(|raised| match raised {
             Raised::Os(message) => cannot_read(path.as_bytes(), &message),
             other => other.into(),
         })?;
@@ -101,7 +111,9 @@ impl Files {
         if let Some(document) = self.known(path, |known| known.document.clone()) {
             return Ok(document);
         }
-        let (bytes, identity) = read(path).map_err(|raised| unreadable(path, raised))?;
+        let (bytes, identity) = self
+            .contents(path)
+            .map_err(|raised| unreadable(path, raised))?;
         let document =
             Arc::new(pyvalue::load_bytes(&bytes).map_err(|raised| unreadable(path, raised))?);
         self.keep(path, identity, |known| {
@@ -136,22 +148,39 @@ impl Files {
         }
         set(known);
     }
-}
 
-/// The file's bytes, with the identity it had throughout the read when that identity can stand for them.
-fn read(path: &PyPath) -> pyvalue::Py<(Vec<u8>, Option<Identity>)> {
-    let at = SystemTime::now();
-    let before = Identity::of(path);
-    let bytes = pyvalue::read_bytes(path)?;
-    let identity = before
-        .filter(|identity| identity.settled(at) && Identity::of(path).as_ref() == Some(identity));
-    Ok((bytes, identity))
+    /// The file's bytes, with the identity it had throughout the read when that identity can stand for them.
+    fn contents(&self, path: &PyPath) -> pyvalue::Py<(Vec<u8>, Option<Identity>)> {
+        let at = (self.clock)();
+        let before = Identity::of(path);
+        let bytes = pyvalue::read_bytes(path)?;
+        let identity = before.filter(|identity| {
+            identity.settled(at) && Identity::of(path).as_ref() == Some(identity)
+        });
+        Ok((bytes, identity))
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn a_file_changed_within_two_seconds_of_its_read_is_not_kept() {
+        let identity = |modified, changed| Identity {
+            device: 1,
+            inode: 1,
+            size: 1,
+            modified: (modified, 0),
+            changed: (changed, 0),
+        };
+        let at = UNIX_EPOCH + Duration::from_secs(100);
+        assert!(identity(97, 97).settled(at));
+        assert!(!identity(98, 97).settled(at));
+        assert!(!identity(97, 98).settled(at));
+        assert!(!identity(97, 101).settled(at));
+    }
 
     #[test]
     fn a_file_is_read_again_once_it_changes() {
@@ -167,11 +196,10 @@ mod tests {
         let written = fs::metadata(&file).unwrap().modified().unwrap();
         let hash = |text: &str| sha256::hex_digest(text.as_bytes());
 
-        let files = Files::default();
-        assert_eq!(files.sha256(&path).unwrap(), hash("[1]"));
-        assert!(files.read.lock().unwrap().is_empty(), "just written");
-
-        std::thread::sleep(SETTLED + Duration::from_secs(1));
+        let files = Files {
+            clock: || SystemTime::now() + Duration::from_secs(60),
+            ..Files::default()
+        };
         assert_eq!(files.sha256(&path).unwrap(), hash("[1]"));
         let first = files.json(&path).unwrap();
         assert!(Arc::ptr_eq(&first, &files.json(&path).unwrap()));
@@ -185,6 +213,8 @@ mod tests {
         std::os::unix::fs::symlink("other.json", directory.join("link.json")).unwrap();
         assert_eq!(files.pinned(&root, "link.json"), None);
 
+        // The kernel stamps changes from a clock that ticks every few milliseconds.
+        std::thread::sleep(Duration::from_millis(50));
         fs::write(&file, "[3]").unwrap();
         fs::File::options()
             .write(true)

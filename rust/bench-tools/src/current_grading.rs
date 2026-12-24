@@ -4692,7 +4692,7 @@ mod tests {
     }
 
     #[test]
-    fn sources_that_python_calls_equal_are_validated_again() {
+    fn unchanged_sources_are_judged_once_and_any_other_again() {
         let root = Root::new(env!("CARGO_MANIFEST_DIR").as_bytes()).unwrap();
         let selected = pyvalue::loads(r#"{"tasks": [], "batches": []}"#).unwrap();
         let check = |claims: &str| {
@@ -4713,8 +4713,10 @@ mod tests {
             validate_documents(&root, &documents, &selected, false)
         };
         check(r#"{"schema_version": 1, "claims": []}"#).unwrap();
-        assert!(root.sources.lock().unwrap().is_some());
+        let known = || root.sources.lock().unwrap().clone().unwrap();
+        let first = known();
         check(r#"{"schema_version": 1, "claims": []}"#).unwrap();
+        assert!(Arc::ptr_eq(&first, &known()), "judged once");
         check(r#"{"schema_version": true, "claims": []}"#).unwrap_err();
     }
 }
