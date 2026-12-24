@@ -11,8 +11,10 @@ pub mod collect;
 pub mod fake;
 pub mod pinned;
 pub mod publication;
+pub mod publish_run;
 pub mod recovery;
 pub mod remote;
+pub mod runs;
 pub mod scope;
 pub mod transcripts;
 

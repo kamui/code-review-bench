@@ -2453,7 +2453,12 @@ fn native_relative(kind: Arm) -> &'static str {
     }
 }
 
-fn skill_runner(kind: Arm) -> bool {
+/// Whether the arm's client writes its event stream to `stdout.jsonl`; `codex review` prints the review itself.
+pub(crate) fn event_stream(kind: Arm) -> bool {
+    kind != Arm::Codex
+}
+
+pub(crate) fn skill_runner(kind: Arm) -> bool {
     matches!(
         kind,
         Arm::ClaudeSkill | Arm::CodexSkill | Arm::AntigravitySkill
@@ -3340,23 +3345,26 @@ fn file_attempt(arguments: &Arguments) -> Result<(Value, String)> {
     } else if exists(&o("forge-calls.jsonl")) {
         remove(&o("forge-calls.jsonl"))?;
     }
-    if skill_runner(kind) {
-        for name in [
-            "last-message.txt",
-            "stdout.jsonl",
-            "stderr.txt",
-            "audit.txt",
-            "normalization.txt",
-            "usage.txt",
-            "tree-before.txt",
-            "tree-after.txt",
-            "session-id.txt",
-        ] {
-            if is_file(&a(name)) {
-                file(&a(name), &o(name))?;
-            } else if exists(&o(name)) {
-                remove(&o(name))?;
-            }
+    for name in [
+        "last-message.txt",
+        "stdout.jsonl",
+        "stderr.txt",
+        "audit.txt",
+        "normalization.txt",
+        "usage.txt",
+        "tree-before.txt",
+        "tree-after.txt",
+        "session-id.txt",
+    ] {
+        if !(skill_runner(kind)
+            || event_stream(kind) && matches!(name, "stdout.jsonl" | "stderr.txt"))
+        {
+            continue;
+        }
+        if is_file(&a(name)) {
+            file(&a(name), &o(name))?;
+        } else if exists(&o(name)) {
+            remove(&o(name))?;
         }
     }
     if is_file(&a("home/.codex/config.toml")) {

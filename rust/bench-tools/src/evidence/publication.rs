@@ -78,7 +78,7 @@ fn load_rules() -> Result<Rules> {
 }
 
 /// Refuse evidence that redaction would change, naming `shown` and each member, never a value.
-fn redacted_already(data: &[u8], shown: &str, rules: &Rules) -> Result<()> {
+pub(super) fn redacted_already(data: &[u8], shown: &str, rules: &Rules) -> Result<()> {
     let findings = redaction::redact(data, rules).findings;
     if findings.is_empty() {
         return Ok(());

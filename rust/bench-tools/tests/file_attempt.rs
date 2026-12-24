@@ -1548,6 +1548,25 @@ impl Fixture {
     }
 }
 
+#[test]
+fn a_built_in_review_files_its_event_stream_beside_its_stderr() {
+    let fixture = Fixture::new("builtin-streams");
+    let claude = fixture.attempt("att-001", Harness::Claude, Some(0));
+    write(&claude.join("stderr.txt"), "");
+    fixture.filed(&claude, Harness::Claude);
+    let filed = fixture.filed_dir(&claude);
+    assert_eq!(
+        fs::read(filed.join("stdout.jsonl")).unwrap(),
+        fs::read(claude.join("stdout.jsonl")).unwrap()
+    );
+    assert!(filed.join("stderr.txt").is_file());
+    assert!(!filed.join("tree-before.txt").exists());
+    let codex = fixture.attempt("att-002", Harness::Codex, Some(0));
+    write(&codex.join("stderr.txt"), "");
+    fixture.filed(&codex, Harness::Codex);
+    assert!(!fixture.filed_dir(&codex).join("stderr.txt").exists());
+}
+
 fn assert_complete(record: &Value, total: f64) {
     assert_eq!(
         text(field(record, "usage.metering_status")),
