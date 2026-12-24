@@ -238,9 +238,9 @@ CARGO_PROFILE_TEST_OPT_LEVEL=3 CARGO_PROFILE_TEST_DEBUG=0 CARGO_INCREMENTAL=0 \
 
 On 2026-12-24 the owner relaxed the target in #580 from 3.0× to 2.5×, so that integrity checks are not traded for speed. For 1,465 session seconds that is 586 s. The earlier projection of 2.767× already met it. This change stands on the faster map and on timing complete operations, not on reaching the target.
 
-The record's checks used to hash and parse the same saved reviews for each claim, grade and fingerprint. They now keep a file's hash and parsed form and reuse them only while the file's device, inode, size, and modification and change times stay as they were. A file changed in the last two seconds is always read again. A pin's name is resolved on every use. Four threads read the attempts and check the saved grades. A mapping still validates the whole record twice, before and after filing its grade.
+The record's checks used to hash and parse the same saved reviews for each claim, grade and fingerprint. They now keep a file's hash and parsed form and reuse them only while the file's device, inode, size, and modification and change times stay as they were. A file changed in the last two seconds is always read again. A pin's name is resolved on every use. Four threads read the attempts and check the saved grades. JSON objects of up to 16 keys no longer carry a separate index. A mapping still validates the whole record twice, before and after filing its grade.
 
-An earlier version of this change also kept its judgment of the references, rulings, claims and credits between the two passes and looked up a pinned name without resolving it again. It mapped in 3.1 to 6.4 s and projected 474.2 s. Review found that it could miss a manifest, attempt or link changed between the passes, so both shortcuts were removed and everything below was measured again. JSON objects of up to 16 keys no longer carry a separate index.
+An earlier version of this change also kept its judgment of the references, rulings, claims and credits between the two passes and looked up a pinned name without resolving it again. It mapped in 3.1 to 6.4 s and projected 474.2 s. Review found that it could miss a manifest, attempt or link changed between the passes, so both shortcuts were removed and everything below was measured again.
 
 #### What was timed
 
