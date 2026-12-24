@@ -472,11 +472,10 @@ fn missing_and_changed_files_are_refused() {
 fn a_stopped_client_may_have_printed_no_session() {
     let root = filed("silent");
     file_attempt(&root, "att-003", "t-one", "stopped: launch failure", "");
-    write(
-        &root,
-        &format!("{}/stdout.jsonl", attempt_path("att-003")),
-        "",
-    );
+    let log = format!("{}/stdout.jsonl", attempt_path("att-003"));
+    write(&root, &log, "{\"session_id\": \"session-att-001\"}\n");
+    assert!(refusal(&root).contains("does not name the session of its record"));
+    write(&root, &log, "");
     publish(&root, &mut Forge::default()).unwrap();
     assert_eq!(problems(&root), Vec::<String>::new());
 }
@@ -534,6 +533,19 @@ fn a_built_in_review_needs_its_log_when_one_was_filed() {
         &format!("{}/stderr.txt", attempt_path("att-001")),
         "",
     );
+    let folder = attempt_path("att-001");
+    fs::remove_file(root.join(&folder).join("skill-attempt.json")).unwrap();
+    write(
+        &root,
+        &format!("{folder}/dispatch.txt"),
+        "model=m effort=high session=another\n",
+    );
+    assert!(refusal(&root).contains("does not name the session of its record"));
+    write(
+        &root,
+        &format!("{folder}/dispatch.txt"),
+        "model=m effort=high session=session-att-001\n",
+    );
     let line = publish_with(&root, &mut Forge::default(), true).unwrap();
     assert!(
         line.contains("2 transcript archives, 1 raw logs"),
@@ -580,7 +592,7 @@ fn a_lost_archive_needs_an_exception() {
 #[test]
 fn a_release_name_is_a_plain_file_name() {
     let root = filed("name");
-    for name in ["team/run", "../run", "", ".run"] {
+    for name in ["team/run", "../run", "a..b", "", ".run"] {
         let refused = publish_as(&root, &mut Forge::default(), true, Some(name)).unwrap_err();
         assert!(refused.contains("not a plain release name"), "{refused}");
     }
@@ -671,11 +683,9 @@ fn a_cache_must_pass_the_redaction_check() {
     file_attempt(&root, "att-002", "t-two", "valid completed", "");
     assert!(refusal(&root).contains("account identifiers"));
     let excused = format!(
-        r#"{{"schema_version": 1, "unpublished": [{{"file": "bench/targets/t-one/target.json", "sha256": "{sha}", "reason": "Lost."}}]}}"#
+        r#"{{"schema_version": 1, "unpublished": [{{"file": "bench/targets/t-one/target.json", "sha256": "{sha}", "reason": "Not cleared."}}]}}"#
     );
     write(&root, EXCEPTIONS, excused);
-    fs::remove_dir_all(root.join("cache")).unwrap();
-    write(&root, "cache/archives/t-one.tar.gz", "an older build");
     publish(&root, &mut Forge::default()).unwrap();
 }
 

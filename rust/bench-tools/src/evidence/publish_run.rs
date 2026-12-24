@@ -28,6 +28,8 @@ use std::path::{Path, PathBuf};
 const REPOSITORY: &str = "kamui/code-review-bench";
 /// Ignored by Git; holds a package only until it is published and verified.
 const STAGING: &str = ".cache/evidence/publish";
+/// The keys under which Claude, Codex and Antigravity streams name their session.
+const SESSION_KEYS: [&str; 3] = ["\"session_id\"", "\"thread_id\"", "\"conversation_id\""];
 const REPLACED: &str = "dependency cache rebuilt: replacement manifest ";
 
 pub struct Options {
@@ -46,8 +48,6 @@ struct Item {
     path: String,
     kind: &'static str,
     sha256: Option<String>,
-    /// `unpublished.json` lists the hash, and publishing it makes that entry stale.
-    excused: bool,
 }
 
 fn py(path: &Path) -> PyPath {
@@ -102,15 +102,8 @@ fn publishable(root: &Path, id: &str) -> Result<Run> {
     Ok(run)
 }
 
-/// A cache archive a run used.
-struct Cache {
-    target: String,
-    /// `unpublished.json` lists the hash, so an absent archive is not refused.
-    excused: bool,
-}
-
-/// The cache archives the run's records used, by hash.
-fn caches(root: &Path, run: &Run, found: &mut BTreeMap<String, Cache>) -> Result<()> {
+/// The cache archives the run's records used, by hash, with their targets. One `unpublished.json` lists is left out.
+fn caches(root: &Path, run: &Run, found: &mut BTreeMap<String, String>) -> Result<()> {
     let excused = pinned::exceptions(root)?;
     let pins = pinned::pins(root)?;
     for record in &run.records {
@@ -157,45 +150,50 @@ fn caches(root: &Path, run: &Run, found: &mut BTreeMap<String, Cache>) -> Result
                 .collect()
         };
         for sha256 in listed {
-            let excused = excused
+            if !excused
                 .iter()
-                .any(|pin| pin.file == file && pin.sha256 == sha256);
-            found.insert(
-                sha256,
-                Cache {
-                    target: target.to_string(),
-                    excused,
-                },
-            );
+                .any(|pin| pin.file == file && pin.sha256 == sha256)
+            {
+                found.insert(sha256, target.to_string());
+            }
         }
     }
     Ok(())
 }
 
-/// Refuse the raw log of a valid review that does not name the session its record does. A client that stopped early
-/// may have printed nothing.
-fn check_log(root: &Path, folder: &str, log: &Path) -> Result<()> {
+/// The session a record says its client ran: the runner's own record, else the `session=` of its dispatch line.
+fn recorded_session(root: &Path, folder: &str) -> Result<Option<String>> {
     let record = format!("{folder}/skill-attempt.json");
-    if !root.join(&record).is_file() {
-        return Ok(());
+    if root.join(&record).is_file() {
+        return Ok(text(&load(root, &record)?, "root_session_id")
+            .filter(|session| !session.is_empty())
+            .map(ToString::to_string));
     }
-    let record = load(root, &record)?;
-    let Some(session) = text(&record, "root_session_id").filter(|session| !session.is_empty())
-    else {
+    let dispatch = std::fs::read(root.join(folder).join("dispatch.txt")).unwrap_or_default();
+    Ok(String::from_utf8_lossy(&dispatch)
+        .split_whitespace()
+        .find_map(|word| word.strip_prefix("session="))
+        .map(ToString::to_string))
+}
+
+/// Refuse a raw log that does not name its record's session. A client that failed may have printed no session at all.
+fn check_log(root: &Path, folder: &str, log: &Path, valid: bool) -> Result<()> {
+    let Some(session) = recorded_session(root, folder)? else {
         return Ok(());
     };
     let data = std::fs::read(log)
         .map_err(|error| super::os_failure(&error, log.as_os_str().as_bytes()))?;
-    if !data
-        .windows(session.len())
-        .any(|window| window == session.as_bytes())
-    {
-        return Err(violation(format!(
-            "changed evidence: {} does not name the session of its record",
-            log.display()
-        )));
+    let names = |text: &str| {
+        data.windows(text.len())
+            .any(|window| window == text.as_bytes())
+    };
+    if names(&session) || !valid && !SESSION_KEYS.iter().any(|key| names(key)) {
+        return Ok(());
     }
-    Ok(())
+    Err(violation(format!(
+        "changed evidence: {} does not name the session of its record",
+        log.display()
+    )))
 }
 
 fn items(
@@ -231,17 +229,16 @@ fn items(
                     absent.push(path.clone());
                     continue;
                 }
-                if sha256.is_none()
-                    && text(&record.document, "disposition") == Some("valid completed")
-                {
-                    check_log(root, &format!("{RUNS}/{}/{}", run.id, record.id), &source)?;
+                if sha256.is_none() {
+                    let folder = format!("{RUNS}/{}/{}", run.id, record.id);
+                    let valid = text(&record.document, "disposition") == Some("valid completed");
+                    check_log(root, &folder, &source, valid)?;
                 }
                 items.push(Item {
                     source,
                     path: path.clone(),
                     kind: "evidence",
                     sha256,
-                    excused: false,
                 });
             }
             if items.len() > before {
@@ -251,14 +248,11 @@ fn items(
         }
         caches(root, run, &mut archives)?;
     }
-    for (sha256, Cache { target, excused }) in archives {
+    for (sha256, target) in archives {
         if published.hashes.contains(&sha256) {
             continue;
         }
         let source = provision::archive_path(cache_root, &target, Some(&sha256));
-        if excused && (!source.is_file() || digest(&py(&source))? != sha256) {
-            continue;
-        }
         if !source.is_file() {
             absent.push(format!(
                 "cache archive {sha256} of {target} in {}",
@@ -273,7 +267,6 @@ fn items(
             path,
             kind: "reproducibility",
             sha256: Some(sha256),
-            excused,
         });
     }
     if !absent.is_empty() {
@@ -323,7 +316,13 @@ fn select(
         if item.kind == "reproducibility" {
             let data = std::fs::read(&item.source)
                 .map_err(|error| super::os_failure(&error, item.source.as_os_str().as_bytes()))?;
-            publication::redacted_already(&data, &item.source.display().to_string(), rules)?;
+            publication::redacted_already(&data, &item.source.display().to_string(), rules)
+                .map_err(|error| {
+                    violation(format!(
+                        "{}\na record pins this cache archive, so it cannot be redacted: publish it under an approval of its own, or list its hash in {EXCEPTIONS}",
+                        error.message()
+                    ))
+                })?;
         }
         if item
             .sha256
@@ -418,6 +417,7 @@ pub fn publish_run(
     };
     if name.is_empty()
         || name.starts_with(['.', '-'])
+        || name.contains("..")
         || !name
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte))
@@ -475,12 +475,6 @@ pub fn publish_run(
                 mappings.join(" ")
             )
         });
-    }
-    if items.iter().any(|item| item.excused) {
-        let _ = write!(
-            remaining,
-            "\nremove the entries of the published cache archives from {EXCEPTIONS}"
-        );
     }
     let version = (1..)
         .map(|version| format!("{name}-v{version}"))
