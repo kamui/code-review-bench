@@ -405,6 +405,7 @@ The maps of watched bases took a median of 5.8 s, so the faster mapper held up i
 - **Client.** Claude Code 2.1.358 replaced 2.1.346, which was no longer available on this host.
 - **Controller.** `bench-tools regrade run` ran the queue directly with a build of this branch. No adjudication pipeline followed.
 - **Toolchain.** The ripgrep profile needs zsh, which this host lacks. The queue ran in a namespace whose `/usr` was a read-only copy of the host's with Debian's zsh 5.9-8 added. The sandbox itself was unchanged. Node was 24.24.0, because `w-graphql-js-3457`'s mocha fails under the default 26.14.0.
+- **Writer check.** Inside that namespace the controller's check for open writers on the shared bases may not see processes outside it. A check just before launch found three open base descriptors, which were not traced. The disk usage scan is the likely holder.
 
 This was one pass on a shared host, so it cannot separate these effects.
 
