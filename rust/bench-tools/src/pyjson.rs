@@ -104,9 +104,13 @@ impl From<Key> for Value {
 #[derive(Clone, Debug, Default)]
 pub struct Object {
     entries: Vec<(Key, Value)>,
-    /// Each key's position, by its `os.fsencode` bytes, so a `str` finds only a UTF-8 key.
-    index: HashMap<Vec<u8>, usize>,
+    /// Each key's position, by its `os.fsencode` bytes, once there are more than [`SCANNED`] keys.
+    index: Option<HashMap<Vec<u8>, usize>>,
 }
+
+/// The most keys an object finds by comparing each. Nearly every object of a record has fewer, and an index would
+/// copy every key of each one parsed or cloned.
+const SCANNED: usize = 16;
 
 impl Object {
     pub fn get(&self, key: &str) -> Option<&Value> {
@@ -115,15 +119,23 @@ impl Object {
 
     /// The value at the key whose `os.fsencode` bytes are `raw`.
     pub fn get_key(&self, raw: &[u8]) -> Option<&Value> {
-        self.index
-            .get(raw)
-            .map(|position| &self.entries[*position].1)
+        self.position(raw).map(|position| &self.entries[position].1)
     }
 
     pub fn get_mut(&mut self, key: &str) -> Option<&mut Value> {
-        self.index
-            .get(key.as_bytes())
-            .map(|position| &mut self.entries[*position].1)
+        self.position(key.as_bytes())
+            .map(|position| &mut self.entries[position].1)
+    }
+
+    /// The position of the key whose `os.fsencode` bytes are `raw`, so a `str` finds only a UTF-8 key.
+    fn position(&self, raw: &[u8]) -> Option<usize> {
+        match &self.index {
+            Some(index) => index.get(raw).copied(),
+            None => self
+                .entries
+                .iter()
+                .position(|(key, _)| key.os_bytes() == raw),
+        }
     }
 
     /// The members of an object whose keys are all UTF-8, as every object is except those `loads_os_text`
@@ -153,13 +165,21 @@ impl Object {
     }
 
     pub fn insert_key(&mut self, key: Key, value: Value) {
-        match self.index.get(key.os_bytes()) {
-            Some(position) => self.entries[*position].1 = value,
-            None => {
-                self.index
-                    .insert(key.os_bytes().to_vec(), self.entries.len());
-                self.entries.push((key, value));
-            }
+        if let Some(position) = self.position(key.os_bytes()) {
+            self.entries[position].1 = value;
+            return;
+        }
+        if let Some(index) = &mut self.index {
+            index.insert(key.os_bytes().to_vec(), self.entries.len());
+        }
+        self.entries.push((key, value));
+        if self.index.is_none() && self.entries.len() > SCANNED {
+            let positions = self.entries.iter().enumerate();
+            self.index = Some(
+                positions
+                    .map(|(position, (key, _))| (key.os_bytes().to_vec(), position))
+                    .collect(),
+            );
         }
     }
 }
@@ -449,7 +469,11 @@ impl Parser {
             let Some(terminator) = terminator else {
                 return Err(self.fail("Unterminated string starting at", begin));
             };
-            points.extend(self.chars[end..next].iter().map(|c| u32::from(*c)));
+            let plain = &self.chars[end..next];
+            if terminator == '"' && points.is_empty() {
+                return Ok((Key::Str(plain.iter().collect()), next + 1));
+            }
+            points.extend(plain.iter().map(|c| u32::from(*c)));
             next += 1;
             if terminator == '"' {
                 end = next;
@@ -764,8 +788,15 @@ pub fn ascii_string(points: &[u32]) -> String {
 
 fn write_string(out: &mut String, text: &str, options: &Dumps) {
     out.push('"');
-    for c in text.chars() {
-        write_char(out, c, options.ensure_ascii);
+    let plain = |byte: u8| {
+        byte >= b' ' && byte != b'"' && byte != b'\\' && (byte <= b'~' || !options.ensure_ascii)
+    };
+    if text.bytes().all(plain) {
+        out.push_str(text);
+    } else {
+        for c in text.chars() {
+            write_char(out, c, options.ensure_ascii);
+        }
     }
     out.push('"');
 }
@@ -1282,5 +1313,26 @@ mod tests {
             dumps(&numbers, &compact),
             "[NaN,Infinity,-Infinity,1e+16,-0.0,12345678901234567890]"
         );
+    }
+    #[test]
+    fn objects_keep_their_keys_past_the_indexed_size() {
+        let mut object = Object::default();
+        for at in 0..2 * SCANNED {
+            object.insert(format!("k{at}"), Value::Int(at.to_string()));
+            object.insert("k0".into(), Value::Int(at.to_string()));
+            assert_eq!(object.len(), at + 1);
+        }
+        let names: Vec<&String> = object.iter().map(|(name, _)| name).collect();
+        for (at, name) in names.into_iter().enumerate() {
+            assert_eq!(*name, format!("k{at}"));
+            let expected = if at == 0 { 2 * SCANNED - 1 } else { at };
+            assert_eq!(object.get(name).unwrap().py_str(), expected.to_string());
+        }
+        assert!(object.get("k").is_none());
+        object
+            .get_mut("k20")
+            .map(|value| *value = Value::Null)
+            .unwrap();
+        assert!(matches!(object.get("k20"), Some(Value::Null)));
     }
 }

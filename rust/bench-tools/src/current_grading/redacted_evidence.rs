@@ -187,7 +187,7 @@ pub fn load(root: &Root, directory: &PyPath) -> R<Vec<Entry>> {
         }
         let file = root.local(entry.path.as_bytes())?;
         require(
-            file.to_path_buf().is_file() && file_hash(&file)? == entry.after,
+            file.to_path_buf().is_file() && root.files.sha256(&file)? == entry.after,
             format!(
                 "{}: the file is not the redacted bytes its last entry records; restore it from git or record its \
                  redaction with bench-tools redaction repin, or, to correct or remove the file on purpose, remove \

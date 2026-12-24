@@ -37,7 +37,7 @@ const SUPPORTED: [&str; 15] = [
 pub const MAX_DEPTH: usize = 900;
 
 /// Enough stack for [`MAX_DEPTH`] nested checks in an unoptimized build.
-const STACK_BYTES: usize = 64 << 20;
+pub(crate) const STACK_BYTES: usize = 64 << 20;
 
 /// `check_manifest.SchemaError`: the schema uses something the check does not enforce.
 #[derive(Debug, PartialEq, Eq)]
@@ -177,17 +177,33 @@ fn unusable(path: &str, keyword: &str, value: &Value) -> SchemaError {
 impl Validator {
     /// `check_manifest.validate(schema, value)`: one `path: reason` string per violation.
     pub fn validate(&mut self, schema: &Value, value: &Value) -> Result<Vec<String>, SchemaError> {
+        self.validate_each(schema, &[value])?
+            .pop()
+            .expect("one result for the value")
+    }
+
+    /// `validate` for each value in turn, on one thread.
+    pub fn validate_each(
+        &mut self,
+        schema: &Value,
+        values: &[&Value],
+    ) -> Result<Vec<Result<Vec<String>, SchemaError>>, SchemaError> {
         std::thread::scope(|scope| {
             std::thread::Builder::new()
                 .stack_size(STACK_BYTES)
                 .spawn_scoped(scope, || {
-                    let mut out = Vec::new();
-                    self.check(schema, value, "$", schema, &mut out, 0)?;
-                    Ok(out)
+                    values
+                        .iter()
+                        .map(|value| {
+                            let mut out = Vec::new();
+                            self.check(schema, value, "$", schema, &mut out, 0)?;
+                            Ok(out)
+                        })
+                        .collect()
                 })
                 .map_err(|error| SchemaError(format!("$: cannot start the validator: {error}")))?
                 .join()
-                .unwrap_or_else(|_| Err(SchemaError("$: the validator stopped".to_string())))
+                .map_err(|_| SchemaError("$: the validator stopped".to_string()))
         })
     }
 
