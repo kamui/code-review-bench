@@ -1,6 +1,8 @@
 use super::*;
 use std::os::unix::fs::PermissionsExt;
 
+const AUDIT_SAMPLE: &str = r#"{"units":[{"id":"private/att-001#c1","target":"task","subject":"c1","first":{"result":"unsupported"}}]}"#;
+
 fn script(path: &str, body: &str) {
     io(fs::write(path, format!("#!/bin/sh\nset -eu\n{body}"))).unwrap();
     fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
@@ -24,7 +26,7 @@ case "$2" in scorecard) echo "$4";; esac"#,
     );
     script(
         "tools",
-        r#"echo "$*" >> calls
+        &r#"echo "$*" >> calls
 case "$1 $2" in
 "claims inventory") echo '[]';;
 "methodology --out")
@@ -53,7 +55,7 @@ case "$1 $2" in
  esac;;
 "ruling summary") echo '[read] candidate-one';;
 "evaluator-audit draw") mkdir -p bench/grading/current/audit/seed
- echo '{"units":[{"id":"private/att-001#c1","target":"task","subject":"c1","first":{"result":"unsupported"}}]}' > bench/grading/current/audit/seed/sample.json;;
+ printf '%s' '@SAMPLE@' > bench/grading/current/audit/seed/sample.json;;
 "evaluator-audit second-pass")
  case "$3" in
  plan) touch plan;;
@@ -63,9 +65,10 @@ case "$1 $2" in
  esac;;
 "evaluator-audit compare")
  sample=bench/grading/current/audit/seed/sample.json
- digest=$(sha256sum "$sample" | cut -d' ' -f1)
- echo '{"sample":{"path":"'"$sample"'","sha256":"'"$digest"'"},"units":[{"id":"private/att-001#c1","unit":"claim","agreement":false,"strata":["some"],"first":{"result":"unsupported"},"second":{"result":"refuted"}}]}' > bench/grading/current/audit/seed/comparison.json;;
-esac"#,
+ echo '{"sample":{"path":"'"$sample"'","sha256":"@DIGEST@"},"units":[{"id":"private/att-001#c1","unit":"claim","agreement":false,"strata":["some"],"first":{"result":"unsupported"},"second":{"result":"refuted"}}]}' > bench/grading/current/audit/seed/comparison.json;;
+esac"#
+            .replace("@SAMPLE@", AUDIT_SAMPLE)
+            .replace("@DIGEST@", &crate::sha256::hex_digest(AUDIT_SAMPLE.as_bytes())),
     );
     script(
         "adapter",
@@ -319,10 +322,7 @@ fn unattended_pipeline() -> R<()> {
     ));
     save(&candidates, &indented(&pending))?;
     let sample = current.join("audit/seed/sample.json");
-    save(
-        &sample,
-        r#"{"units":[{"id":"private/att-001#c1","target":"task","subject":"c1","first":{"result":"unsupported"}}]}"#,
-    )?;
+    save(&sample, AUDIT_SAMPLE)?;
     assert!(resume().unwrap_err().contains("pending pre-existing"));
     assert!(!read(Path::new("calls"))?.contains("second-pass"));
     save(&candidates, &indented(&doc))?;
