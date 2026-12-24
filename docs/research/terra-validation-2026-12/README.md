@@ -351,9 +351,10 @@ Times are seconds. The five setups took 4.71, 4.92, 5.44, 5.38 and 5.38 s.
 | Terra, changing only the map times | 485.6 s | 3.02× |
 | Terra, every map at 10.5 s and every empty map at 5.0 s | 481.0 s | 3.05× |
 | Terra, preparation at 5.3 s and dispatch gate at 2.5 s | 480.4 s | 3.05× |
+| Terra, both of the changes above, two runs | 488.7, 491.9 s | 2.998×, 2.978× |
 | Larger, preparation at 9.5 s and dispatch gate at 3.9 s | 499.5 s | 2.93× |
 
-The fourth row uses the slowest single map for every batch. The last two rows use this host's middle preparation and dispatch times for graded batches with no scaling, and charge that preparation time to the empty batches too. **Terra stays above 3× in every row. The larger selection does not.** Its one trial on this slower host cannot establish 3×.
+The fourth row uses the slowest single map for every batch. The fifth and last rows use this host's middle preparation and dispatch times for graded batches with no scaling, and charge that preparation time to the empty batches too. **Terra stays above 3× under either change alone and falls just below it under both.** The larger selection falls below 3× with its unscaled times. Its one trial on this slower host cannot establish 3×.
 
 #### The whole queue on this host
 
