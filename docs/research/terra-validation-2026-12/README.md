@@ -238,11 +238,21 @@ CARGO_PROFILE_TEST_OPT_LEVEL=3 CARGO_PROFILE_TEST_DEBUG=0 CARGO_INCREMENTAL=0 \
 
 On 2026-12-24 the owner relaxed the target in #580 from 3.0× to 2.5×, so that integrity checks are not traded for speed. For 1,465 session seconds that is 586 s. The earlier projection of 2.767× already met it. This change stands on the faster map and on timing complete operations, not on reaching the target.
 
-The record's checks used to hash and parse the same saved reviews for each claim, grade and fingerprint. They now keep a file's hash and parsed form and reuse them only while the file's device, inode, size, and modification and change times stay as they were. A file changed in the last two seconds is always read again. A pin's name is resolved on every use. Four threads read the attempts and check the saved grades. JSON objects of up to 16 keys no longer carry a separate index. A mapping still validates the whole record twice, before and after filing its grade.
+The record's checks used to hash and parse the same saved reviews for each claim, grade and fingerprint. They now keep a file's hash and contents from one read and reuse them only while the file's device, inode, size, and modification and change times stay as they were. A file changed in the last two seconds is always read again. A program that writes to a file through a shared memory mapping while a command runs can leave all of these as they were, so that change can go unnoticed. The earlier checks read every file again and would have seen it. A pin's name is resolved on every use. Four threads read the attempts and check the saved grades. JSON objects of up to 16 keys no longer carry a separate index. A mapping still validates the whole record twice, before and after filing its grade.
 
 An earlier version of this change also kept its judgment of the references, rulings, claims and credits between the two passes and looked up a pinned name without resolving it again. It mapped in 3.1 to 6.4 s and projected 474.2 s. Review found that it could miss a manifest, attempt or link changed between the passes, so both shortcuts were removed and everything below was measured again.
 
-The after trials below and the live repeat ran the code at `d54a10398`. A later fix, `7bac1232a`, takes a file's identity and contents from one open handle, so a file swapped in during a read cannot be kept under another's identity. The map time did not measurably change. On copies of one prepared `i-requests-6667` workspace per build, 20 alternating maps each had a median of 4.34 s before the fix and 4.37 s after it, with 5.96 and 5.95 s of user CPU time. The range was 4.07 to 5.84 s before and 4.10 to 7.80 s after. The measurements below were therefore not repeated.
+The after trials below and the live repeat ran the code at `d54a10398`. Two later fixes changed how files are read:
+
+- `7bac1232a` takes a file's identity and contents from one open handle, so a file swapped in during a read cannot be kept under another's identity.
+- `d8fc68a84` hashes the bytes of every fresh read, where a hash from an earlier read of the unchanged file could stand in before.
+
+Each fix was compared with the build before it on copies of one prepared `i-requests-6667` workspace per build, with 20 alternating maps each. Neither changed the map time beyond the spread between maps, so the measurements below were not repeated. The second comparison ran while the host was busier.
+
+| Fix | Median map, before → after | Range before | Range after | Median user CPU time |
+| --- | ---: | ---: | ---: | ---: |
+| `7bac1232a` | 4.34 → 4.37 s | 4.07 to 5.84 s | 4.10 to 7.80 s | 5.96 → 5.95 s |
+| `d8fc68a84` | 4.69 → 4.81 s | 4.09 to 9.64 s | 4.08 to 11.03 s | 5.90 → 6.04 s |
 
 #### What was timed
 
