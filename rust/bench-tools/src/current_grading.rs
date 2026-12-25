@@ -988,17 +988,21 @@ fn about(path: &PyPath, reason: &str) -> Vec<u8> {
     [path.as_bytes(), b": ", reason.as_bytes()].concat()
 }
 
-/// An attempt record, with the pin of the bytes it was parsed from.
+/// An attempt record, with the hash of the bytes it was parsed from.
 struct Filed {
     path: PyPath,
-    pin: Value,
+    sha256: String,
     record: Arc<Value>,
 }
 
 /// `attempt_facts(path, record, root)`: an attempt's pins, admission and completion. A voided attempt is excluded
 /// whatever its disposition.
 fn attempt_facts(root: &Root, filed: &Filed, voided: Option<&'static str>) -> R<Object> {
-    let Filed { path, pin, record } = filed;
+    let Filed {
+        path,
+        sha256,
+        record,
+    } = filed;
     let normalized = item(record, "normalized")?;
     let mut review = Value::Null;
     if !none(item(normalized, "path")?) {
@@ -1046,7 +1050,8 @@ fn attempt_facts(root: &Root, filed: &Filed, voided: Option<&'static str>) -> R<
     let identifier = concat_text(&prefix, item(record, "attempt_id")?)?;
     let mut facts = Object::default();
     facts.insert("id".into(), Value::Str(identifier));
-    facts.insert("record".into(), pin.clone());
+    let (_, name) = root.named(path)?;
+    facts.insert("record".into(), pin_of(name, sha256.clone()));
     facts.insert("review".into(), review);
     facts.insert(
         "usage".into(),
@@ -1258,10 +1263,14 @@ pub fn inventory_from(root: &Root, registry_name: &[u8]) -> R<Value> {
             let mut unread = None;
             let mut read = Vec::new();
             let paths = attempt_paths(&run_dir);
-            let records = together(&paths, |path| root.pin_json(path))?;
+            let records = together(&paths, |path| root.hash_json(path))?;
             for (path, record) in paths.into_iter().zip(records) {
                 match record {
-                    Ok((pin, record)) => read.push(Filed { path, pin, record }),
+                    Ok((sha256, record)) => read.push(Filed {
+                        path,
+                        sha256,
+                        record,
+                    }),
                     Err(failure) => {
                         unread = Some(failure);
                         break;
