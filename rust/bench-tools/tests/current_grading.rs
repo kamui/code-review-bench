@@ -355,6 +355,7 @@ fn an_inventory_pins_an_attempt_by_the_hash_of_the_file_it_names() {
     let record = std::fs::read_to_string(&link).unwrap();
     std::fs::write(attempt.join("one.json"), &record).unwrap();
     std::fs::write(attempt.join("two.json"), record + "\n").unwrap();
+    lead_to(&link, "one.json");
 
     let finished = AtomicBool::new(false);
     std::thread::scope(|scope| {
