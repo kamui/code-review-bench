@@ -103,7 +103,7 @@ impl Pipeline {
         if matches!(outcome, "problem" | "admitted") {
             let record = read_json(&before)?;
             let id = text(field(&record, "filing")?, "subject")?;
-            checked(Path::new("."), field(field(&self.auth, "admissions")?, id)?)?;
+            self.admission(ruling, id, text(&record, "target")?)?;
         }
         let review = obj([
             ("round", field(&self.auth, "round")?.clone()),
@@ -156,15 +156,24 @@ impl Pipeline {
                 "ratification needs the reviewed digest.json SHA-256 and owner's answer".into(),
             );
         }
+        let receipt_path = self.round()?.join("ratification.json");
+        let saved = if receipt_path.exists() {
+            Some(read_json(&receipt_path)?)
+        } else {
+            None
+        };
         let mut settled = Vec::new();
-        let mut unresolved = Vec::new();
         let mut answers = Vec::new();
         for row in list(&manifest, "entries")? {
             let name = text(row, "name")?;
             let Some(after) = optional(row, "after") else {
                 let before = checked(Path::new("."), field(row, "before")?)?;
                 let decision = before.with_file_name(format!("{name}.after.json"));
-                if text(row, "tier")? == "blind" || decision.exists() {
+                let late = match &saved {
+                    Some(receipt) => answer_pin(receipt, &decision)?.is_none(),
+                    None => false,
+                };
+                if text(row, "tier")? == "blind" || decision.exists() && !late {
                     let after = read_json(&decision)?;
                     if text(&after, "settled_by")? != "owner" {
                         return Err("blind calls require an owner answer".into());
@@ -177,9 +186,8 @@ impl Pipeline {
                             &read_json(&Path::new(CURRENT).join("adjudications.json"))?,
                         )?;
                     }
+                    self.check_admission(&before, &after)?;
                     answers.push(pin(&decision)?);
-                } else {
-                    unresolved.push(s(name))
                 }
                 continue;
             };
@@ -194,12 +202,9 @@ impl Pipeline {
                 continue;
             }
             let before = checked(Path::new("."), field(row, "before")?)?;
-            self.tool(&[
-                "ruling",
-                "check",
-                &shown(&before),
-                &shown(&checked(Path::new("."), after)?),
-            ])?;
+            let decision = checked(Path::new("."), after)?;
+            self.tool(&["ruling", "check", &shown(&before), &shown(&decision)])?;
+            self.check_admission(&before, &read_json(&decision)?)?;
             settled.push(after.clone());
         }
         for reference in list(&manifest, "vetoes")? {
@@ -219,42 +224,119 @@ impl Pipeline {
             &receipt,
         )
         .map_err(|error| error.describe())?;
-        once(
-            &self.round()?.join("ratification.json"),
-            &indented(&receipt),
-        )?;
+        once(&receipt_path, &indented(&receipt))?;
         let sheet_path = self.round()?.join("rulings/round.json");
         let mut sheet = read_json(&sheet_path)?;
-        put(
-            &mut sheet,
-            "ratification",
-            pin(&self.round()?.join("ratification.json"))?,
-        )?;
+        put(&mut sheet, "ratification", pin(&receipt_path)?)?;
         save(&sheet_path, &indented(&sheet))?;
-        put(&mut self.state, "pending", Value::Array(unresolved))?;
-        for row in list(&manifest, "entries")? {
-            if let Some(after) = optional(row, "after")
-                && !self.veto_path(text(row, "name")?)?.exists()
-                && matches!(text(row, "type")?, "candidate" | "pre-existing-admission")
-            {
-                let before = read_json(&checked(Path::new("."), field(row, "before")?)?)?;
-                let subject = text(field(&before, "filing")?, "subject")?;
-                self.file_candidate(subject, &checked(Path::new(""), after)?)?;
-                self.queue_for(
-                    &format!("file-{}", text(row, "name")?),
-                    true,
-                    Some(text(row, "target")?),
-                )?;
-            }
+        let names = list(&manifest, "entries")?
+            .iter()
+            .map(|row| Ok(text(row, "name")?.to_owned()))
+            .collect::<R<_>>()?;
+        self.file_ratified(&manifest, &names)?;
+        put(&mut self.state, "stage", s("ratified"))?;
+        self.checkpoint()
+    }
+    /// Files the owner's answers saved since ratification.
+    pub(super) fn file_late_answers(&mut self) -> R<()> {
+        self.recover_filing()?;
+        let pending = list(&self.state, "pending")?
+            .iter()
+            .map(Value::py_str)
+            .collect::<BTreeSet<_>>();
+        let round = self.round()?;
+        let mut answered = false;
+        for name in &pending {
+            let after = round.join(format!("rulings/{name}.after.json"));
+            answered |= after.exists() && decides(&read_json(&after)?)?;
         }
+        if !answered {
+            return Ok(());
+        }
+        let receipt = read_json(&round.join("ratification.json"))?;
+        live::check_receipt(
+            &crate::ruling::Repo::new(b"."),
+            field(&self.auth, "opening")?,
+            &receipt,
+        )
+        .map_err(|error| error.describe())?;
+        let manifest = read_json(&checked(Path::new("."), field(&receipt, "digest")?)?)?;
+        self.file_ratified(&manifest, &pending)?;
+        self.checkpoint()
+    }
+    fn file_ratified(&mut self, manifest: &Value, names: &BTreeSet<String>) -> R<()> {
+        let mut pending = Vec::new();
+        for row in list(manifest, "entries")? {
+            let name = text(row, "name")?;
+            if !names.contains(name) || self.veto_path(name)?.exists() {
+                continue;
+            }
+            let after = self.round()?.join(format!("rulings/{name}.after.json"));
+            if !after.exists() {
+                pending.push(s(name));
+                continue;
+            }
+            if !matches!(text(row, "type")?, "candidate" | "pre-existing-admission") {
+                continue;
+            }
+            if !decides(&read_json(&after)?)? {
+                pending.push(s(name));
+                continue;
+            }
+            let before = read_json(&checked(Path::new("."), field(row, "before")?)?)?;
+            self.file_candidate(text(field(&before, "filing")?, "subject")?, &after)?;
+            self.queue_for(&format!("file-{name}"), true, Some(text(row, "target")?))?;
+        }
+        put(&mut self.state, "pending", Value::Array(pending))?;
         self.bands()?;
         self.queue("ratified", true)?;
         if optional(&self.state, "auditDeferred").is_none() {
             self.audit()?;
         }
-        self.check()?;
-        put(&mut self.state, "stage", s("ratified"))?;
-        self.checkpoint()
+        self.check()
+    }
+    /// The owner's saved answer as a current decision, once the ratified digest covers its question.
+    pub(super) fn answer_filing(&self, path: &Path) -> R<Value> {
+        let result = read_json(path)?;
+        let receipt = read_json(&self.round()?.join("ratification.json"))?;
+        let answer = pin(path)?;
+        match answer_pin(&receipt, path)? {
+            Some(saved) if saved.py_eq(&answer) => {}
+            Some(_) => return Err("owner answer changed after ratification".into()),
+            None => {
+                let manifest = read_json(&checked(Path::new("."), field(&receipt, "digest")?)?)?;
+                if text(&result, "settled_by")? != "owner"
+                    || !list(&manifest, "entries")?.iter().any(|row| {
+                        text(row, "name") == text(&result, "ruling")
+                            && text(row, "tier") == Ok("owner")
+                    })
+                {
+                    return Err("owner answer missing from ratification".into());
+                }
+            }
+        }
+        let outcome = text(&result, "outcome")?;
+        let reason = match (
+            optional(&result, "ground"),
+            optional(&result, "same_fault_as"),
+        ) {
+            (Some(ground), _) => ground.clone(),
+            (None, Some(problem)) => s(format!(
+                "The owner selected {outcome} of {}.",
+                problem.py_str()
+            )),
+            (None, None) => s(format!("The owner selected {outcome}.")),
+        };
+        Ok(obj([
+            ("settled_by", s("owner")),
+            ("receipt", answer),
+            ("receipt_scope", s(indented(&s(outcome)).trim())),
+            ("reason", reason),
+            (
+                "evidence",
+                Value::Array(vec![field(&result, "before")?.clone()]),
+            ),
+        ]))
     }
     pub(super) fn owner_filing(&self, path: &Path) -> R<Value> {
         let review = read_json(path)?;
@@ -276,8 +358,74 @@ impl Pipeline {
 }
 
 impl Pipeline {
+    /// The packet that admits `subject`, from the authorization or saved with the ruling's case.
+    pub(super) fn admission(
+        &self,
+        ruling: &str,
+        subject: &str,
+        target: &str,
+    ) -> R<(Option<Value>, Value)> {
+        let path = self
+            .round()?
+            .join(format!("cases/{}/admission.json", local(ruling)?));
+        let approved =
+            optional(&self.auth, "admissions").and_then(|packets| optional(packets, subject));
+        let saved = if path.exists() {
+            Some(pin(&path)?)
+        } else {
+            None
+        };
+        let (supplied, data) = match (approved, saved) {
+            (Some(packet), Some(saved)) if !packet.py_eq(&saved) => {
+                return Err(format!(
+                    "{} differs from the admission packet the authorization names",
+                    shown(&path)
+                ));
+            }
+            (Some(packet), _) => (None, read_json(&checked(Path::new("."), packet)?)?),
+            (None, Some(saved)) => (Some(saved), read_json(&path)?),
+            (None, None) => {
+                return Err(format!(
+                    "admitting {subject} needs its packet. Save it in {} and repeat the command",
+                    shown(&path)
+                ));
+            }
+        };
+        let impact = field(&data, "impact")?;
+        if text(field(&data, "family")?, "id")? != subject
+            || text(impact, "subject")? != subject
+            || text(impact, "target")? != target
+            || text(impact, "dimension")? != "impact"
+        {
+            return Err("admission packet does not bind this candidate and impact decision".into());
+        }
+        for key in ["claims", "rulings"] {
+            for new in list(&data, key)? {
+                if text(new, "target")? != target
+                    || !["family_id", "pre_existing_problem_id"]
+                        .iter()
+                        .any(|key| text(new, key) == Ok(subject))
+                {
+                    return Err("claim or credit outside the admitted family".into());
+                }
+            }
+        }
+        Ok((supplied, data))
+    }
+    fn check_admission(&self, before: &Path, after: &Value) -> R<()> {
+        if matches!(text(after, "outcome")?, "problem" | "admitted") {
+            let before = read_json(before)?;
+            self.admission(
+                text(&before, "ruling")?,
+                text(field(&before, "filing")?, "subject")?,
+                text(&before, "target")?,
+            )?;
+        }
+        Ok(())
+    }
     pub(super) fn admit_candidate(
         &self,
+        packet: &Value,
         subject: &str,
         outcome: &str,
         id: &Value,
@@ -289,17 +437,8 @@ impl Pipeline {
             .find(|c| text(c, "id") == Ok(subject))
             .ok_or("unknown candidate")?;
         let target = text(candidate, "target")?;
-        let bundle = field(field(&self.auth, "admissions")?, subject)?;
-        let data = read_json(&checked(Path::new("."), bundle)?)?;
-        let mut family = field(&data, "family")?.clone();
-        let impact = field(&data, "impact")?;
-        if text(&family, "id")? != subject
-            || text(impact, "subject")? != subject
-            || text(impact, "target")? != target
-            || text(impact, "dimension")? != "impact"
-        {
-            return Err("admission packet does not bind this candidate and impact decision".into());
-        }
+        let mut family = field(packet, "family")?.clone();
+        let impact = field(packet, "impact")?;
         rows(decisions, "decisions")?.push(impact.clone());
         let root = Path::new(CURRENT);
         let mut references = read_json(&root.join("references.json"))?;
@@ -332,14 +471,7 @@ impl Pipeline {
         let mut claims = read_json(&root.join("claims.json"))?;
         let mut credits = read_json(&root.join("credits.json"))?;
         for (document, key) in [(&mut claims, "claims"), (&mut credits, "rulings")] {
-            for new in list(&data, key)? {
-                if text(new, "target")? != target
-                    || !["family_id", "pre_existing_problem_id"]
-                        .iter()
-                        .any(|key| text(new, key) == Ok(subject))
-                {
-                    return Err("claim or credit outside the admitted family".into());
-                }
+            for new in list(packet, key)? {
                 rows(document, key)?.push(new.clone());
             }
         }
@@ -351,4 +483,19 @@ impl Pipeline {
             ("candidates.json", candidates),
         ])
     }
+}
+
+/// An owner's cannot-tell or relied-on has no eligibility or admission outcome to file.
+fn decides(after: &Value) -> R<bool> {
+    Ok(!matches!(
+        text(after, "outcome")?,
+        "cannot-tell" | "relied-on"
+    ))
+}
+
+fn answer_pin<'a>(receipt: &'a Value, answer: &Path) -> R<Option<&'a Value>> {
+    let path = shown(answer.strip_prefix(".").unwrap_or(answer));
+    Ok(list(receipt, "owner_answers")?
+        .iter()
+        .find(|pin| text(pin, "path") == Ok(&path)))
 }

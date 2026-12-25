@@ -123,6 +123,14 @@ fn fake_grade(replacement: bool) -> R<()> {
     }"#,
     );
     put(&mut review, "claims", Value::Array(vec![claim]))?;
+    let references = read_json(&current.join("references.json"))?;
+    for family in &list(&list(&references, "targets")?[0], "families")?[1..] {
+        let mut row = list(&review, "families")?[0].clone();
+        put(&mut row, "family_id", field(family, "id")?.clone())?;
+        put(&mut row, "outcome", s("missed"))?;
+        put(&mut row, "reason", s("No comment reports it."))?;
+        rows(&mut review, "families")?.push(row);
+    }
     let dir = Path::new(if replacement {
         "replacement"
     } else {
@@ -215,17 +223,7 @@ fn tool(args: &[&str]) -> R<()> {
     io(fs::write("stdout", stdout))
 }
 
-#[test]
-fn veto_replaces_a_grade_naming_the_decided_candidate() -> R<()> {
-    if let Ok(args) = std::env::var("VETO_FIXTURE_ARGS") {
-        assert_eq!(io(std::env::current_dir())?, std::env::temp_dir());
-        return tool(&args.lines().collect::<Vec<_>>());
-    }
-    if !isolated(TEST)? {
-        return Ok(());
-    }
-    let (mut pipeline, ruling, _) = provisional_round("t-example", CANDIDATE)?;
-    records()?;
+fn real_checks() -> R<()> {
     io(std::os::unix::fs::symlink(
         io(std::env::current_exe())?,
         "driver",
@@ -237,6 +235,21 @@ fn veto_replaces_a_grade_naming_the_decided_candidate() -> R<()> {
 cat stdout"#
         ),
     );
+    Ok(())
+}
+
+#[test]
+fn veto_replaces_a_grade_naming_the_decided_candidate() -> R<()> {
+    if let Ok(args) = std::env::var("VETO_FIXTURE_ARGS") {
+        assert_eq!(io(std::env::current_dir())?, std::env::temp_dir());
+        return tool(&args.lines().collect::<Vec<_>>());
+    }
+    if !isolated(TEST)? {
+        return Ok(());
+    }
+    let (mut pipeline, ruling, _) = provisional_round("t-example", CANDIDATE)?;
+    records()?;
+    real_checks()?;
     pipeline.refresh()?;
     let first = plan();
     let original = &list(&first, "batches")?[0];
@@ -252,5 +265,84 @@ cat stdout"#
         let review = &list(&list(&grades, "batches")?[0], "reviews")?[0];
         assert_eq!(text(&list(review, "claims")?[0], "outcome")?, "refuted");
     }
+    Ok(())
+}
+
+#[test]
+fn an_owner_answer_with_a_supplied_packet_passes_the_current_record_checks() -> R<()> {
+    if !isolated("veto::an_owner_answer_with_a_supplied_packet_passes_the_current_record_checks")? {
+        return Ok(());
+    }
+    let mut auth = fixture()?;
+    put(&mut auth, "targets", Value::Array(vec![s("t-example")]))?;
+    put(&mut auth, "audit", Value::Null)?;
+    records()?;
+    real_checks()?;
+    let current = Path::new(CURRENT);
+    let ruling = format!("candidate-{CANDIDATE}");
+    let mut pipeline = adopted_round(auth, &[&ruling])?;
+    let candidates = read_json(&current.join("candidates.json"))?;
+    let revision = field(&list(&candidates, "candidates")?[0], "revision")?;
+    saved_question(
+        &pipeline,
+        &ruling,
+        (
+            "candidate",
+            "t-example",
+            obj([("revision", revision.clone()), ("subject", s(CANDIDATE))]),
+        ),
+        &[
+            ("recommender", "problem"),
+            ("inspector", "problem"),
+            ("assessor", "refuted"),
+        ],
+    )?;
+    pipeline.candidates()?;
+    pipeline.digest_v4()?;
+    let after = owner_answer(&pipeline, &ruling, "problem")?;
+
+    let cards = current.join("impact-cards");
+    let mut card = read_json(&cards.join("GT-t1.json"))?;
+    put(&mut card, "family", s(CANDIDATE))?;
+    let card_path = cards.join(format!("{CANDIDATE}.json"));
+    save(&card_path, &indented(&card))?;
+    let references = read_json(&current.join("references.json"))?;
+    let mut family = list(&list(&references, "targets")?[0], "families")?[0].clone();
+    put(&mut family, "id", s(CANDIDATE))?;
+    let decisions = read_json(&current.join("adjudications.json"))?;
+    let mut impact = list(&decisions, "decisions")?[0].clone();
+    put(&mut impact, "id", s(format!("AD-{CANDIDATE}-impact")))?;
+    put(&mut impact, "subject", s(CANDIDATE))?;
+    put(
+        &mut impact,
+        "evidence",
+        Value::Array(vec![pin(&card_path)?]),
+    )?;
+    let packet = pipeline
+        .round()?
+        .join(format!("cases/{ruling}/admission.json"));
+    save(
+        &packet,
+        &indented(&obj([
+            ("family", family),
+            ("impact", impact),
+            ("claims", Value::Array(vec![])),
+            ("rulings", Value::Array(vec![])),
+        ])),
+    )?;
+    pipeline.refresh()?;
+    let reviewed = digest(&pipeline.round()?.join("digest.json"))?;
+    for _ in 0..2 {
+        pipeline.ratify(&reviewed, "yes")?;
+        pipeline.check()?;
+        assert_eq!(pipeline.count("batches")?, 1);
+        put(&mut pipeline.state, "stage", s("awaiting-ratification"))?;
+    }
+    let decisions = read_json(&current.join("adjudications.json"))?;
+    let decision = list(&decisions, "decisions")?.last().unwrap();
+    assert_eq!(text(decision, "subject")?, CANDIDATE);
+    save(&packet, "{}")?;
+    assert!(pipeline.check().is_err());
+    assert!(after.is_file());
     Ok(())
 }
