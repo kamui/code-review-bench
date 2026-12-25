@@ -450,7 +450,7 @@ The large copy takes longer beside the small ones, but it holds up only its own 
 
 #### Projection for a live queue
 
-A small model of the controller's loop replays the [live queue's](#live-four-worker-queue-2026-12-24) recorded step times in 809.6 s, against 809.7 s measured. It then assumes that all 13 bases stay watched, which this host's raised limit allows. The four bases that were not watched get 10.5 s for the gate and exit, and maps take the medians of the after queues, 10.8 s and 8.4 s when empty. Session times, startup and preflight are the live ones.
+A small model of the controller's loop replays the [live queue's](#live-four-worker-queue-2026-12-24) recorded step times in 809.6 s, against 809.7 s measured. It then assumes that all 13 bases stay watched, which this host's raised limit allows. The four bases that were not watched get 10.5 s for the gate and exit, and maps take the medians of the after queues, 10.8 s and 8.4 s when empty. Session times, setup and preflight are the live ones. So are the first four preparations before the change, 48 to 49 s. After it no live time exists, so they take the offline queues' means, 8, 8, 16 and 62 s. That difference accounts for the whole step between the two columns.
 
 | Projected live queue, 1,609 session seconds | Before | After |
 | --- | ---: | ---: |
@@ -463,7 +463,7 @@ A live 2.5× would take 643.6 s with these sessions.
 
 These versions were measured and dropped. Times are to the first session from a cold cache, unless noted. In these hours `main` took 165.6, 178.2, 180.0, 180.6 and 219.4 s, so single trials say little.
 
-- **Preparing while preflight runs.** Preflight reads 13 GB and keeps the disk busy at 150 to 180 MB/s, so a copy beside it takes up to 134 s instead of 16. Three designs gave 184.6 and 169.9 s, 155.8 and 191.4 s, and 209.5 s. Trials without the eviction had shown a gain of 45 to 53 s, which came at least partly from bases the previous trial had left in memory.
+- **Preparing while preflight runs.** Preflight reads 13 GB and keeps the disk busy at 150 to 180 MB/s, so a copy beside it takes up to 134 s instead of 16. Three designs gave 184.6 and 169.9 s, 155.8 and 191.4 s, and 209.5 s. Trials without the eviction had shown a gain of 45 to 53 s, which came at least partly from bases the previous trial had left in memory. The one full-queue pair without it showed none: 169.9 s on `main` and 173.9 s with the first design, and 594.3 and 600.8 s for the whole queue.
 - **Checking the first batches last,** so that their caches might still be in memory when copied. One trial gave 198.5 s beside the slow 219.4 s one. The four preparations still took 51 s, because later checks had already pushed the largest cache out.
 - **One preflight step per target.** Each step loads the record again, and preflight took 130 to 186 s instead of 104 to 138 s. A single process with one mutex on its controller socket would verify one base at a time, because a check holds the socket from start to finish.
 - **Caching the client's version and efforts.** Claude Code 2.1.358 answers `--version` in 10 to 26 ms and `--help` in 59 to 96 ms.
