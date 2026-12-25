@@ -1260,34 +1260,116 @@ impl Prepared {
     }
 }
 
-fn allocation_lock(cache_root: &Path) -> P<nix::fcntl::Flock<std::fs::File>> {
-    let path = cache_root.join("prepare.lock");
+type Lock = nix::fcntl::Flock<std::fs::File>;
+
+fn locked(path: &Path, kind: nix::fcntl::FlockArg) -> P<Lock> {
     let file = std::fs::OpenOptions::new()
         .append(true)
         .create(true)
-        .open(&path)
+        .open(path)
         .map_err(|error| {
             format!(
                 "cannot lock {}: {}",
                 path.display(),
-                os_failure(&path)(error)
+                os_failure(path)(error)
             )
         })?;
-    nix::fcntl::Flock::lock(file, nix::fcntl::FlockArg::LockExclusive)
+    nix::fcntl::Flock::lock(file, kind)
         .map_err(|(_, error)| format!("cannot lock {}: {error}", path.display()))
+}
+
+/// Held alone by a provisioner until its clone and cache are written, and shared by private copies, which count each
+/// other's space through their `Claim`s.
+fn allocation_lock(cache_root: &Path, kind: nix::fcntl::FlockArg) -> P<Lock> {
+    locked(&cache_root.join("prepare.lock"), kind)
+}
+
+/// The space of a private copy that is still being written, as a file its process keeps locked. The kernel drops the
+/// lock with the process, so a killed copy claims nothing.
+struct Claim {
+    path: PathBuf,
+    _lock: Lock,
+}
+
+impl Drop for Claim {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+/// The copies still being written in `claims`: their files and the bytes they claim. Files left by killed copies are
+/// removed.
+fn live_claims(claims: &Path) -> P<Vec<(PathBuf, u64)>> {
+    let mut live = Vec::new();
+    for entry in std::fs::read_dir(claims).map_err(os_failure(claims))? {
+        let path = entry.map_err(os_failure(claims))?.path();
+        let file = match std::fs::File::open(&path) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            file => file.map_err(os_failure(&path))?,
+        };
+        match nix::fcntl::Flock::lock(file, nix::fcntl::FlockArg::LockSharedNonblock) {
+            Ok(_) => {
+                let _ = std::fs::remove_file(&path);
+            }
+            Err((file, nix::errno::Errno::EWOULDBLOCK)) => {
+                let bytes = std::io::read_to_string(file).map_err(os_failure(&path))?;
+                let bytes = bytes
+                    .parse()
+                    .map_err(|_| format!("{} claims no size", path.display()))?;
+                live.push((path, bytes));
+            }
+            Err((_, error)) => return Err(format!("cannot lock {}: {error}", path.display())),
+        }
+    }
+    Ok(live)
+}
+
+/// Claim the space `copy` needs, once `reserve` allows it beside every copy still being written. Those have already
+/// taken part of what they claim, so a refusal beside them waits for them to end and asks again.
+fn claim_space(
+    cache_root: &Path,
+    needed: u64,
+    copy: &Path,
+    reserve: impl Fn(&Path, u64) -> P<Vec<String>>,
+) -> Result<Claim, Vec<String>> {
+    use nix::fcntl::FlockArg::{LockExclusive, LockShared};
+    let failed = |error: String| vec![error];
+    let _turn = locked(&cache_root.join("private-copies.lock"), LockExclusive).map_err(failed)?;
+    let claims = cache_root.join("private-copies");
+    make_directories(&claims).map_err(failed)?;
+    let live = live_claims(&claims).map_err(failed)?;
+    let others = live.iter().map(|(_, bytes)| bytes).sum::<u64>();
+    let mut refusal = reserve(copy, needed + others).map_err(failed)?;
+    if !refusal.is_empty() && !live.is_empty() {
+        for (path, _) in live {
+            if let Ok(file) = std::fs::File::open(&path) {
+                nix::fcntl::Flock::lock(file, LockShared).map_err(|(_, error)| {
+                    vec![format!("cannot lock {}: {error}", path.display())]
+                })?;
+            }
+        }
+        refusal = reserve(copy, needed).map_err(failed)?;
+    }
+    if !refusal.is_empty() {
+        return Err(refusal);
+    }
+    let path = claims.join(crate::clean_context::uuid4().map_err(failed)?);
+    let lock = locked(&path, LockExclusive).map_err(failed)?;
+    let claim = Claim { path, _lock: lock };
+    std::fs::write(&claim.path, needed.to_string())
+        .map_err(|error| vec![os_failure(&claim.path)(error)])?;
+    Ok(claim)
 }
 
 pub(crate) fn private_copy(
     cache_root: &Path,
     source: &Path,
     copy: &Path,
-    reserve: impl FnOnce(&Path, u64) -> P<Vec<String>>,
+    reserve: impl Fn(&Path, u64) -> P<Vec<String>>,
 ) -> Result<(), Vec<String>> {
-    let _lock = allocation_lock(cache_root).map_err(|e| vec![e])?;
-    let refusal = reserve(copy, allocated(source)).map_err(|e| vec![e])?;
-    if !refusal.is_empty() {
-        return Err(refusal);
-    }
+    let _lock =
+        allocation_lock(cache_root, nix::fcntl::FlockArg::LockShared).map_err(|e| vec![e])?;
+    let _claim = claim_space(cache_root, allocated(source), copy, reserve)?;
     let mut command = std::process::Command::new("cp");
     command.arg("-a");
     #[cfg(target_os = "linux")]
@@ -1317,7 +1399,7 @@ fn prepare(
     extra: &[String],
     supplement: Option<&Supplement>,
 ) -> P<Prepared> {
-    let _lock = allocation_lock(cache_root)?;
+    let _lock = allocation_lock(cache_root, nix::fcntl::FlockArg::LockExclusive)?;
     let mut config = Cache::of(target)?;
     config.post_clone.extend_from_slice(extra);
     let supplement_bytes = supplement.map(Supplement::size).transpose()?.unwrap_or(0);
@@ -1691,6 +1773,83 @@ mod tests {
                 "{results:?}"
             );
             assert!(results.into_iter().find_map(Result::err).unwrap()[0].contains("disk space"));
+        });
+        std::fs::remove_dir_all(cache).unwrap();
+    }
+
+    fn copy_scratch() -> (PathBuf, PathBuf, u64) {
+        let cache =
+            crate::test_scratch("provision-tests").join(crate::evidence::random_name("claims-"));
+        let source = cache.join("source");
+        std::fs::create_dir_all(&source).unwrap();
+        std::fs::write(source.join("dep"), [1; 8192]).unwrap();
+        let needed = allocated(&source);
+        (cache, source, needed)
+    }
+
+    #[test]
+    fn a_private_copy_runs_beside_another_and_counts_its_space() {
+        let (cache, source, needed) = copy_scratch();
+        std::fs::create_dir_all(cache.join("private-copies")).unwrap();
+        std::fs::write(cache.join("private-copies/killed"), "1000000").unwrap();
+        let _shared = allocation_lock(&cache, nix::fcntl::FlockArg::LockShared).unwrap();
+        let running = claim_space(&cache, needed, &cache.join("a"), |_, _| Ok(Vec::new())).unwrap();
+        let asked = std::cell::Cell::new(0);
+        private_copy(&cache, &source, &cache.join("b"), |_, size| {
+            asked.set(size);
+            Ok(Vec::new())
+        })
+        .unwrap();
+        assert_eq!(asked.get(), 2 * needed);
+        assert!(cache.join("b/dep").is_file());
+        drop(running);
+        assert_eq!(
+            std::fs::read_dir(cache.join("private-copies"))
+                .unwrap()
+                .count(),
+            0
+        );
+        std::fs::remove_dir_all(cache).unwrap();
+    }
+
+    #[test]
+    fn a_private_copy_short_of_space_waits_for_the_running_one_and_asks_again() {
+        let (cache, source, needed) = copy_scratch();
+        let running = claim_space(&cache, needed, &cache.join("a"), |_, _| Ok(Vec::new())).unwrap();
+        let (asked, sizes) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            let second = scope.spawn(|| {
+                private_copy(&cache, &source, &cache.join("b"), |out, size| {
+                    asked.send(size).unwrap();
+                    Ok(space_refusal(needed, size, 0, out))
+                })
+            });
+            assert_eq!(sizes.recv().unwrap(), 2 * needed);
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            assert!(sizes.try_recv().is_err() && !second.is_finished());
+            drop(running);
+            assert_eq!(second.join().unwrap(), Ok(()));
+            assert_eq!(sizes.recv().unwrap(), needed);
+        });
+        std::fs::remove_dir_all(cache).unwrap();
+    }
+
+    #[test]
+    fn a_private_copy_and_a_provisioner_exclude_each_other() {
+        use nix::fcntl::FlockArg::{LockExclusive, LockExclusiveNonblock};
+        let (cache, source, _) = copy_scratch();
+        let provisioner = allocation_lock(&cache, LockExclusive).unwrap();
+        std::thread::scope(|scope| {
+            let copy = scope.spawn(|| {
+                private_copy(&cache, &source, &cache.join("a"), |_, _| {
+                    assert!(allocation_lock(&cache, LockExclusiveNonblock).is_err());
+                    Ok(Vec::new())
+                })
+            });
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            assert!(!copy.is_finished() && !cache.join("private-copies").exists());
+            drop(provisioner);
+            assert_eq!(copy.join().unwrap(), Ok(()));
         });
         std::fs::remove_dir_all(cache).unwrap();
     }
