@@ -1073,7 +1073,7 @@ pub(crate) fn allocated(directory: &Path) -> u64 {
     entries
         .flatten()
         .map(|entry| match std::fs::symlink_metadata(entry.path()) {
-            Ok(metadata) if metadata.is_dir() => allocated(&entry.path()),
+            Ok(metadata) if metadata.is_dir() => metadata.blocks() * 512 + allocated(&entry.path()),
             Ok(metadata) => metadata.blocks() * 512,
             Err(_) => 0,
         })
@@ -1264,6 +1264,7 @@ type Lock = nix::fcntl::Flock<std::fs::File>;
 
 fn locked(path: &Path, kind: nix::fcntl::FlockArg) -> P<Lock> {
     let file = std::fs::OpenOptions::new()
+        .read(true)
         .append(true)
         .create(true)
         .open(path)
@@ -1302,7 +1303,11 @@ impl Drop for Claim {
 fn live_claims(claims: &Path) -> P<Vec<(PathBuf, u64)>> {
     let mut live = Vec::new();
     for entry in std::fs::read_dir(claims).map_err(os_failure(claims))? {
-        let path = entry.map_err(os_failure(claims))?.path();
+        let entry = entry.map_err(os_failure(claims))?;
+        if !entry.file_type().is_ok_and(|kind| kind.is_file()) {
+            continue;
+        }
+        let path = entry.path();
         let file = match std::fs::File::open(&path) {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
             file => file.map_err(os_failure(&path))?,
@@ -1793,7 +1798,11 @@ mod tests {
         std::fs::create_dir_all(cache.join("private-copies")).unwrap();
         std::fs::write(cache.join("private-copies/killed"), "1000000").unwrap();
         let _shared = allocation_lock(&cache, nix::fcntl::FlockArg::LockShared).unwrap();
-        let running = claim_space(&cache, needed, &cache.join("a"), |_, _| Ok(Vec::new())).unwrap();
+        let running = claim_space(&cache, needed, &cache.join("a"), |_, size| {
+            assert_eq!(size, needed, "a killed copy claims nothing");
+            Ok(Vec::new())
+        })
+        .unwrap();
         let asked = std::cell::Cell::new(0);
         private_copy(&cache, &source, &cache.join("b"), |_, size| {
             asked.set(size);
@@ -1830,6 +1839,39 @@ mod tests {
             drop(running);
             assert_eq!(second.join().unwrap(), Ok(()));
             assert_eq!(sizes.recv().unwrap(), needed);
+        });
+        std::fs::remove_dir_all(cache).unwrap();
+    }
+
+    #[test]
+    fn a_directory_counts_its_own_blocks() {
+        let (cache, source, needed) = copy_scratch();
+        let nested = source.join("nested");
+        std::fs::create_dir(&nested).unwrap();
+        let blocks = std::fs::metadata(&nested).unwrap().blocks() * 512;
+        assert_eq!(allocated(&source), needed + blocks);
+        std::fs::remove_dir_all(cache).unwrap();
+    }
+
+    #[test]
+    fn a_provisioner_waits_for_a_running_private_copy() {
+        let (cache, _, _) = copy_scratch();
+        let copying = allocation_lock(&cache, nix::fcntl::FlockArg::LockShared).unwrap();
+        let target = Target {
+            value: Value::Null,
+            id: "t".into(),
+            head: String::new(),
+            merge_base: String::new(),
+            base_branch: String::new(),
+            path: cache.join("target.json"),
+        };
+        std::thread::scope(|scope| {
+            let provisioner = scope
+                .spawn(|| prepare(&target, &cache, &cache.join("out"), false, &[], None).is_err());
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            assert!(!provisioner.is_finished());
+            drop(copying);
+            assert!(provisioner.join().unwrap());
         });
         std::fs::remove_dir_all(cache).unwrap();
     }
