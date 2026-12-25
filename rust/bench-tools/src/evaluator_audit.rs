@@ -2971,7 +2971,8 @@ fn second(root: &Root, current: &[u8], arguments: &Arguments) -> R<Done> {
             .into_bytes(),
         ));
     }
-    let first_receipt = root.pinned_json(at(at(&first, "assessor")?, "receipt")?)?;
+    let first_receipt =
+        current_grading::read_json(&root.resolve_pin(at(at(&first, "assessor")?, "receipt")?)?)?;
     let graded_by = at(at(&first_receipt, "provenance")?, "identity")?.clone();
     let (provenance, mut problems) = grade::provenance_of(&work, &key, arguments.assessor)?;
     if let Some(provenance) = &provenance

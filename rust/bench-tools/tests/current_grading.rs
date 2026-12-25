@@ -2,12 +2,20 @@
 //! that `grade map` and `grade invalidate` wait for `current_grading::record_lock` while another process holds it, and
 //! that validating a record again in one process checks the files it names again.
 
+#[allow(
+    dead_code,
+    reason = "this test uses the fixture builder and none of the corpus helpers"
+)]
+#[path = "support/grading_fixture.rs"]
+mod grading_fixture;
+
 use bench_tools::current_grading::{self, Documents, Failure, Root, validate_documents};
 use bench_tools::pyjson::{self, Duplicates, Value};
 use bench_tools::sha256::hex_digest;
+use grading_fixture::{RUN, Variant, build};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{RecvTimeoutError, TryRecvError, channel};
 use std::time::{Duration, Instant};
 
@@ -163,10 +171,10 @@ fn message(result: Result<(), Failure>) -> String {
 }
 
 /// What validating `claims` on another thread returned, since a read of a FIFO without a writer never does.
-fn validated_in_time(root: &Arc<Root>, claims: String) -> String {
+fn validated_in_time(directory: &Path, claims: String) -> String {
     let (send, receive) = channel();
-    let root = root.clone();
-    std::thread::spawn(move || send.send(validate(&root, &claims)));
+    let directory = directory.to_path_buf();
+    std::thread::spawn(move || send.send(validate(&opened(&directory), &claims)));
     message(
         receive
             .recv_timeout(Duration::from_secs(10))
@@ -200,8 +208,6 @@ fn a_pin_leads_where_its_path_leads_now() {
     let directory = root("moved-pin").canonicalize().unwrap();
     write(&directory, "first/file.json", "[1]");
     std::os::unix::fs::symlink("first/file.json", directory.join("link.json")).unwrap();
-    // A file's hash is kept only once the file has been unchanged for two whole seconds.
-    std::thread::sleep(Duration::from_secs(3));
     let root = opened(&directory);
     let link = json(&pin("link.json", "[1]"));
     let resolved = || root.resolve_pin(&link).unwrap().to_path_buf();
@@ -223,11 +229,10 @@ fn a_pin_leads_where_its_path_leads_now() {
 fn a_pinned_fifo_never_holds_up_validation() {
     let directory = linked_record("pinned-fifo");
     nix::unistd::mkfifo(&directory.join("fifo"), nix::sys::stat::Mode::S_IRWXU).unwrap();
-    let root = Arc::new(opened(&directory));
     let fifo = pin("fifo", "");
-    let malformed = validated_in_time(&root, fifo.clone());
+    let malformed = validated_in_time(&directory, fifo.clone());
     assert!(malformed.starts_with("current claim: "), "{malformed}");
-    let pinned = validated_in_time(&root, claims(&fifo));
+    let pinned = validated_in_time(&directory, claims(&fifo));
     assert!(pinned.ends_with("fifo: not a regular file"), "{pinned}");
     std::fs::remove_dir_all(directory).unwrap();
 }
@@ -275,10 +280,11 @@ fn a_fifo_swapped_in_during_a_read_never_holds_up_validation() {
     };
     lead_to("filed.json");
 
-    let root = opened(&directory);
     let claims = claims(&pin(REVIEW, r#"{"items": [{"text": "a"}]}"#));
     let (send, receive) = channel();
+    let validated = directory.clone();
     std::thread::spawn(move || {
+        let root = opened(&validated);
         for _ in 0..500 {
             send.send(validate(&root, &claims)).unwrap();
         }
@@ -302,5 +308,71 @@ fn a_fifo_swapped_in_during_a_read_never_holds_up_validation() {
         }
     }
     assert_eq!(finished, 500);
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+/// The grading fixture, with the directory of its run.
+fn fixture(name: &str) -> (PathBuf, PathBuf) {
+    let root = root(name).canonicalize().unwrap();
+    for (path, bytes) in build(Variant::Pending).files {
+        let path = root.join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, bytes).unwrap();
+    }
+    let run = root.join("bench/runs").join(RUN);
+    (root, run)
+}
+
+fn lead_to(link: &Path, target: &str) {
+    let next = link.with_extension("next");
+    std::os::unix::fs::symlink(target, &next).unwrap();
+    std::fs::rename(next, link).unwrap();
+}
+
+#[test]
+fn an_inventory_reads_a_manifest_where_its_link_leads() {
+    let (directory, run) = fixture("linked-manifest");
+    let manifest = run.join("manifest.json");
+    std::fs::rename(&manifest, run.join("saved.json")).unwrap();
+    let inventory = || current_grading::inventory(&opened(&directory)).map(drop);
+    lead_to(&manifest, "attempts/../saved.json");
+    inventory().unwrap();
+    lead_to(&manifest, "missing/../saved.json");
+    let refused = message(inventory());
+    assert!(
+        refused.starts_with("cannot read ") && refused.contains("manifest.json"),
+        "{refused}"
+    );
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn an_inventory_pins_an_attempt_by_the_hash_of_the_file_it_names() {
+    let (directory, run) = fixture("swapped-attempt");
+    let attempts = std::fs::read_dir(run.join("attempts")).unwrap();
+    let attempt = attempts.map(|entry| entry.unwrap().path()).min().unwrap();
+    let link = attempt.join("attempt.json");
+    let record = std::fs::read_to_string(&link).unwrap();
+    std::fs::write(attempt.join("one.json"), &record).unwrap();
+    std::fs::write(attempt.join("two.json"), record + "\n").unwrap();
+
+    let finished = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            while !finished.load(Ordering::Relaxed) {
+                lead_to(&link, "one.json");
+                lead_to(&link, "two.json");
+            }
+        });
+        let root = opened(&directory);
+        let checked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            for _ in 0..200 {
+                let selected = current_grading::inventory(&root).unwrap();
+                current_grading::verify_pins(&root, &selected).unwrap();
+            }
+        }));
+        finished.store(true, Ordering::Relaxed);
+        checked.unwrap();
+    });
     std::fs::remove_dir_all(directory).unwrap();
 }

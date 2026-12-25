@@ -1346,14 +1346,6 @@ fn only_a_ratified_problem_enters_the_current_reference() {
         validate_documents(&current, &documents, &selected, false)
     };
     check(&decision, &family).unwrap();
-    let trace = std::fs::read(root.path().join(TRACE)).unwrap();
-    std::fs::write(root.path().join(TRACE), "changed").unwrap();
-    assert!(
-        check(&decision, &family).is_err(),
-        "a pinned file is checked again"
-    );
-    std::fs::write(root.path().join(TRACE), trace).unwrap();
-    check(&decision, &family).unwrap();
     assert!(check(&decision, "").is_err());
     if let Value::Object(row) = &mut decision {
         row.insert("state".into(), text("provisional"));

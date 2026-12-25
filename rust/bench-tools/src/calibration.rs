@@ -177,7 +177,7 @@ fn load_card(
             at(decision, "id")?.py_str()
         ));
     }
-    let card = root.pinned_json(&pins[0])?;
+    let card = current_grading::read_json(&root.resolve_pin(&pins[0])?)?;
     root.validate_schema("impact-card", &card)?;
     current_grading::verify_pins(root, &card)?;
     if !(at(&card, "family")?.py_eq(family) && at(&card, "target")?.py_eq(target)) {
@@ -202,7 +202,7 @@ fn load_card(
             "{expected}: an architecture or maintenance card names a concrete change activity"
         ));
     }
-    Ok(card.as_ref().clone())
+    Ok(card)
 }
 
 fn independent(decision: &Value) -> R<Vec<Value>> {
@@ -328,7 +328,7 @@ fn impact_problems(
 
 /// `resolve_pin(pin, root).read_text(encoding="utf-8")`.
 fn pinned_text(root: &Root, pin: &Value) -> R<Value> {
-    Ok(text(&root.pinned_text(pin)?))
+    Ok(text(&pyvalue::read_text(&root.resolve_pin(pin)?)?))
 }
 
 /// `needle not in haystack` for a text haystack.

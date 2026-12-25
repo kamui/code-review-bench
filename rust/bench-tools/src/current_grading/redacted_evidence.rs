@@ -126,7 +126,7 @@ pub fn load(root: &Root, directory: &PyPath) -> R<Vec<Entry>> {
             require(
                 saved_ruling(root, history)?
                     && names_on_one_line(
-                        &root.pinned_bytes(item(value, "history")?)?,
+                        &pyvalue::read_bytes(&root.local(history.as_bytes())?)?,
                         &[&entry.path, &entry.blob, &entry.before],
                     ),
                 format!(
@@ -143,7 +143,7 @@ pub fn load(root: &Root, directory: &PyPath) -> R<Vec<Entry>> {
         let receipt = text(item(value, "receipt")?, "path")?;
         require(
             approves(
-                &root.pinned_bytes(item(value, "receipt")?)?,
+                &pyvalue::read_bytes(&root.local(receipt.as_bytes())?)?,
                 &entry.path,
                 &entry.before,
                 &entry.after,
@@ -187,7 +187,7 @@ pub fn load(root: &Root, directory: &PyPath) -> R<Vec<Entry>> {
         }
         let file = root.local(entry.path.as_bytes())?;
         require(
-            file.to_path_buf().is_file() && root.hash(&file)? == entry.after,
+            file.to_path_buf().is_file() && file_hash(&file)? == entry.after,
             format!(
                 "{}: the file is not the redacted bytes its last entry records; restore it from git or record its \
                  redaction with bench-tools redaction repin, or, to correct or remove the file on purpose, remove \
