@@ -4445,6 +4445,36 @@ mod tests {
     }
 
     #[test]
+    fn a_pins_reader_gets_only_the_bytes_whose_hash_was_checked() {
+        let root = repository("current-replaced", &[("file", "[1]")]);
+        let (file, next) = (root.path.join(b"file"), root.path.join(b"next"));
+        let (file, next) = (file.to_path_buf(), next.to_path_buf());
+        let replace = |text: &str| {
+            std::fs::write(&next, text).unwrap();
+            std::fs::rename(&next, &file).unwrap();
+        };
+        let wanted = pin("file", "[1]");
+        let finished = std::sync::atomic::AtomicBool::new(false);
+        let mut read = Vec::new();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                while !finished.load(std::sync::atomic::Ordering::Relaxed) {
+                    replace("[2]");
+                    replace("[1]");
+                }
+            });
+            for _ in 0..5000 {
+                read.extend(root.pinned_json(&wanted).map(|value| value.py_str()));
+                read.extend(root.pinned_text(&wanted));
+            }
+            finished.store(true, std::sync::atomic::Ordering::Relaxed);
+        });
+        assert!(read.iter().any(|text| text == "[1]"));
+        assert!(read.iter().all(|text| text == "[1]"));
+        std::fs::remove_dir_all(root.path.to_path_buf()).unwrap();
+    }
+
+    #[test]
     fn a_changed_inspection_is_not_passed_over_for_another() {
         let inspection = r#"{"decision_type": "band", "target": "t",
             "filing": {"subject": "one", "revision": "head", "boundary": "b"},

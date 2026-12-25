@@ -1314,6 +1314,28 @@ mod tests {
             "[NaN,Infinity,-Infinity,1e+16,-0.0,12345678901234567890]"
         );
     }
+
+    #[test]
+    fn each_escaped_character_is_escaped_in_plain_text_too() {
+        let ascii = Dumps::default();
+        let unicode = Dumps {
+            ensure_ascii: false,
+            ..Dumps::default()
+        };
+        for (text, escaped, kept) in [
+            ("a b~", "a b~", "a b~"),
+            ("a\\b", "a\\\\b", "a\\\\b"),
+            ("a\"b", "a\\\"b", "a\\\"b"),
+            ("a\u{1f}b", "a\\u001fb", "a\\u001fb"),
+            ("a\u{7f}b", "a\\u007fb", "a\u{7f}b"),
+            ("a\u{e9}b", "a\\u00e9b", "a\u{e9}b"),
+        ] {
+            let value = Value::Str(text.into());
+            assert_eq!(dumps(&value, &ascii), format!("\"{escaped}\""));
+            assert_eq!(dumps(&value, &unicode), format!("\"{kept}\""));
+        }
+    }
+
     #[test]
     fn objects_keep_their_keys_past_the_indexed_size() {
         let mut object = Object::default();
