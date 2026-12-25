@@ -431,7 +431,9 @@ Every batch had the same number of caught, missed and unresolved known problems 
 
 ### Preparing the first workspaces side by side, 2026-12-25
 
-**The offline queue went from 613.5 to 583.1 s, or from 2.39× to 2.51×. A live queue is projected at 2.39×, still below 2.5×.** On this host each workspace gets a private copy of its dependency cache. A copy used to hold the cache root's `prepare.lock` until it ended, so three small first batches waited for the 2 GB cache of `u-grpc-go-6919`. Copies now run side by side and count the space the others claim. Provisioning still excludes them.
+**The offline queue averages 2.51×, up from 2.39×. A live queue is only projected at 2.39×, and no live queue has run this code.** The owner accepted this result for [#580](https://github.com/kamui/code-review-bench/issues/580) on 2026-12-25. [#672](https://github.com/kamui/code-review-bench/issues/672) covers a later attempt at 3×.
+
+On this host each workspace gets a private copy of its dependency cache. A copy used to hold the cache root's `prepare.lock` until it ended, so three small first batches waited for the 2 GB cache of `u-grpc-go-6919`. Copies now run side by side and count the space the others claim. Provisioning still excludes them.
 
 Three full queues per build ran all 16 batches with four workers, in the order after, before, before, after, after, before. The harness is the one [above](#the-whole-queue-on-this-host), with 1,465 s of stand-in sessions and no provider call. The before code is `0f6e0de62`. The after code is `09aeccf88`. Later changes to the pull request do not affect what these queues timed. Unlike the earlier queues, each trial first evicted the shared bases from the page cache, because a trial otherwise starts with whatever the previous one read last. The host was shared with other work.
 
@@ -455,7 +457,7 @@ A small model of the controller's loop replays the [live queue's](#live-four-wor
 | Expected | 706.0 s, 2.28× | 673.9 s, 2.39× |
 | Pessimistic: 19.4 s gates for those four bases, 16 and 13 s maps, preflight 15 s longer | 744.0 s, 2.16× | 717.8 s, 2.24× |
 
-Reaching 2.5× takes 643.6 s. Most of the rest is preflight.
+A live 2.5× would take 643.6 s with these sessions.
 
 #### What did not help
 
