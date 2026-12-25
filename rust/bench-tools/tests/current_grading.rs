@@ -8,7 +8,7 @@ use bench_tools::sha256::hex_digest;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
-use std::sync::mpsc::{TryRecvError, channel};
+use std::sync::mpsc::{RecvTimeoutError, TryRecvError, channel};
 use std::time::{Duration, Instant};
 
 fn root(name: &str) -> PathBuf {
@@ -229,6 +229,34 @@ fn a_pinned_fifo_never_holds_up_validation() {
     assert!(malformed.starts_with("current claim: "), "{malformed}");
     let pinned = validated_in_time(&root, claims(&fifo));
     assert!(pinned.ends_with("fifo: not a regular file"), "{pinned}");
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn a_refused_fifo_leaves_its_waiting_writer_alone() {
+    let directory = linked_record("written-fifo");
+    let fifo = directory.join("fifo");
+    nix::unistd::mkfifo(&fifo, nix::sys::stat::Mode::S_IRWXU).unwrap();
+    let (send, opened_for_writing) = channel();
+    let writer = {
+        let fifo = fifo.clone();
+        std::thread::spawn(move || {
+            send.send(()).unwrap();
+            let opened = std::fs::File::options().write(true).open(fifo);
+            send.send(()).unwrap();
+            opened.map(drop)
+        })
+    };
+    opened_for_writing.recv().unwrap();
+    std::thread::sleep(Duration::from_millis(200));
+
+    let refused = message(validate(&opened(&directory), &claims(&pin("fifo", ""))));
+    assert!(refused.ends_with("fifo: not a regular file"), "{refused}");
+    let connected = opened_for_writing.recv_timeout(Duration::from_millis(500));
+    assert_eq!(connected, Err(RecvTimeoutError::Timeout));
+
+    drop(std::fs::File::open(&fifo).unwrap());
+    writer.join().unwrap().unwrap();
     std::fs::remove_dir_all(directory).unwrap();
 }
 

@@ -273,12 +273,12 @@ pub fn check_attempts(
             .expect("selected")
             .1;
         let read = (|| -> R<Option<Value>> {
-            let doc = current::read_json(&root.resolve_pin(pyvalue::item(facts, "review")?)?)?;
+            let doc = root.pinned_json(pyvalue::item(facts, "review")?)?;
             if !matches!(pyvalue::get(&doc, "items")?, Value::Array(_)) {
                 return Ok(None);
             }
             render(&doc)?;
-            Ok(Some(doc))
+            Ok(Some(doc.as_ref().clone()))
         })();
         match read {
             Ok(Some(doc)) => docs.push((attempt.to_string(), doc)),

@@ -420,12 +420,28 @@ fn unreadable(path: &PyPath, raised: Raised) -> Failure {
 pub fn file_hash(path: &PyPath) -> R<String> {
     match pyvalue::read_bytes(path) {
         Ok(bytes) => Ok(sha256::hex_digest(&bytes)),
-        Err(Raised::Os(message)) => Err(cannot_read(path.as_bytes(), &message)),
-        Err(other) => Err(other.into()),
+        Err(raised) => Err(unhashed(path, raised)),
     }
 }
 
-fn hash_changed<T>(pin: &Value) -> R<T> {
+fn unhashed(path: &PyPath, raised: Raised) -> Failure {
+    match raised {
+        Raised::Os(message) => cannot_read(path.as_bytes(), &message),
+        other => other.into(),
+    }
+}
+
+fn pin_of(name: String, sha256: String) -> Value {
+    obj(vec![
+        ("path", Value::Str(name)),
+        ("sha256", Value::Str(sha256)),
+    ])
+}
+
+fn check_hash(sha256: String, pin: &Value) -> R<()> {
+    if eq(&Value::Str(sha256), item(pin, "sha256")?) {
+        return Ok(());
+    }
     inconsistent(format!(
         "source hash changed: {}",
         item(pin, "path")?.py_str()
@@ -457,27 +473,61 @@ impl Root {
         })
     }
 
+    /// `file_hash(path)`, computed once while the file is unchanged.
+    fn hash(&self, path: &PyPath) -> R<String> {
+        self.files
+            .sha256(path)
+            .map_err(|raised| unhashed(path, raised))
+    }
+
+    /// `file_hash(path)` and `read_json(path)`, from one read.
+    fn hash_json(&self, path: &PyPath) -> R<(String, Arc<Value>)> {
+        let parsed = self.files.document(path);
+        let (sha256, document) = parsed.map_err(|raised| unreadable(path, raised))?;
+        let document = document.map_err(|raised| unreadable(path, raised))?;
+        Ok((sha256, document))
+    }
+
     /// `read_json(path)`, parsed once while the file is unchanged.
     fn json(&self, path: &PyPath) -> R<Arc<Value>> {
-        self.files.json(path)
+        Ok(self.hash_json(path)?.1)
+    }
+
+    /// `pin_file(path)` and `read_json(path)`, from one read.
+    fn pin_json(&self, path: &PyPath) -> R<(Value, Arc<Value>)> {
+        let (path, name) = self.named(path)?;
+        let (sha256, document) = self.hash_json(&path)?;
+        Ok((pin_of(name, sha256), document))
+    }
+
+    /// `resolve_pin(pin)` and `read_json` of it, from one read. The outer failure is the pin's: a caller may pass over
+    /// a document it cannot use, but never a pin that does not hold.
+    fn pinned(&self, pin: &Value) -> R<(PyPath, R<Arc<Value>>)> {
+        let path = self.local_value(item(pin, "path")?)?;
+        let parsed = self.files.document(&path);
+        let (sha256, document) = parsed.map_err(|raised| unhashed(&path, raised))?;
+        check_hash(sha256, pin)?;
+        let document = document.map_err(|raised| unreadable(&path, raised));
+        Ok((path, document))
     }
 
     /// `read_json(resolve_pin(pin))`, parsed from the bytes whose hash was checked.
-    fn pinned_json(&self, pin: &Value) -> R<Arc<Value>> {
-        self.pinned_json_at(&self.local_value(item(pin, "path")?)?, pin)
+    pub(crate) fn pinned_json(&self, pin: &Value) -> R<Arc<Value>> {
+        self.pinned(pin)?.1
     }
 
-    /// `pinned_json` of a pin already resolved to `path`.
-    fn pinned_json_at(&self, path: &PyPath, pin: &Value) -> R<Arc<Value>> {
-        let document = self.files.pinned_json(path, item(pin, "sha256")?)?;
-        document.map_or_else(|| hash_changed(pin), Ok)
+    /// `resolve_pin(pin).read_bytes()`: the bytes whose hash was checked.
+    fn pinned_bytes(&self, pin: &Value) -> R<Arc<Vec<u8>>> {
+        let path = self.local_value(item(pin, "path")?)?;
+        let read = self.files.bytes(&path);
+        let (sha256, bytes) = read.map_err(|raised| unhashed(&path, raised))?;
+        check_hash(sha256, pin)?;
+        Ok(bytes)
     }
 
     /// `resolve_pin(pin).read_text(encoding="utf-8")`, decoded from the bytes whose hash was checked.
-    fn pinned_text(&self, pin: &Value) -> R<String> {
-        let path = self.local_value(item(pin, "path")?)?;
-        let text = self.files.pinned_text(&path, item(pin, "sha256")?)?;
-        text.map_or_else(|| hash_changed(pin), Ok)
+    pub(crate) fn pinned_text(&self, pin: &Value) -> R<String> {
+        Ok(pyvalue::decoded(&self.pinned_bytes(pin)?)?)
     }
 
     /// `local_path(name, root)`: a path strictly inside the repository.
@@ -504,22 +554,23 @@ impl Root {
 
     /// `pin_file(path, root)`.
     pub fn pin_file(&self, path: &PyPath) -> R<Value> {
+        let (path, name) = self.named(path)?;
+        Ok(pin_of(name, self.hash(&path)?))
+    }
+
+    /// The file `path` leads to and the name a pin gives it.
+    fn named(&self, path: &PyPath) -> R<(PyPath, String)> {
         let path = packet_selection::resolve(path)?;
         let relative = pyfs::relative_to(path.as_bytes(), self.path.as_bytes())
             .map_err(|message| Failure::Crash(format!("ValueError: {message}")))?;
-        let relative = text_of(&relative)?;
-        Ok(obj(vec![
-            ("path", Value::Str(relative)),
-            ("sha256", Value::Str(self.files.sha256(&path)?)),
-        ]))
+        let name = text_of(&relative)?;
+        Ok((path, name))
     }
 
     /// `resolve_pin(pin, root)`: the pinned file, refused when its bytes changed.
     pub fn resolve_pin(&self, pin: &Value) -> R<PyPath> {
         let path = self.local_value(item(pin, "path")?)?;
-        if !eq(&Value::Str(self.files.sha256(&path)?), item(pin, "sha256")?) {
-            return hash_changed(pin);
-        }
+        check_hash(self.hash(&path)?, pin)?;
         Ok(path)
     }
 
@@ -937,21 +988,24 @@ fn about(path: &PyPath, reason: &str) -> Vec<u8> {
     [path.as_bytes(), b": ", reason.as_bytes()].concat()
 }
 
+/// An attempt record, with the pin of the bytes it was parsed from.
+struct Filed {
+    path: PyPath,
+    pin: Value,
+    record: Arc<Value>,
+}
+
 /// `attempt_facts(path, record, root)`: an attempt's pins, admission and completion. A voided attempt is excluded
 /// whatever its disposition.
-fn attempt_facts(
-    root: &Root,
-    path: &PyPath,
-    record: &Value,
-    voided: Option<&'static str>,
-) -> R<Object> {
+fn attempt_facts(root: &Root, filed: &Filed, voided: Option<&'static str>) -> R<Object> {
+    let Filed { path, pin, record } = filed;
     let normalized = item(record, "normalized")?;
     let mut review = Value::Null;
     if !none(item(normalized, "path")?) {
         let relative = beside(root, path, item(normalized, "path")?)?;
         let review_path = root.local(relative.as_bytes())?;
-        review = root.pin_file(&review_path)?;
-        let document = root.pinned_json_at(&review_path, &review)?;
+        let document;
+        (review, document) = root.pin_json(&review_path)?;
         require(
             eq(
                 get(&document, "parse_status")?,
@@ -992,7 +1046,7 @@ fn attempt_facts(
     let identifier = concat_text(&prefix, item(record, "attempt_id")?)?;
     let mut facts = Object::default();
     facts.insert("id".into(), Value::Str(identifier));
-    facts.insert("record".into(), root.pin_file(path)?);
+    facts.insert("record".into(), pin.clone());
     facts.insert("review".into(), review);
     facts.insert(
         "usage".into(),
@@ -1089,8 +1143,9 @@ fn attempt_paths(run_dir: &PyPath) -> Vec<PyPath> {
 }
 
 struct Run {
-    manifest: Value,
-    records: Vec<(PyPath, Arc<Value>)>,
+    manifest: Arc<Value>,
+    manifest_pin: Value,
+    records: Vec<Filed>,
     kept: Vec<(String, String)>,
     voided: Vec<(String, &'static str)>,
 }
@@ -1103,7 +1158,7 @@ pub fn inventory(root: &Root) -> R<Value> {
 
 pub fn inventory_from(root: &Root, registry_name: &[u8]) -> R<Value> {
     let registry_path = root.local(registry_name)?;
-    let registry = read_json(&registry_path)?;
+    let (registry_pin, registry) = root.pin_json(&registry_path)?;
     root.validate_schema("cohort-input", &registry)?;
     let tasks = unique(item(&registry, "tasks")?, "id", "registry tasks")?;
     let configurations = unique(
@@ -1131,11 +1186,12 @@ pub fn inventory_from(root: &Root, registry_name: &[u8]) -> R<Value> {
     }
     let mut directories: HashMap<String, PyPath> = HashMap::new();
     let mut originals: HashMap<String, Value> = HashMap::new();
+    let mut target_pins: HashMap<String, Value> = HashMap::new();
     for task in tasks.values() {
         let identifier = item(task, "id")?;
         let task_id = identifier.py_str();
         let directory = root.local(concat_text("bench/targets/", identifier)?.as_bytes())?;
-        let target = read_json(&directory.join(b"target.json"))?;
+        let (target_pin, target) = root.pin_json(&directory.join(b"target.json"))?;
         require(
             eq(item(&target, "id")?, identifier),
             format!("{task_id}: target identity differs"),
@@ -1156,6 +1212,7 @@ pub fn inventory_from(root: &Root, registry_name: &[u8]) -> R<Value> {
         let original = root.pin_file(&directory.join(b"packet.md"))?;
         let matches = eq(item(&original, "sha256")?, item(&target, "packet_sha256")?);
         originals.insert(task_id.clone(), original);
+        target_pins.insert(task_id.clone(), target_pin);
         directories.insert(task_id.clone(), directory);
         require(matches, format!("{task_id}: packet bytes changed"))?;
     }
@@ -1191,7 +1248,7 @@ pub fn inventory_from(root: &Root, registry_name: &[u8]) -> R<Value> {
         let run_dir = root.local(concat_text("bench/", run_value)?.as_bytes())?;
         let run_name = name_of(run_dir.as_bytes()).to_vec();
         if !runs.iter().any(|(known, _)| *known == run) {
-            let manifest = read_json(&run_dir.join(b"manifest.json"))?;
+            let (manifest_pin, manifest) = root.pin_json(&run_dir.join(b"manifest.json"))?;
             let named_run = std::str::from_utf8(&run_name).ok();
             let run_id = item(&manifest, "run_id")?;
             require(
@@ -1201,47 +1258,49 @@ pub fn inventory_from(root: &Root, registry_name: &[u8]) -> R<Value> {
             let mut unread = None;
             let mut read = Vec::new();
             let paths = attempt_paths(&run_dir);
-            let records = together(&paths, |path| root.json(path))?;
+            let records = together(&paths, |path| root.pin_json(path))?;
             for (path, record) in paths.into_iter().zip(records) {
                 match record {
-                    Ok(record) => read.push((path, record)),
+                    Ok((pin, record)) => read.push(Filed { path, pin, record }),
                     Err(failure) => {
                         unread = Some(failure);
                         break;
                     }
                 }
             }
-            let documents: Vec<&Value> = read.iter().map(|(_, record)| record.as_ref()).collect();
+            let documents: Vec<&Value> = read.iter().map(|filed| filed.record.as_ref()).collect();
             let found = root.problems_each("attempt", &documents)?;
             let mut records = Vec::new();
-            for ((path, record), problems) in read.into_iter().zip(found) {
+            for (filed, problems) in read.into_iter().zip(found) {
+                let Filed { path, record, .. } = &filed;
                 let problems = problems?;
-                require(problems.is_empty(), about(&path, &problems.join("; ")))?;
-                let directory = name_of(parent_of(&path).as_bytes()).to_vec();
+                require(problems.is_empty(), about(path, &problems.join("; ")))?;
+                let directory = name_of(parent_of(path).as_bytes()).to_vec();
                 let attempt_named = std::str::from_utf8(&directory).ok().is_some_and(|name| {
-                    item(&record, "attempt_id").is_ok_and(|id| eq(id, &s(name)))
+                    item(record, "attempt_id").is_ok_and(|id| eq(id, &s(name)))
                 });
-                item(&record, "attempt_id")?;
+                item(record, "attempt_id")?;
                 let identity = attempt_named && {
-                    let run_id = item(&record, "run_id")?;
+                    let run_id = item(record, "run_id")?;
                     named_run.is_some_and(|name| eq(run_id, &s(name)))
                 };
-                require(identity, about(&path, "attempt identity differs"))?;
-                records.push((path, record));
+                require(identity, about(path, "attempt identity differs"))?;
+                records.push(filed);
             }
             if let Some(failure) = unread {
                 return Err(failure);
             }
             let kept = kept_stops(&run_dir)?;
             let voided = voided(&run_dir, |attempt| {
-                records
-                    .iter()
-                    .any(|(_, record)| item(record, "attempt_id").is_ok_and(|id| is(id, attempt)))
+                records.iter().any(|filed: &Filed| {
+                    item(&filed.record, "attempt_id").is_ok_and(|id| is(id, attempt))
+                })
             })?;
             runs.push((
                 run.clone(),
                 Run {
                     manifest,
+                    manifest_pin,
                     records,
                     kept,
                     voided,
@@ -1273,10 +1332,7 @@ pub fn inventory_from(root: &Root, registry_name: &[u8]) -> R<Value> {
             .as_object()
             .cloned()
             .expect("a schema-valid source is an object");
-        normalized_source.insert(
-            "manifest".into(),
-            root.pin_file(&run_dir.join(b"manifest.json"))?,
-        );
+        normalized_source.insert("manifest".into(), run_entry.manifest_pin.clone());
         normalized_source.insert("arm_file".into(), arm_pin);
         let normalized_source = Value::Object(normalized_source);
         if pyvalue::has(source, "billing_correction")? {
@@ -1303,28 +1359,28 @@ pub fn inventory_from(root: &Root, registry_name: &[u8]) -> R<Value> {
         source_inputs.push((key.clone(), normalized_source));
         let cohort = unique(item(manifest, "cohort")?, "target", &run)?;
         let mut scheduled: Vec<(Value, Value, Value)> = Vec::new();
-        let facts_of = |path: &PyPath, record: &Value| {
-            let attempt_id = item(record, "attempt_id")?;
+        let facts_of = |filed: &Filed| {
+            let attempt_id = item(&filed.record, "attempt_id")?;
             let voided = run_entry
                 .voided
                 .iter()
                 .find(|(attempt, _)| is(attempt_id, attempt))
                 .map(|(_, cause)| *cause);
-            attempt_facts(root, path, record, voided)
+            attempt_facts(root, filed, voided)
         };
         let mut placed = Vec::new();
-        for (path, record) in &run_entry.records {
-            let cell = item(record, "cell")?;
+        for filed in &run_entry.records {
+            let cell = item(&filed.record, "cell")?;
             if eq(item(cell, "arm")?, arm_value)
                 && pyvalue::contains(source_tasks, item(cell, "target")?)?
             {
-                placed.push((path, record));
+                placed.push(filed);
             }
         }
-        let read = together(&placed, |(path, record)| facts_of(path, record))?;
+        let read = together(&placed, |filed| facts_of(filed))?;
         let mut read: HashMap<&[u8], R<Object>> = placed
             .iter()
-            .map(|(path, _)| path.as_bytes())
+            .map(|filed| filed.path.as_bytes())
             .zip(read)
             .collect();
         let prefix = format!("{}/", text_of(&run_name)?);
@@ -1413,19 +1469,19 @@ pub fn inventory_from(root: &Root, registry_name: &[u8]) -> R<Value> {
                 Some((_, owner)) => *owner = key.clone(),
                 None => placements.push((placement, key.clone())),
             }
-            let mut selected: Vec<(PyPath, Arc<Value>)> = Vec::new();
-            for (path, record) in &run_entry.records {
-                let cell = item(record, "cell")?;
+            let mut selected: Vec<&Filed> = Vec::new();
+            for filed in &run_entry.records {
+                let cell = item(&filed.record, "cell")?;
                 if pyobject::same(item(cell, "target")?, target_value)
                     && pyobject::same(item(cell, "arm")?, arm_value)
                     && pyobject::same(item(cell, "replicate")?, replicate)
                 {
-                    selected.push((path.clone(), record.clone()));
+                    selected.push(filed);
                 }
             }
             let records: Vec<Value> = selected
                 .iter()
-                .map(|(_, record)| record.as_ref().clone())
+                .map(|filed| filed.record.as_ref().clone())
                 .collect();
             let mut chain = trial(&records, &run_entry.kept, &run_entry.voided)?;
             let mut prefixed = Vec::new();
@@ -1464,10 +1520,10 @@ pub fn inventory_from(root: &Root, registry_name: &[u8]) -> R<Value> {
             if !batches.iter().any(|(r, t)| *r == run && *t == target) {
                 batches.push((run.clone(), target.clone()));
             }
-            for (path, record) in &selected {
+            for filed in &selected {
                 let mut facts = read
-                    .remove(path.as_bytes())
-                    .unwrap_or_else(|| facts_of(path, record))?;
+                    .remove(filed.path.as_bytes())
+                    .unwrap_or_else(|| facts_of(filed))?;
                 let fact_id = facts.get("id").cloned().expect("facts name their attempt");
                 facts.insert("cell".into(), s(&identifier));
                 attempts.insert(fact_id, Value::Object(facts))?;
@@ -1486,8 +1542,8 @@ pub fn inventory_from(root: &Root, registry_name: &[u8]) -> R<Value> {
             covered,
             format!("{key_text}: source task has no scheduled cell"),
         )?;
-        for (_, record) in &run_entry.records {
-            let cell = item(record, "cell")?;
+        for filed in &run_entry.records {
+            let cell = item(&filed.record, "cell")?;
             if eq(item(cell, "arm")?, arm_value)
                 && pyvalue::contains(source_tasks, item(cell, "target")?)?
             {
@@ -1539,10 +1595,7 @@ pub fn inventory_from(root: &Root, registry_name: &[u8]) -> R<Value> {
             .as_object()
             .cloned()
             .expect("a schema-valid task is an object");
-        input.insert(
-            "target".into(),
-            root.pin_file(&directories[&task_id].join(b"target.json"))?,
-        );
+        input.insert("target".into(), target_pins[&task_id].clone());
         input.insert("packet".into(), packet);
         task_inputs.push(Value::Object(input));
     }
@@ -1569,7 +1622,7 @@ pub fn inventory_from(root: &Root, registry_name: &[u8]) -> R<Value> {
     batches.sort();
     Ok(obj(vec![
         ("schema_version", Value::Int("1".into())),
-        ("registry", root.pin_file(&registry_path)?),
+        ("registry", registry_pin),
         ("counts", counts),
         ("tasks", Value::Array(task_inputs)),
         (
@@ -1690,7 +1743,7 @@ pub(crate) fn item_number(text: &str) -> R<(bool, String)> {
 /// `source_item(link, target, root)`: the cohort entry and the original item a link names.
 pub fn source_item(root: &Root, link: &Value, target: &Value) -> R<(Value, Value)> {
     let review = item(link, "review")?;
-    let path = root.resolve_pin(review)?;
+    let (path, document) = root.pinned(review)?;
     let relative = pyfs::relative_to(path.as_bytes(), root.path.as_bytes())
         .map_err(|message| Failure::Crash(format!("ValueError: {message}")))?;
     let relative_text = text_of(&relative)?;
@@ -1737,7 +1790,7 @@ pub fn source_item(root: &Root, link: &Value, target: &Value) -> R<(Value, Value
         *item_text == spelled,
         "claim source item id is not canonical",
     )?;
-    let document = root.pinned_json_at(&path, review)?;
+    let document = document?;
     let items = item(&document, "items")?;
     let count = length(items)?;
     let below = negative
@@ -1827,9 +1880,7 @@ pub(crate) fn confirmed_serious(root: &Root, decision: &Value) -> R<bool> {
         if !independent(check, true)? {
             continue;
         }
-        let pin = item(check, "source")?;
-        let source = root.resolve_pin(pin)?;
-        let Ok(before) = root.pinned_json_at(&source, pin) else {
+        let (_, Ok(before)) = root.pinned(item(check, "source")?)? else {
             continue;
         };
         if before.as_object().is_none()
@@ -4276,14 +4327,9 @@ pub fn load_current(root: &Root, current: &[u8], grades: bool) -> R<(Value, Docu
     })?
     .into_iter()
     .collect::<R<Vec<_>>>()?;
-    kinds.push((
-        "policy",
-        root.pin_file(&directory.join(b"validation-policy.json"))?,
-    ));
-    verify_pins(
-        root,
-        &read_json(&directory.join(b"validation-policy.json"))?,
-    )?;
+    let (policy_pin, policy) = root.pin_json(&directory.join(b"validation-policy.json"))?;
+    kinds.push(("policy", policy_pin));
+    verify_pins(root, &policy)?;
     let audit = read_json(&directory.join(b"audits.json"))?;
     verify_pins(root, &audit)?;
     kinds.push(("audit", audit));
@@ -4536,6 +4582,82 @@ pub fn write_out(out: &[u8], text: &str) -> R<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn repository(name: &str, files: &[(&str, &str)]) -> Root {
+        let directory = crate::test_scratch(name).join(std::process::id().to_string());
+        std::fs::create_dir_all(&directory).unwrap();
+        for (name, text) in files {
+            std::fs::write(directory.join(name), text).unwrap();
+        }
+        Root {
+            files: files::Files::settled(),
+            ..Root::new(directory.as_os_str().as_encoded_bytes()).unwrap()
+        }
+    }
+
+    fn pin(name: &str, text: &str) -> Value {
+        pin_of(name.into(), sha256::hex_digest(text.as_bytes()))
+    }
+
+    #[test]
+    fn a_pin_is_checked_against_the_bytes_its_reader_gets() {
+        let root = repository("current-pinned", &[("receipt", "[2]")]);
+        let (path, earlier) = (root.path.join(b"receipt"), pin("receipt", "[1]"));
+        let changed =
+            |failure| failure == Failure::Inconsistent(b"source hash changed: receipt".to_vec());
+        root.files.hashed_earlier(&path, b"[1]");
+        assert!(changed(root.pinned_text(&earlier).unwrap_err()));
+        root.files.hashed_earlier(&path, b"[1]");
+        assert!(changed(root.pinned_json(&earlier).unwrap_err()));
+        root.files.hashed_earlier(&path, b"[1]");
+        let (found, document) = root.pin_json(&path).unwrap();
+        assert!(eq(&found, &pin("receipt", "[2]")));
+        assert_eq!(document.py_str(), "[2]");
+        std::fs::remove_dir_all(root.path.to_path_buf()).unwrap();
+    }
+
+    #[test]
+    fn a_changed_inspection_is_not_passed_over_for_another() {
+        let inspection = r#"{"decision_type": "band", "target": "t",
+            "filing": {"subject": "one", "revision": "head", "boundary": "b"},
+            "answers": [{"by": "recommender", "model": "reader", "family": "A", "blind": false},
+                {"by": "inspector", "model": "other", "family": "B", "blind": true, "outcome": "serious"}]}"#;
+        let files = [
+            ("first", "not JSON"),
+            ("changed", "[2]"),
+            ("second", inspection),
+        ];
+        let root = repository("current-inspections", &files);
+        let confirmed = |first: Value| {
+            let check = |source: Value| {
+                obj(vec![
+                    ("checker", s("other")),
+                    ("independent_of", s("reader")),
+                    ("result", s("confirmed")),
+                    ("source", source),
+                ])
+            };
+            let checks = vec![check(first), check(pin("second", inspection))];
+            let decision = obj(vec![
+                ("target", s("t")),
+                ("subject", s("one")),
+                ("revision", s("head")),
+                ("boundary", s("b")),
+                ("independent_checks", Value::Array(checks)),
+            ]);
+            confirmed_serious(&root, &decision)
+        };
+        assert_eq!(confirmed(pin("first", "not JSON")), Ok(true));
+        root.files
+            .hashed_earlier(&root.path.join(b"changed"), b"[1]");
+        assert_eq!(
+            confirmed(pin("changed", "[1]")),
+            Err(Failure::Inconsistent(
+                b"source hash changed: changed".to_vec()
+            ))
+        );
+        std::fs::remove_dir_all(root.path.to_path_buf()).unwrap();
+    }
 
     #[test]
     fn only_a_decision_on_a_named_candidate_invalidates_a_grade() {
