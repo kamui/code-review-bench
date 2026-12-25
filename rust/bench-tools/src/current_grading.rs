@@ -22,9 +22,10 @@ use crate::ruling;
 use crate::schema::Validator;
 use crate::sha256;
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
+mod files;
 pub mod redacted_evidence;
 
 pub const CURRENT: &str = "bench/grading/current";
@@ -417,8 +418,28 @@ fn unreadable(path: &PyPath, raised: Raised) -> Failure {
 pub fn file_hash(path: &PyPath) -> R<String> {
     match pyvalue::read_bytes(path) {
         Ok(bytes) => Ok(sha256::hex_digest(&bytes)),
-        Err(Raised::Os(message)) => Err(cannot_read(path.as_bytes(), &message)),
-        Err(other) => Err(other.into()),
+        Err(raised) => Err(unhashed(path, raised)),
+    }
+}
+
+fn unhashed(path: &PyPath, raised: Raised) -> Failure {
+    match raised {
+        Raised::Os(message) => cannot_read(path.as_bytes(), &message),
+        other => other.into(),
+    }
+}
+
+/// A pinned file, with the contents whose hash the pin names.
+struct Pinned {
+    path: PyPath,
+    contents: Rc<files::Contents>,
+}
+
+impl Pinned {
+    fn json(&self) -> R<Rc<Value>> {
+        self.contents
+            .document()
+            .map_err(|raised| unreadable(&self.path, raised))
     }
 }
 
@@ -428,11 +449,8 @@ pub struct Root {
     pub(crate) repo: ruling::Repo,
     validator: std::cell::RefCell<Validator>,
     schemas: std::cell::RefCell<HashMap<&'static str, Value>>,
-    /// The contents and parsed documents `recent_json` read last.
-    recent: std::cell::RefCell<VecDeque<(Vec<u8>, Rc<Value>)>>,
+    files: files::Files,
 }
-
-const RECENT_DOCUMENTS: usize = 8;
 
 impl Root {
     pub fn new(root: &[u8]) -> R<Self> {
@@ -442,23 +460,17 @@ impl Root {
             path,
             validator: std::cell::RefCell::default(),
             schemas: std::cell::RefCell::default(),
-            recent: std::cell::RefCell::default(),
+            files: files::Files::default(),
         })
     }
 
-    /// `read_json(path)`, parsed again only when the file's bytes are not among the last few read. Every anchor of a
-    /// review names the same three files.
-    fn recent_json(&self, path: &PyPath) -> R<Rc<Value>> {
-        let bytes = pyvalue::read_bytes(path).map_err(|raised| unreadable(path, raised))?;
-        let mut recent = self.recent.borrow_mut();
-        if let Some((_, document)) = recent.iter().find(|(known, _)| *known == bytes) {
-            return Ok(document.clone());
-        }
-        let document =
-            Rc::new(pyvalue::load_bytes(&bytes).map_err(|raised| unreadable(path, raised))?);
-        recent.push_front((bytes, document.clone()));
-        recent.truncate(RECENT_DOCUMENTS);
-        Ok(document)
+    /// `read_json(path)`, parsed again only when the file's bytes changed.
+    fn json(&self, path: &PyPath) -> R<Rc<Value>> {
+        let document = self
+            .files
+            .read(path)
+            .and_then(|contents| contents.document());
+        document.map_err(|raised| unreadable(path, raised))
     }
 
     /// `local_path(name, root)`: a path strictly inside the repository.
@@ -491,20 +503,41 @@ impl Root {
         let relative = text_of(&relative)?;
         Ok(obj(vec![
             ("path", Value::Str(relative)),
-            ("sha256", Value::Str(file_hash(&path)?)),
+            ("sha256", s(self.contents(&path)?.sha256())),
         ]))
+    }
+
+    fn contents(&self, path: &PyPath) -> R<Rc<files::Contents>> {
+        self.files
+            .read(path)
+            .map_err(|raised| unhashed(path, raised))
     }
 
     /// `resolve_pin(pin, root)`: the pinned file, refused when its bytes changed.
     pub fn resolve_pin(&self, pin: &Value) -> R<PyPath> {
+        Ok(self.pinned(pin)?.path)
+    }
+
+    fn pinned(&self, pin: &Value) -> R<Pinned> {
         let path = self.local_value(item(pin, "path")?)?;
-        if !eq(&Value::Str(file_hash(&path)?), item(pin, "sha256")?) {
+        let contents = self.contents(&path)?;
+        if !eq(&s(contents.sha256()), item(pin, "sha256")?) {
             return inconsistent(format!(
                 "source hash changed: {}",
                 item(pin, "path")?.py_str()
             ));
         }
-        Ok(path)
+        Ok(Pinned { path, contents })
+    }
+
+    /// `read_json(resolve_pin(pin))`, from the bytes whose hash was checked.
+    fn pinned_json(&self, pin: &Value) -> R<Rc<Value>> {
+        self.pinned(pin)?.json()
+    }
+
+    /// `resolve_pin(pin).read_text(encoding="utf-8")`, from the bytes whose hash was checked.
+    fn pinned_text(&self, pin: &Value) -> R<String> {
+        Ok(self.pinned(pin)?.contents.text()?)
     }
 
     /// `check_manifest.validate` against one of the embedded schemas.
@@ -874,7 +907,7 @@ fn attempt_facts(
         let relative = beside(root, path, item(normalized, "path")?)?;
         let review_path = root.local(relative.as_bytes())?;
         review = root.pin_file(&review_path)?;
-        let document = read_json(&review_path)?;
+        let document = root.json(&review_path)?;
         require(
             eq(
                 get(&document, "parse_status")?,
@@ -1012,8 +1045,8 @@ fn attempt_paths(run_dir: &PyPath) -> Vec<PyPath> {
 }
 
 struct Run {
-    manifest: Value,
-    records: Vec<(PyPath, Value)>,
+    manifest: Rc<Value>,
+    records: Vec<(PyPath, Rc<Value>)>,
     kept: Vec<(String, String)>,
     voided: Vec<(String, &'static str)>,
 }
@@ -1114,7 +1147,7 @@ pub fn inventory_from(root: &Root, registry_name: &[u8]) -> R<Value> {
         let run_dir = root.local(concat_text("bench/", run_value)?.as_bytes())?;
         let run_name = name_of(run_dir.as_bytes()).to_vec();
         if !runs.iter().any(|(known, _)| *known == run) {
-            let manifest = read_json(&run_dir.join(b"manifest.json"))?;
+            let manifest = root.json(&run_dir.join(b"manifest.json"))?;
             let named_run = std::str::from_utf8(&run_name).ok();
             let run_id = item(&manifest, "run_id")?;
             require(
@@ -1123,7 +1156,7 @@ pub fn inventory_from(root: &Root, registry_name: &[u8]) -> R<Value> {
             )?;
             let mut records = Vec::new();
             for path in attempt_paths(&run_dir) {
-                let record = read_json(&path)?;
+                let record = root.json(&path)?;
                 let problems = root.problems("attempt", &record)?;
                 require(problems.is_empty(), about(&path, &problems.join("; ")))?;
                 let directory = name_of(parent_of(&path).as_bytes()).to_vec();
@@ -1296,7 +1329,7 @@ pub fn inventory_from(root: &Root, registry_name: &[u8]) -> R<Value> {
                 Some((_, owner)) => *owner = key.clone(),
                 None => placements.push((placement, key.clone())),
             }
-            let mut selected: Vec<(PyPath, Value)> = Vec::new();
+            let mut selected: Vec<(PyPath, Rc<Value>)> = Vec::new();
             for (path, record) in &run_entry.records {
                 let cell = item(record, "cell")?;
                 if pyobject::same(item(cell, "target")?, target_value)
@@ -1306,7 +1339,10 @@ pub fn inventory_from(root: &Root, registry_name: &[u8]) -> R<Value> {
                     selected.push((path.clone(), record.clone()));
                 }
             }
-            let records: Vec<Value> = selected.iter().map(|(_, record)| record.clone()).collect();
+            let records: Vec<Value> = selected
+                .iter()
+                .map(|(_, record)| record.as_ref().clone())
+                .collect();
             let mut chain = trial(&records, &run_entry.kept, &run_entry.voided)?;
             let mut prefixed = Vec::new();
             for identifier in
@@ -1574,7 +1610,8 @@ pub(crate) fn item_number(text: &str) -> R<(bool, String)> {
 /// `source_item(link, target, root)`: the cohort entry and the original item a link names.
 pub fn source_item(root: &Root, link: &Value, target: &Value) -> R<(Value, Value)> {
     let review = item(link, "review")?;
-    let path = root.resolve_pin(review)?;
+    let pinned = root.pinned(review)?;
+    let path = &pinned.path;
     let relative = pyfs::relative_to(path.as_bytes(), root.path.as_bytes())
         .map_err(|message| Failure::Crash(format!("ValueError: {message}")))?;
     let relative_text = text_of(&relative)?;
@@ -1590,7 +1627,7 @@ pub fn source_item(root: &Root, link: &Value, target: &Value) -> R<(Value, Value
         false
     };
     require(exact, "claim link is not an exact source item")?;
-    let record = root.recent_json(&parent_of(&path).join(b"attempt.json"))?;
+    let record = root.json(&parent_of(path).join(b"attempt.json"))?;
     let identity = (item(&record, "run_id")?, item(&record, "attempt_id")?);
     require(
         eq(identity.0, &s(parts[2])) && eq(identity.1, &s(parts[4])),
@@ -1600,7 +1637,7 @@ pub fn source_item(root: &Root, link: &Value, target: &Value) -> R<(Value, Value
         eq(item(item(&record, "cell")?, "target")?, target),
         "claim source belongs to another target",
     )?;
-    let manifest = root.recent_json(
+    let manifest = root.json(
         &root
             .path
             .join(b"bench/runs")
@@ -1621,7 +1658,7 @@ pub fn source_item(root: &Root, link: &Value, target: &Value) -> R<(Value, Value
         *item_text == spelled,
         "claim source item id is not canonical",
     )?;
-    let document = root.recent_json(&path)?;
+    let document = pinned.json()?;
     let items = item(&document, "items")?;
     let count = length(items)?;
     let below = negative
@@ -1711,8 +1748,7 @@ pub(crate) fn confirmed_serious(root: &Root, decision: &Value) -> R<bool> {
         if !independent(check, true)? {
             continue;
         }
-        let source = root.resolve_pin(item(check, "source")?)?;
-        let Ok(before) = read_json(&source) else {
+        let Ok(before) = root.pinned(item(check, "source")?)?.json() else {
             continue;
         };
         if before.as_object().is_none()
@@ -1950,7 +1986,7 @@ pub fn validate_documents(
                     item(decision, "id")?.py_str()
                 ),
             )?;
-            let receipt = pyvalue::read_text(&root.resolve_pin(item(decision, "receipt")?)?)?;
+            let receipt = root.pinned_text(item(decision, "receipt")?)?;
             require(
                 pyvalue::contains(&Value::Str(receipt), item(decision, "receipt_scope")?)?,
                 format!(
@@ -2139,7 +2175,7 @@ pub fn validate_documents(
             continue;
         }
         if pyvalue::one_of(item(decision, "outcome")?, &["eligible", "admitted"]) {
-            let settlement = read_json(&root.resolve_pin(item(decision, "settlement")?)?)?;
+            let settlement = root.pinned_json(item(decision, "settlement")?)?;
             let id = item(decision, "id")?;
             let adds_problem =
                 pyvalue::one_of(item(&settlement, "outcome")?, &["problem", "admitted"]);
@@ -2235,7 +2271,7 @@ pub fn validate_documents(
             if is(get(decision, "settled_by")?, "agents")
                 && is(item(decision, "outcome")?, "eligible")
             {
-                let settlement = read_json(&root.resolve_pin(item(decision, "settlement")?)?)?;
+                let settlement = root.pinned_json(item(decision, "settlement")?)?;
                 require(
                     if is(item(&settlement, "outcome")?, "problem") {
                         eq(family_id, item(decision, "subject")?)
@@ -2406,7 +2442,7 @@ pub fn validate_documents(
         )?;
         seen.push(key.clone());
         let scope = item(ruling, "receipt_scope")?;
-        let receipt = pyvalue::read_text(&root.resolve_pin(item(ruling, "receipt")?)?)?;
+        let receipt = root.pinned_text(item(ruling, "receipt")?)?;
         require(
             pyvalue::contains(&Value::Str(receipt), scope)?,
             format!("{ruling_id}: ruling scope is not in saved receipt"),
@@ -2584,7 +2620,7 @@ pub fn grading_inputs(
     sort_by_id(&mut credits)?;
     let mut review_inputs = Vec::new();
     for attempt in &attempts {
-        let record = read_json(&root.resolve_pin(item(attempt, "record")?)?)?;
+        let record = root.pinned_json(item(attempt, "record")?)?;
         review_inputs.push(obj(vec![
             ("id", item(attempt, "id")?.clone()),
             ("review", item(attempt, "review")?.clone()),
@@ -2731,9 +2767,10 @@ pub fn batch_state(
             item(saved[0], "input_fingerprint")?,
             &Value::Str(fingerprint.clone()),
         )
-        && documents.remedy_policy_unchanged(&read_json(
-            &root.resolve_pin(item(item(saved[0], "assessor")?, "receipt")?)?,
-        )?)?
+        && documents.remedy_policy_unchanged(
+            root.pinned_json(item(item(saved[0], "assessor")?, "receipt")?)?
+                .as_ref(),
+        )?
         && !names_decided_candidate(saved[0], documents.get("candidate"))?
     {
         "current"
@@ -2745,7 +2782,7 @@ pub fn batch_state(
 
 /// The verdict contract a validation policy names, current-verdicts/v1 when it names none.
 fn policy_contract(root: &Root, documents: &Documents) -> R<Value> {
-    let policy = read_json(&root.resolve_pin(documents.get("policy"))?)?;
+    let policy = root.pinned_json(documents.get("policy"))?;
     Ok(get_or(&policy, "verdicts", &s(grading_validation::CONTRACT))?.clone())
 }
 
@@ -2822,7 +2859,7 @@ fn validate_grades(
             ),
         )?;
         let assessor = item(batch, "assessor")?;
-        let receipt = read_json(&root.resolve_pin(item(assessor, "receipt")?)?)?;
+        let receipt = root.pinned_json(item(assessor, "receipt")?)?;
         let saved = [
             item(&receipt, "input_fingerprint")?,
             item(&receipt, "verdicts_sha256")?,
@@ -2851,7 +2888,7 @@ fn validate_grades(
                 is(item(remedy_policy, "role")?, "first"),
                 "a second assessment cannot supply a first grade",
             )?;
-            let rules = read_json(&root.resolve_pin(item(remedy_policy, "source")?)?)?;
+            let rules = root.pinned_json(item(remedy_policy, "source")?)?;
             require(
                 is(get(&rules, "contract")?, "remedy-assessment/v1"),
                 "unsupported remedy policy",
@@ -3127,7 +3164,7 @@ fn validate_review_v1(
         }
     }
     if assessed || missed {
-        let normalized = read_json(&root.resolve_pin(review_pin)?)?;
+        let normalized = root.pinned_json(review_pin)?;
         let mut anchored = Dict::default();
         for claim in claims.values() {
             let identifier = item(item(claim, "anchor")?, "item_id")?;
@@ -3376,7 +3413,7 @@ fn validate_inventory(
             indexed == recorded,
             "remedy inventory does not cover every distinct recommendation",
         )?;
-        let normalized = read_json(&root.resolve_pin(review_pin)?)?;
+        let normalized = root.pinned_json(review_pin)?;
         let mut proposed = Vec::new();
         for (at, entry) in each(item(&normalized, "items")?)?.iter().enumerate() {
             if get(entry, "proposed_fix")?.truthy() {
@@ -3672,7 +3709,7 @@ fn validate_review_v2(
             }
         }
     }
-    let normalized = read_json(&root.resolve_pin(pin)?)?;
+    let normalized = root.pinned_json(pin)?;
     let count = length(item(&normalized, "items")?)?;
     let mut quiet: Vec<Value> = Vec::new();
     for entry in each(item(review, "not_findings")?)?.iter() {
@@ -4376,6 +4413,132 @@ pub fn write_out(out: &[u8], text: &str) -> R<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn repository(name: &str, files: &[(&str, &str)]) -> Root {
+        let directory = crate::test_scratch(name).join(std::process::id().to_string());
+        let _ = std::fs::remove_dir_all(&directory);
+        for (name, text) in files {
+            let path = directory.join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        }
+        Root::new(directory.as_os_str().as_encoded_bytes()).unwrap()
+    }
+
+    fn pin(name: &str, text: &str) -> Value {
+        let sha256 = sha256::hex_digest(text.as_bytes());
+        obj(vec![("path", s(name)), ("sha256", s(&sha256))])
+    }
+
+    #[test]
+    fn a_receipt_that_changed_after_a_check_is_refused_at_the_next() {
+        let root = repository("current-receipt", &[("receipt", "scope")]);
+        let approved = pin("receipt", "scope");
+        assert_eq!(root.pinned_text(&approved), Ok("scope".into()));
+        assert_eq!(verify_pins(&root, &approved), Ok(()));
+
+        std::fs::write(root.path.join(b"receipt").to_path_buf(), "other").unwrap();
+        let changed = Failure::Inconsistent(b"source hash changed: receipt".to_vec());
+        assert_eq!(root.pinned_text(&approved), Err(changed.clone()));
+        assert_eq!(verify_pins(&root, &approved), Err(changed));
+        std::fs::remove_dir_all(root.path.to_path_buf()).unwrap();
+    }
+
+    #[test]
+    fn a_pins_reader_gets_only_the_bytes_whose_hash_was_checked() {
+        let root = repository("current-replaced", &[("file", "[1]")]);
+        let (file, next) = (root.path.join(b"file"), root.path.join(b"next"));
+        let (file, next) = (file.to_path_buf(), next.to_path_buf());
+        let replace = |text: &str| {
+            std::fs::write(&next, text).unwrap();
+            std::fs::rename(&next, &file).unwrap();
+        };
+        let wanted = pin("file", "[1]");
+        let finished = std::sync::atomic::AtomicBool::new(false);
+        let mut read = Vec::new();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                while !finished.load(std::sync::atomic::Ordering::Relaxed) {
+                    replace("[2]");
+                    replace("[1]");
+                }
+            });
+            for _ in 0..5000 {
+                read.extend(root.pinned_json(&wanted).map(|value| value.py_str()));
+                read.extend(root.pinned_text(&wanted));
+            }
+            finished.store(true, std::sync::atomic::Ordering::Relaxed);
+        });
+        assert!(read.iter().any(|text| text == "[1]"));
+        assert!(read.iter().all(|text| text == "[1]"));
+        std::fs::remove_dir_all(root.path.to_path_buf()).unwrap();
+    }
+
+    #[test]
+    fn a_changed_inspection_is_not_passed_over_for_another() {
+        let inspection = r#"{"decision_type": "band", "target": "t",
+            "filing": {"subject": "one", "revision": "head", "boundary": "b"},
+            "answers": [{"by": "recommender", "model": "reader", "family": "A", "blind": false},
+                {"by": "inspector", "model": "other", "family": "B", "blind": true, "outcome": "serious"}]}"#;
+        let files = [
+            ("first", "not JSON"),
+            ("changed", "[2]"),
+            ("second", inspection),
+        ];
+        let root = repository("current-inspections", &files);
+        let confirmed = |first: Value| {
+            let check = |source: Value| {
+                obj(vec![
+                    ("checker", s("other")),
+                    ("independent_of", s("reader")),
+                    ("result", s("confirmed")),
+                    ("source", source),
+                ])
+            };
+            let checks = vec![check(first), check(pin("second", inspection))];
+            let decision = obj(vec![
+                ("target", s("t")),
+                ("subject", s("one")),
+                ("revision", s("head")),
+                ("boundary", s("b")),
+                ("independent_checks", Value::Array(checks)),
+            ]);
+            confirmed_serious(&root, &decision)
+        };
+        assert_eq!(confirmed(pin("first", "not JSON")), Ok(true));
+        assert_eq!(
+            confirmed(pin("changed", "[1]")),
+            Err(Failure::Inconsistent(
+                b"source hash changed: changed".to_vec()
+            ))
+        );
+        std::fs::remove_dir_all(root.path.to_path_buf()).unwrap();
+    }
+
+    #[test]
+    fn an_attempts_pin_describes_the_file_its_path_leads_to_now() {
+        let record = r#"{"run_id": "run-1", "attempt_id": "a", "disposition": "timeout",
+            "normalized": {"path": null}, "native_payload": null, "usage": {"requests": "usage.json"}}"#;
+        let retargeted = record.replace("timeout", "client error");
+        let files = [("one.json", record), ("two.json", &retargeted)];
+        let root = repository("current-attempt", &files);
+        let path = root.path.join(b"attempt.json");
+        let lead_to = |name: &str| {
+            let _ = std::fs::remove_file(path.to_path_buf());
+            std::os::unix::fs::symlink(name, path.to_path_buf()).unwrap();
+        };
+        lead_to("one.json");
+        let read = root.json(&path).unwrap();
+        let pinned = || {
+            let facts = attempt_facts(&root, &path, &read, None)?;
+            Ok(facts.get("record").cloned().unwrap())
+        };
+        lead_to("two.json");
+        assert!(eq(&pinned().unwrap(), &pin("two.json", &retargeted)));
+        lead_to("missing.json");
+        assert!(matches!(pinned(), Err(Failure::Input(_))));
+        std::fs::remove_dir_all(root.path.to_path_buf()).unwrap();
+    }
 
     #[test]
     fn only_a_decision_on_a_named_candidate_invalidates_a_grade() {
