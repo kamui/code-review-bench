@@ -66,7 +66,7 @@ pub fn plan(root: &Root) -> R<Value> {
             continue;
         }
         let cell = lookup(&cells, item(&attempt, "cell")?)?;
-        let document = current_grading::read_json(&root.resolve_pin(review)?)?;
+        let document = root.pinned_json(review)?;
         reviews.push(object(vec![
             ("target", item(cell, "target")?.clone()),
             ("run", item(cell, "run")?.clone()),

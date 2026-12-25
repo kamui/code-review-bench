@@ -517,7 +517,7 @@ impl Root {
     }
 
     /// `resolve_pin(pin).read_bytes()`: the bytes whose hash was checked.
-    fn pinned_bytes(&self, pin: &Value) -> R<Arc<Vec<u8>>> {
+    pub(crate) fn pinned_bytes(&self, pin: &Value) -> R<Arc<Vec<u8>>> {
         let path = self.local_value(item(pin, "path")?)?;
         let read = self.files.bytes(&path);
         let (sha256, bytes) = read.map_err(|raised| unhashed(&path, raised))?;

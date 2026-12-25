@@ -1008,7 +1008,7 @@ pub fn prepare(
     let remedy_path = root.local(&options.current)?.join(b"remedy-policy.json");
     if remedy_path.to_path_buf().exists() {
         let remedy_source = current::read_json(&remedy_path)?;
-        let remedies = current::read_json(&root.resolve_pin(&remedy_source)?)?;
+        let remedies = root.pinned_json(&remedy_source)?;
         if !pyobject::eq(pyvalue::get(&remedies, "contract")?, &text(REMEDY_CONTRACT)) || !v3 {
             return inconsistent(
                 "remedy policy requires remedy-assessment/v1 and verdict contract v3",
@@ -1049,13 +1049,13 @@ pub fn prepare(
                 ));
             }
         };
-        let path = root.resolve_pin(pin).map_err(|failure| match failure {
+        let bytes = root.pinned_bytes(pin).map_err(|failure| match failure {
             Failure::Crash(line) if line.starts_with("KeyError: ") => {
                 missing(line["KeyError: ".len()..].trim_matches('\''))
             }
             other => other,
         })?;
-        read_file(&path)
+        Ok(bytes.to_vec())
     };
     let mut rubric = pinned_text("rubric")?;
     let template_raw = pinned_text("grader")?;
@@ -1066,7 +1066,7 @@ pub fn prepare(
             .map_or(0, |at| at + 1);
         rubric.truncate(end);
         rubric.extend_from_slice(b"\n\n");
-        rubric.extend(read_file(&root.resolve_pin(rules)?)?);
+        rubric.extend_from_slice(&root.pinned_bytes(rules)?);
     }
     let template = pytext::decode_utf8(&template_raw)
         .map_err(|message| Failure::Crash(format!("UnicodeDecodeError: {message}")))?;
@@ -1103,7 +1103,7 @@ pub fn prepare(
         .into_iter()
         .find_map(|(found, task)| found.then_some(task))
         .ok_or_else(|| Failure::Crash("StopIteration".into()))?;
-    let packet_raw = read_file(&root.resolve_pin(pyvalue::item(&task, "packet")?)?)?;
+    let packet_raw = root.pinned_bytes(pyvalue::item(&task, "packet")?)?;
     let manifest = current::read_json(
         &root
             .path
