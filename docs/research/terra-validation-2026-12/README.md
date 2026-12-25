@@ -356,21 +356,21 @@ Times are seconds. The setups took 11.77, 11.87, 12.68, 11.81, 40.00, 11.65, 24.
 | Map | 15.7 → 12.8 s | 21.2 → 15.4 s | Before: the December 12 log bounds, plus the modeled 5.5 s for the larger registry. After: for every batch, the slowest batch median above |
 | Empty map | 14.6 → 7.3 s | 20.1 → 12.7 s | The same |
 | Setup | 7.0 → 7.6 s | 14.2 → 12.3 s | Before: the December 23 calibration. After: median setup of the queues above, rounded up. The before build's Terra median on this host was 16.14 s, and 16.38 s on December 25 |
-| Each preflight group, preparation and dispatch gate | 0.8 s less | 1.3 s less | Faster loading of the current record, scaled as below |
+| Each preflight group, preparation and dispatch gate | 0.8 s less | 1.2 s less | Faster loading of the current record, scaled as below |
 
 `grade preflight-inputs` on one batch is the part of those steps that loads the record. Its median over five alternating trials fell from 4.72 to 2.83 s on Terra and from 7.42 to 4.54 s on the larger checkout. The older step times came from faster runs, where the same setup took 7.02 s instead of 16.38 s. The replay therefore credits only 7.02 ÷ 16.38 of each saving. It takes the map and setup times as measured on this slower host, so its setup is no faster than the December 23 one. The scaled preparation of 2.1 s and dispatch of 2.6 s are below this host's medians for graded batches, which run from 3.12 to 30.90 s and from 3.27 to 6.50 s. Session times, their order and `dispatchExit` are unchanged.
 
 | Replay | Four-worker wall time | Session seconds / wall time |
 | --- | ---: | ---: |
 | Terra control selection | 529.4 → 494.3 s | 2.767× → 2.96× |
-| Larger selection | 601.5 → 528.3 s | 2.436× → 2.77× |
+| Larger selection | 601.5 → 528.7 s | 2.436× → 2.77× |
 | Terra, changing only the map times | 498.2 s | 2.94× |
 | Terra, every map at 19.9 s and every empty map at 13.4 s | 552.8 s | 2.65× |
 | Terra, preparation at 9.3 s and dispatch gate at 4.0 s | 508.9 s | 2.88× |
 | Terra, both of the changes above | 563.8 s | 2.60× |
-| Larger, preparation at 10.1 s and dispatch gate at 5.3 s | 539.2 s | 2.72× |
+| Larger, preparation at 10.1 s and dispatch gate at 5.3 s | 539.5 s | 2.72× |
 
-The fourth row uses the slowest single map for every batch. The fifth and last rows use this host's middle preparation and dispatch times for graded batches with no scaling, and charge that preparation time to the empty batches too. **Every row is above 2.5×.** The lowest is 2.60×, with every map as slow as the slowest one and no scaling. Both selections stay below the earlier 3× target.
+The fourth row uses the slowest single map for every batch. The fifth and last rows use this host's middle preparation and dispatch times for graded batches with no scaling, and charge that preparation time to the empty batches too. **Every row is above 2.5×.** The lowest is 2.60×, with every map as slow as the slowest one and no scaling. Both selections stay below the earlier 3× target. Repeating the same replay moved the Terra result by up to 8 s and the larger one by up to 13 s, or 0.07×, depending on other load on the host.
 
 #### The whole queue on this host
 
