@@ -237,7 +237,6 @@ impl Pipeline {
         put(&mut self.state, "stage", s("ratified"))?;
         self.checkpoint()
     }
-    /// Files the owner's answers saved since ratification.
     pub(super) fn file_late_answers(&mut self) -> R<()> {
         self.recover_filing()?;
         let pending = list(&self.state, "pending")?
@@ -245,12 +244,10 @@ impl Pipeline {
             .map(Value::py_str)
             .collect::<BTreeSet<_>>();
         let round = self.round()?;
-        let mut answered = false;
-        for name in &pending {
-            let after = round.join(format!("rulings/{name}.after.json"));
-            answered |= after.exists() && decides(&read_json(&after)?)?;
-        }
-        if !answered {
+        if !pending
+            .iter()
+            .any(|name| round.join(format!("rulings/{name}.after.json")).exists())
+        {
             return Ok(());
         }
         let receipt = read_json(&round.join("ratification.json"))?;
@@ -261,8 +258,39 @@ impl Pipeline {
         )
         .map_err(|error| error.describe())?;
         let manifest = read_json(&checked(Path::new("."), field(&receipt, "digest")?)?)?;
-        self.file_ratified(&manifest, &pending)?;
-        self.checkpoint()
+        for name in &pending {
+            if self.fileable(name)? {
+                self.file_ratified(&manifest, &pending)?;
+                return self.checkpoint();
+            }
+        }
+        Ok(())
+    }
+    pub(super) fn fileable(&self, name: &str) -> R<bool> {
+        let rulings = self.round()?.join("rulings");
+        let after = rulings.join(format!("{name}.after.json"));
+        if !after.exists() {
+            return Ok(false);
+        }
+        let after = read_json(&after)?;
+        match text(&after, "outcome")? {
+            "cannot-tell" | "relied-on" | "not-applicable" | "unknown" => Ok(false),
+            "duplicate" if text(&after, "settled_by")? == "owner" => {
+                let before = read_json(&rulings.join(format!("{name}.before.json")))?;
+                let target = text(&before, "target")?;
+                let known = text(&after, "same_fault_as")?;
+                let references = read_json(&Path::new(CURRENT).join("references.json"))?;
+                for task in list(&references, "targets")? {
+                    if text(task, "target")? == target {
+                        return Ok(list(task, "families")?
+                            .iter()
+                            .any(|family| text(family, "id") == Ok(known)));
+                    }
+                }
+                Ok(false)
+            }
+            _ => Ok(true),
+        }
     }
     fn file_ratified(&mut self, manifest: &Value, names: &BTreeSet<String>) -> R<()> {
         let mut pending = Vec::new();
@@ -272,15 +300,11 @@ impl Pipeline {
                 continue;
             }
             let after = self.round()?.join(format!("rulings/{name}.after.json"));
-            if !after.exists() {
+            if !self.fileable(name)? {
                 pending.push(s(name));
                 continue;
             }
             if !matches!(text(row, "type")?, "candidate" | "pre-existing-admission") {
-                continue;
-            }
-            if !decides(&read_json(&after)?)? {
-                pending.push(s(name));
                 continue;
             }
             let before = read_json(&checked(Path::new("."), field(row, "before")?)?)?;
@@ -295,7 +319,6 @@ impl Pipeline {
         }
         self.check()
     }
-    /// The owner's saved answer as a current decision, once the ratified digest covers its question.
     pub(super) fn answer_filing(&self, path: &Path) -> R<Value> {
         let result = read_json(path)?;
         let receipt = read_json(&self.round()?.join("ratification.json"))?;
@@ -358,7 +381,6 @@ impl Pipeline {
 }
 
 impl Pipeline {
-    /// The packet that admits `subject`, from the authorization or saved with the ruling's case.
     pub(super) fn admission(
         &self,
         ruling: &str,
@@ -483,14 +505,6 @@ impl Pipeline {
             ("candidates.json", candidates),
         ])
     }
-}
-
-/// An owner's cannot-tell or relied-on has no eligibility or admission outcome to file.
-fn decides(after: &Value) -> R<bool> {
-    Ok(!matches!(
-        text(after, "outcome")?,
-        "cannot-tell" | "relied-on"
-    ))
 }
 
 fn answer_pin<'a>(receipt: &'a Value, answer: &Path) -> R<Option<&'a Value>> {

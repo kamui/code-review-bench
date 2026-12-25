@@ -886,6 +886,14 @@ fn owner_answer(pipeline: &Pipeline, name: &str, outcome: &str) -> R<PathBuf> {
     put(&mut answer, "ruling", s(name))?;
     put(&mut answer, "outcome", s(outcome))?;
     put(&mut answer, "before", pin(&before)?)?;
+    let question = read_json(&before)?;
+    if text(&list(&question, "answers")?[0], "outcome")? != outcome {
+        put(
+            &mut answer,
+            "miss",
+            json(r#"{"cause":"slip","note":"The recommender misread the case."}"#),
+        )?;
+    }
     save(&after, &indented(&answer))?;
     Ok(after)
 }

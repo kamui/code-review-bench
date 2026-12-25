@@ -236,6 +236,9 @@ impl Pipeline {
             let Some(after) = self.route(&before, &mut inbox)? else {
                 continue;
             };
+            if self.v4() && !self.fileable(&format!("label-{id}"))? {
+                continue;
+            }
             self.file_band(&after, Some(proposal))?;
         }
         if !inbox.is_empty() {

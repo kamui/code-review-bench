@@ -355,6 +355,13 @@ fn a_label_answered_after_ratification_is_filed() -> R<()> {
         Ok(list(&decisions, "decisions")?[1].clone())
     };
     assert_eq!(text(&label()?, "status")?, "proposed");
+    for outcome in ["not-applicable", "unknown"] {
+        owner_answer(&pipeline, "label-one", outcome)?;
+        resume(&pipeline)?;
+        assert_eq!(text(&label()?, "status")?, "proposed");
+        let state = read_json(&pipeline.dir.join("pipeline-state.json"))?;
+        assert_eq!(list(&state, "pending")?[0].as_str(), Some("label-one"));
+    }
     let after = owner_answer(&pipeline, "label-one", "other-material")?;
     for _ in 0..2 {
         resume(&pipeline)?;
@@ -363,6 +370,45 @@ fn a_label_answered_after_ratification_is_filed() -> R<()> {
         let state = read_json(&pipeline.dir.join("pipeline-state.json"))?;
         assert!(list(&state, "pending")?.is_empty());
     }
+    Ok(())
+}
+
+#[test]
+fn a_late_answer_needs_a_valid_record_and_a_known_duplicate() -> R<()> {
+    if !isolated("answers::a_late_answer_needs_a_valid_record_and_a_known_duplicate")? {
+        return Ok(());
+    }
+    let Round {
+        mut pipeline,
+        blind,
+        ordinary,
+    } = round()?;
+    supply(&blind[1].0)?;
+    pipeline.ratify(&reviewed_digest()?, "yes")?;
+    let ruling = format!("candidate-{ordinary}");
+    let after = owner_answer(&pipeline, &ruling, "duplicate")?;
+    let mut answer = read_json(&after)?;
+    let refused = resume(&pipeline).unwrap_err();
+    assert!(refused.contains("same_fault_as"), "{refused}");
+
+    put(&mut answer, "same_fault_as", s("GT-unknown"))?;
+    save(&after, &indented(&answer))?;
+    resume(&pipeline)?;
+    assert!(decision_on(&ordinary)?.is_none());
+    let state = read_json(&pipeline.dir.join("pipeline-state.json"))?;
+    assert!(
+        list(&state, "pending")?
+            .iter()
+            .any(|name| name.as_str() == Some(&ruling))
+    );
+
+    put(&mut answer, "same_fault_as", s(&blind[1].0))?;
+    save(&after, &indented(&answer))?;
+    resume(&pipeline)?;
+    let decision = decision_on(&ordinary)?.ok_or("not filed")?;
+    assert_eq!(text(&decision, "outcome")?, "eligible");
+    assert!(text(&decision, "reason")?.contains(&format!("duplicate of {}", blind[1].0)));
+    assert_eq!(problems("families")?, [blind[1].0.clone()]);
     Ok(())
 }
 
