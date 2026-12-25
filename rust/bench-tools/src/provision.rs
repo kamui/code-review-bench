@@ -1286,7 +1286,7 @@ fn allocation_lock(cache_root: &Path, kind: nix::fcntl::FlockArg) -> P<Lock> {
 }
 
 /// The space of a private copy that is still being written, as a file its process keeps locked. The kernel drops the
-/// lock with the process, so a killed copy claims nothing.
+/// lock with the process, so the claim of a killed copy no longer counts, although its `cp` may still finish writing.
 struct Claim {
     path: PathBuf,
     _lock: Lock,
@@ -1298,19 +1298,27 @@ impl Drop for Claim {
     }
 }
 
+/// What `found` gives for a claim, or `None` when its copy has ended and removed it. Any other error is not taken for a
+/// finished copy.
+fn present<T>(claim: &Path, found: std::io::Result<T>) -> P<Option<T>> {
+    match found {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        found => found.map(Some).map_err(os_failure(claim)),
+    }
+}
+
 /// The copies still being written in `claims`: their files and the bytes they claim. Files left by killed copies are
 /// removed.
 fn live_claims(claims: &Path) -> P<Vec<(PathBuf, u64)>> {
     let mut live = Vec::new();
     for entry in std::fs::read_dir(claims).map_err(os_failure(claims))? {
         let entry = entry.map_err(os_failure(claims))?;
-        if !entry.file_type().is_ok_and(|kind| kind.is_file()) {
+        let path = entry.path();
+        if !present(&path, entry.file_type())?.is_some_and(|kind| kind.is_file()) {
             continue;
         }
-        let path = entry.path();
-        let file = match std::fs::File::open(&path) {
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-            file => file.map_err(os_failure(&path))?,
+        let Some(file) = present(&path, std::fs::File::open(&path))? else {
+            continue;
         };
         match nix::fcntl::Flock::lock(file, nix::fcntl::FlockArg::LockSharedNonblock) {
             Ok(_) => {
@@ -1347,7 +1355,8 @@ fn claim_space(
     let mut refusal = reserve(copy, needed + others).map_err(failed)?;
     if !refusal.is_empty() && !live.is_empty() {
         for (path, _) in live {
-            if let Ok(file) = std::fs::File::open(&path) {
+            let open = present(&path, std::fs::File::open(&path)).map_err(failed)?;
+            if let Some(file) = open {
                 nix::fcntl::Flock::lock(file, LockShared).map_err(|(_, error)| {
                     vec![format!("cannot lock {}: {error}", path.display())]
                 })?;
@@ -1799,7 +1808,7 @@ mod tests {
         std::fs::write(cache.join("private-copies/killed"), "1000000").unwrap();
         let _shared = allocation_lock(&cache, nix::fcntl::FlockArg::LockShared).unwrap();
         let running = claim_space(&cache, needed, &cache.join("a"), |_, size| {
-            assert_eq!(size, needed, "a killed copy claims nothing");
+            assert_eq!(size, needed, "a leftover claim is not counted");
             Ok(Vec::new())
         })
         .unwrap();
@@ -1840,6 +1849,28 @@ mod tests {
             assert_eq!(second.join().unwrap(), Ok(()));
             assert_eq!(sizes.recv().unwrap(), needed);
         });
+        std::fs::remove_dir_all(cache).unwrap();
+    }
+
+    #[test]
+    fn only_a_missing_claim_counts_as_ended() {
+        let claim = Path::new("claim");
+        let failed = |kind| present(claim, Err::<(), _>(std::io::Error::from(kind)));
+        assert_eq!(failed(std::io::ErrorKind::NotFound), Ok(None));
+        assert!(failed(std::io::ErrorKind::PermissionDenied).is_err());
+    }
+
+    #[test]
+    fn an_unreadable_claim_refuses_the_copy() {
+        use std::os::unix::fs::PermissionsExt;
+        let (cache, source, needed) = copy_scratch();
+        let running = claim_space(&cache, needed, &cache.join("a"), |_, _| Ok(Vec::new())).unwrap();
+        std::fs::set_permissions(&running.path, std::fs::Permissions::from_mode(0o0)).unwrap();
+        if std::fs::File::open(&running.path).is_err() {
+            let copied = private_copy(&cache, &source, &cache.join("b"), |_, _| Ok(Vec::new()));
+            assert!(copied.is_err() && !cache.join("b").exists());
+        }
+        drop(running);
         std::fs::remove_dir_all(cache).unwrap();
     }
 
