@@ -48,8 +48,12 @@ stop_sessions() {
 case $action in
     authorize)
         # The one cap covers every part: a part gets what the others have not spent or reserved.
-        used=$(cat "$private"/roots/*/.local/second-*/queue/status.json 2>/dev/null |
-            jq -s '[.[] | .spentUpperUsd + .reservedUsd] | add // 0')
+        shopt -s nullglob
+        spent=("$private"/roots/*/.local/second-*/queue/status.json)
+        used=0
+        if [ "${#spent[@]}" -gt 0 ]; then
+            used=$(jq -s 'map(.spentUpperUsd + .reservedUsd) | add' "${spent[@]}")
+        fi
         jq --argjson cap "$CAP_USD" --argjson used "$used" \
             '.authorization.approval.capUsd = ((($cap - $used) * 100 | floor) / 100)' \
             "$here/$(basename "$config")" >"$root/$config"
