@@ -7,7 +7,7 @@
 //! starts one new root session, and keeps its raw output, transcripts, usage, session evidence and native skill
 //! artifacts. It never resumes a session, and normalizes the native report with this bench-tools: `runner.json`'s
 //! `normalizer.kind` is `thermo`, `native-review` (Claude) or `codex-skill` (Codex) for a structured report, or, on
-//! Codex, `review-code`, whose `composition.json` the `review-code` arm's parser reads. When
+//! Claude and Codex, `review-code`, whose `composition.json` the `review-code` arm's parser reads. When
 //! `runner.json` sets `cross_model_review_mode` to `off`, the runner writes that setting to CE's local config in the
 //! clone and excludes the file from Git before it records the clone's tree identity.
 //! `runner.json` must record the manifest's execution policy version as `execution_policy` (none for version 1),
@@ -2828,7 +2828,7 @@ mod claude {
                     ],
                 );
                 normalize(prepared, &command, &mut violations)?;
-            } else if kind.as_str() != Some("native-review") {
+            } else if !matches!(kind.as_str(), Some("native-review" | "review-code")) {
                 violations.push(format!(
                     "unknown or missing normalizer kind: {}",
                     kind.py_repr()
@@ -2840,14 +2840,19 @@ mod claude {
                     reports.len()
                 ));
             } else {
+                let (arm, input) = if kind.as_str() == Some("review-code") {
+                    ("review-code", "--composition")
+                } else {
+                    ("claude-skill", "--native-review")
+                };
                 let report = path(&reports[0]);
                 let command = tool_command(
                     prepared,
                     &[
                         "normalize-review",
                         "--arm",
-                        "claude-skill",
-                        "--native-review",
+                        arm,
+                        input,
                         &report,
                         "--clone",
                         &clone_text,

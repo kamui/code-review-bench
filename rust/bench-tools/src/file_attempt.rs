@@ -993,6 +993,17 @@ fn parser(kind: Arm, normalizer: &Value) -> Arm {
     }
 }
 
+/// A review-code report's `run.coverage`. A compact composition leaves it to the finalizer, which writes it to the
+/// `record.json` exported beside the composition.
+fn review_code_coverage(composition: &str) -> Result<Value> {
+    let coverage = at(at(&read_json(composition)?, "run"), "coverage").clone();
+    let record = join(dirname(composition), "record.json");
+    if !matches!(coverage, Value::Null) || !is_file(&record) {
+        return Ok(coverage);
+    }
+    Ok(at(at(&read_json(&record)?, "run"), "coverage").clone())
+}
+
 fn native_file(normalizer: &Value) -> String {
     at(normalizer, "native_file")
         .as_str()
@@ -3492,10 +3503,9 @@ fn file_attempt(arguments: &Arguments) -> Result<(Value, String)> {
         Value::Null
     } else {
         match (&native_path, kind) {
-            (Some(native), _) if parser(kind, &normalizer) == Arm::ReviewCode => Value::Bool(is(
-                at(at(&read_json(native)?, "run"), "coverage"),
-                "complete",
-            )),
+            (Some(native), _) if parser(kind, &normalizer) == Arm::ReviewCode => {
+                Value::Bool(is(&review_code_coverage(native)?, "complete"))
+            }
             (Some(_), Arm::ClaudeSkill | Arm::CodexSkill | Arm::AntigravitySkill)
                 if thermo(&normalizer) =>
             {
