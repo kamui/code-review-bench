@@ -386,11 +386,16 @@ fn a_late_answer_needs_a_valid_record_and_a_known_duplicate() -> R<()> {
     supply(&blind[1].0)?;
     pipeline.ratify(&reviewed_digest()?, "yes")?;
     let ruling = format!("candidate-{ordinary}");
-    let after = owner_answer(&pipeline, &ruling, "duplicate")?;
+    let after = owner_answer(&pipeline, &ruling, "refuted")?;
     let mut answer = read_json(&after)?;
+    put(&mut answer, "miss", Value::Null)?;
+    save(&after, &indented(&answer))?;
     let refused = resume(&pipeline).unwrap_err();
-    assert!(refused.contains("same_fault_as"), "{refused}");
+    assert!(refused.contains("`miss` must name its cause"), "{refused}");
+    assert!(decision_on(&ordinary)?.is_none());
 
+    owner_answer(&pipeline, &ruling, "duplicate")?;
+    let mut answer = read_json(&after)?;
     put(&mut answer, "same_fault_as", s("GT-unknown"))?;
     save(&after, &indented(&answer))?;
     resume(&pipeline)?;
@@ -409,6 +414,36 @@ fn a_late_answer_needs_a_valid_record_and_a_known_duplicate() -> R<()> {
     assert_eq!(text(&decision, "outcome")?, "eligible");
     assert!(text(&decision, "reason")?.contains(&format!("duplicate of {}", blind[1].0)));
     assert_eq!(problems("families")?, [blind[1].0.clone()]);
+    Ok(())
+}
+
+#[test]
+fn a_duplicate_can_name_a_problem_the_same_ratification_admits() -> R<()> {
+    if !isolated("answers::a_duplicate_can_name_a_problem_the_same_ratification_admits")? {
+        return Ok(());
+    }
+    let Round {
+        mut pipeline,
+        blind,
+        ..
+    } = round()?;
+    let (duplicate, problem) = (&blind[0].0, &blind[1].0);
+    assert!(duplicate < problem);
+    supply(problem)?;
+    let after = owner_answer(&pipeline, &format!("candidate-{duplicate}"), "duplicate")?;
+    let mut answer = read_json(&after)?;
+    put(&mut answer, "same_fault_as", s("GT-unknown"))?;
+    save(&after, &indented(&answer))?;
+    let refused = pipeline.ratify(&reviewed_digest()?, "yes").unwrap_err();
+    assert!(refused.contains("no known problem"), "{refused}");
+    assert!(!pipeline.round()?.join("ratification.json").exists());
+
+    put(&mut answer, "same_fault_as", s(problem))?;
+    save(&after, &indented(&answer))?;
+    pipeline.ratify(&reviewed_digest()?, "yes")?;
+    let decision = decision_on(duplicate)?.ok_or("not filed")?;
+    assert_eq!(text(&decision, "outcome")?, "eligible");
+    assert_eq!(problems("families")?, [problem.clone()]);
     Ok(())
 }
 

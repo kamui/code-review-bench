@@ -164,6 +164,7 @@ impl Pipeline {
         };
         let mut settled = Vec::new();
         let mut answers = Vec::new();
+        let mut decided = Vec::new();
         for row in list(&manifest, "entries")? {
             let name = text(row, "name")?;
             let Some(after) = optional(row, "after") else {
@@ -186,7 +187,7 @@ impl Pipeline {
                             &read_json(&Path::new(CURRENT).join("adjudications.json"))?,
                         )?;
                     }
-                    self.check_admission(&before, &after)?;
+                    decided.push((read_json(&before)?, after));
                     answers.push(pin(&decision)?);
                 }
                 continue;
@@ -204,9 +205,10 @@ impl Pipeline {
             let before = checked(Path::new("."), field(row, "before")?)?;
             let decision = checked(Path::new("."), after)?;
             self.tool(&["ruling", "check", &shown(&before), &shown(&decision)])?;
-            self.check_admission(&before, &read_json(&decision)?)?;
+            decided.push((read_json(&before)?, read_json(&decision)?));
             settled.push(after.clone());
         }
+        self.check_filings(&decided)?;
         for reference in list(&manifest, "vetoes")? {
             checked(Path::new("."), reference)?;
         }
@@ -278,28 +280,26 @@ impl Pipeline {
             "duplicate" if text(&after, "settled_by")? == "owner" => {
                 let before = read_json(&rulings.join(format!("{name}.before.json")))?;
                 let target = text(&before, "target")?;
-                let known = text(&after, "same_fault_as")?;
-                let references = read_json(&Path::new(CURRENT).join("references.json"))?;
-                for task in list(&references, "targets")? {
-                    if text(task, "target")? == target {
-                        return Ok(list(task, "families")?
-                            .iter()
-                            .any(|family| text(family, "id") == Ok(known)));
-                    }
-                }
-                Ok(false)
+                known_problem(target, text(&after, "same_fault_as")?)
             }
             _ => Ok(true),
         }
     }
     fn file_ratified(&mut self, manifest: &Value, names: &BTreeSet<String>) -> R<()> {
-        let mut pending = Vec::new();
+        let mut entries = Vec::new();
         for row in list(manifest, "entries")? {
             let name = text(row, "name")?;
+            let after = self.round()?.join(format!("rulings/{name}.after.json"));
+            let duplicate = after.exists() && text(&read_json(&after)?, "outcome")? == "duplicate";
+            entries.push((duplicate, name, after, row));
+        }
+        // A duplicate can name a problem that this same round admits.
+        entries.sort_by_key(|(duplicate, ..)| *duplicate);
+        let mut pending = Vec::new();
+        for (_, name, after, row) in entries {
             if !names.contains(name) || self.veto_path(name)?.exists() {
                 continue;
             }
-            let after = self.round()?.join(format!("rulings/{name}.after.json"));
             if !self.fileable(name)? {
                 pending.push(s(name));
                 continue;
@@ -434,14 +434,32 @@ impl Pipeline {
         }
         Ok((supplied, data))
     }
-    fn check_admission(&self, before: &Path, after: &Value) -> R<()> {
-        if matches!(text(after, "outcome")?, "problem" | "admitted") {
-            let before = read_json(before)?;
-            self.admission(
-                text(&before, "ruling")?,
-                text(field(&before, "filing")?, "subject")?,
-                text(&before, "target")?,
-            )?;
+    fn check_filings(&self, decided: &[(Value, Value)]) -> R<()> {
+        let mut admitted = BTreeSet::new();
+        let mut duplicates = Vec::new();
+        for (before, after) in decided {
+            let name = text(before, "ruling")?;
+            let target = text(before, "target")?;
+            match text(after, "outcome")? {
+                outcome @ ("problem" | "admitted") => {
+                    let subject = text(field(before, "filing")?, "subject")?;
+                    self.admission(name, subject, target)?;
+                    if outcome == "problem" {
+                        admitted.insert((target, subject));
+                    }
+                }
+                "duplicate" if text(after, "settled_by")? == "owner" => {
+                    duplicates.push((name, target, text(after, "same_fault_as")?));
+                }
+                _ => {}
+            }
+        }
+        for (name, target, problem) in duplicates {
+            if !admitted.contains(&(target, problem)) && !known_problem(target, problem)? {
+                return Err(format!(
+                    "{name} is a duplicate of {problem}, which is no known problem of {target}"
+                ));
+            }
         }
         Ok(())
     }
@@ -512,4 +530,16 @@ fn answer_pin<'a>(receipt: &'a Value, answer: &Path) -> R<Option<&'a Value>> {
     Ok(list(receipt, "owner_answers")?
         .iter()
         .find(|pin| text(pin, "path") == Ok(&path)))
+}
+
+fn known_problem(target: &str, id: &str) -> R<bool> {
+    let references = read_json(&Path::new(CURRENT).join("references.json"))?;
+    for task in list(&references, "targets")? {
+        if text(task, "target")? == target {
+            return Ok(list(task, "families")?
+                .iter()
+                .any(|family| text(family, "id") == Ok(id)));
+        }
+    }
+    Ok(false)
 }
