@@ -487,6 +487,10 @@ case "$1 $2" in
 "methodology --out")
  if test -f interrupt && grep -q 'duplicate of' bench/grading/current/adjudications.json; then exit 9; fi
  echo '{"reviews":[],"batches":[{"target":"task","run":"runs/example","state":"'"$(state task)"'"},{"target":"another","run":"runs/other","state":"'"$(state another)"'"}]}' > "$3";;
+"current-grading check")
+ if test "$#" = 2 && test "$(state task) $(state another)" != "current current"; then echo 'grade fingerprint is stale'; exit 1; fi;;
+"grade invalidate")
+ for target in task another; do filed "$target" > "graded-$target"; done;;
 "regrade run")
  for target in task another; do
   if grep -q "\"target\": \"$target\"" "$(dirname "$4")/source.json"; then filed "$target" > "graded-$target"; fi

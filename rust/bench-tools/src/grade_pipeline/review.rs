@@ -286,7 +286,6 @@ impl Pipeline {
         }
     }
     fn file_ratified(&mut self, manifest: &Value, names: &BTreeSet<String>) -> R<()> {
-        let candidates = read_json(&Path::new(CURRENT).join("candidates.json"))?;
         let mut entries = Vec::new();
         let mut pending = Vec::new();
         for row in list(manifest, "entries")? {
@@ -303,30 +302,31 @@ impl Pipeline {
             let before = read_json(&checked(Path::new("."), field(row, "before")?)?)?;
             let subject = text(field(&before, "filing")?, "subject")?.to_owned();
             let after = self.round()?.join(format!("rulings/{name}.after.json"));
-            let filed = list(&candidates, "candidates")?.iter().any(|candidate| {
-                text(candidate, "id") == Ok(&subject) && optional(candidate, "decision").is_some()
-            });
             let duplicate = after.exists() && text(&read_json(&after)?, "outcome")? == "duplicate";
-            entries.push((!filed, duplicate, name, subject, after, row));
+            let interrupted = optional(&self.state, "filing").and_then(Value::as_str) == Some(name);
+            entries.push((!interrupted, duplicate, name, subject, after, row));
         }
-        // An interrupted regrade leaves stale batches that block other targets, and a duplicate can name a
+        // Until an interrupted regrade finishes, its stale batches fail every other check. A duplicate can name a
         // problem that this same round admits.
-        entries.sort_by_key(|(unfiled, duplicate, ..)| (*unfiled, *duplicate));
+        entries.sort_by_key(|(waits, duplicate, ..)| (*waits, *duplicate));
         for (_, _, name, subject, after, row) in entries {
             if !self.fileable(name)? {
                 pending.push(s(name));
                 continue;
             }
+            put(&mut self.state, "filing", s(name))?;
+            self.checkpoint()?;
             self.file_candidate(&subject, &after)?;
             self.queue_for(&format!("file-{name}"), true, Some(text(row, "target")?))?;
         }
-        put(&mut self.state, "pending", Value::Array(pending))?;
         self.bands()?;
         self.queue("ratified", true)?;
         if optional(&self.state, "auditDeferred").is_none() {
             self.audit()?;
         }
-        self.check()
+        self.check()?;
+        put(&mut self.state, "filing", Value::Null)?;
+        put(&mut self.state, "pending", Value::Array(pending))
     }
     pub(super) fn answer_filing(&self, path: &Path) -> R<Value> {
         let result = read_json(path)?;
