@@ -18,6 +18,12 @@ plan=$state/plan.v$version.json
 config=stage1.config.v$version.json
 authorization=$state/authorization.v$version.json
 inventory=$state/recovery-v2/failed-attempts.json
+# week-limit.v1.md raises the weekly limit until the week resets. pass.sh refuses that authorization afterwards.
+quota=null
+if [ "$(date -u +%s)" -lt "$(date -u -d 2026-12-26T09:00:00Z +%s)" ]; then
+    quota=$(jq -n --arg path "$records/week-limit.v1.md" \
+        '{stop: 98, receipt: {text: "you can use down to 1% remaining of this weeks claude usage", path: $path}}')
+fi
 die() { echo "resume.sh: $*" >&2; exit 1; }
 sha() { sha256sum "$1" | cut -d ' ' -f 1; }
 
@@ -60,7 +66,7 @@ cap=$("$here/pass.sh" left r3b "$root/$plan")
 last=$(jq '.[-1]' "$approvals")
 jq --arg plan "$plan" --arg out "$authorization" --arg here "$records" --argjson cap "$cap" --argjson last "$last" \
     --argjson approved "$(jq 'map((.run | split("/") | last) + "/" + .target)' "$approvals")" --arg sha "$(sha "$here/$(jq -r .receipt <<<"$last")")" \
-    --argjson receipts "$(jq '[.[:-1][].receipt]' "$approvals")" --arg state "$state" '
+    --argjson receipts "$(jq '([.[].receipt] | unique) - [.[-1].receipt]' "$approvals")" --arg state "$state" --argjson quota "$quota" '
     .plan = $plan | .cacheRoot = $state + "/cache-private"
     | .authorization.path = $out
     | .authorization.preflight = $state + "/preflight.private.18.json"
@@ -68,8 +74,10 @@ jq --arg plan "$plan" --arg out "$authorization" --arg here "$records" --argjson
     | .authorization.pinned += [$here + "/approval.md", $here + "/cache-root.v2.md", $here + "/replacements.json"]
         + ($receipts | map($here + "/" + .))
     | .authorization.approval = {text: $last.text, receipt: ($here + "/" + $last.receipt), context: $last.context,
-        capUsd: $cap, sha256: $sha}' "$here/stage1.config.v1.json" >"$here/$config"
-cp "$here/$config" "$here"/approval*.md "$here/cache-root.v2.md" "$approvals" "$root/$records/"
+        capUsd: $cap, sha256: $sha}
+    | if $quota then .authorization.quotaStopPercent = $quota.stop | .authorization.quotaReceipt = $quota.receipt
+        | .authorization.pinned += [$quota.receipt.path] else . end' "$here/stage1.config.v1.json" >"$here/$config"
+cp "$here/$config" "$here"/approval*.md "$here"/week-limit.v1.md "$here/cache-root.v2.md" "$approvals" "$root/$records/"
 "$here/enter.sh" "$root" "$private/stage/r3b" "$tool" evaluator-audit second-pass authorize --config "$records/$config"
 
 for name in "${approved[@]}"; do
