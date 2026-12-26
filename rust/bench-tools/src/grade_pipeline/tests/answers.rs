@@ -439,6 +439,120 @@ fn a_late_answer_needs_a_valid_record_and_a_known_duplicate() -> R<()> {
 }
 
 #[test]
+fn a_changed_receipt_files_no_late_answer() -> R<()> {
+    if !isolated("answers::a_changed_receipt_files_no_late_answer")? {
+        return Ok(());
+    }
+    let Round {
+        mut pipeline,
+        blind,
+        ordinary,
+    } = round()?;
+    supply(&blind[1].0)?;
+    let ruling = format!("candidate-{ordinary}");
+    let after = owner_answer(&pipeline, &ruling, "cannot-tell")?;
+    pipeline.ratify(&reviewed_digest()?, "yes")?;
+    let path = Path::new("docs/research/fixture/ratification.json");
+    let mut receipt = read_json(path)?;
+    rows(&mut receipt, "owner_answers")?
+        .retain(|answer| text(answer, "path") != Ok(shown(&after).as_str()));
+    save(path, &indented(&receipt))?;
+    owner_answer(&pipeline, &ruling, "refuted")?;
+    let refused = resume(&pipeline).unwrap_err();
+    assert!(refused.contains("round.json pins"), "{refused}");
+    assert!(decision_on(&ordinary)?.is_none());
+    Ok(())
+}
+
+#[test]
+fn an_answer_does_not_decide_a_changed_candidate() -> R<()> {
+    if !isolated("answers::an_answer_does_not_decide_a_changed_candidate")? {
+        return Ok(());
+    }
+    let Round {
+        mut pipeline,
+        blind,
+        ordinary,
+    } = round()?;
+    supply(&blind[1].0)?;
+    pipeline.ratify(&reviewed_digest()?, "yes")?;
+    owner_answer(&pipeline, &format!("candidate-{ordinary}"), "refuted")?;
+    let path = Path::new(CURRENT).join("candidates.json");
+    let asked = read_json(&path)?;
+    for (key, value) in [
+        ("revision", "later"),
+        ("target", "another"),
+        ("kind", "pre-existing-problem"),
+    ] {
+        let mut changed = asked.clone();
+        let candidate = rows(&mut changed, "candidates")?
+            .iter_mut()
+            .find(|row| text(row, "id") == Ok(&ordinary))
+            .unwrap();
+        put(candidate, key, s(value))?;
+        save(&path, &indented(&changed))?;
+        let refused = resume(&pipeline).unwrap_err();
+        assert!(refused.contains("changed since its question"), "{refused}");
+        assert!(decision_on(&ordinary)?.is_none());
+    }
+    save(&path, &indented(&asked))?;
+    resume(&pipeline)?;
+    assert!(decision_on(&ordinary)?.is_some());
+    Ok(())
+}
+
+#[test]
+fn a_duplicate_waits_for_its_problem_to_be_approved() -> R<()> {
+    if !isolated("answers::a_duplicate_waits_for_its_problem_to_be_approved")? {
+        return Ok(());
+    }
+    let Round {
+        mut pipeline,
+        blind,
+        ordinary,
+    } = round()?;
+    supply(&blind[1].0)?;
+    let family = |state: &str| -> R<()> {
+        let path = Path::new(CURRENT).join("references.json");
+        let mut references = read_json(&path)?;
+        let families = rows(&mut rows(&mut references, "targets")?[0], "families")?;
+        families.retain(|row| text(row, "id") != Ok("GT-open"));
+        families.push(obj([
+            ("id", s("GT-open")),
+            ("eligibility", obj([("state", s(state))])),
+        ]));
+        save(&path, &indented(&references))
+    };
+    let duplicate = |subject: &str| -> R<()> {
+        let after = owner_answer(&pipeline, &format!("candidate-{subject}"), "duplicate")?;
+        let mut answer = read_json(&after)?;
+        put(&mut answer, "same_fault_as", s("GT-open"))?;
+        save(&after, &indented(&answer))
+    };
+    family("pending")?;
+    duplicate(&blind[0].0)?;
+    duplicate(&ordinary)?;
+    let late = pipeline
+        .round()?
+        .join(format!("rulings/candidate-{ordinary}.after.json"));
+    let answer = read(&late)?;
+    io(fs::remove_file(&late))?;
+    let refused = pipeline.ratify(&reviewed_digest()?, "yes").unwrap_err();
+    assert!(refused.contains("no approved problem"), "{refused}");
+    assert!(!pipeline.round()?.join("ratification.json").exists());
+
+    owner_answer(&pipeline, &format!("candidate-{}", blind[0].0), "refuted")?;
+    pipeline.ratify(&reviewed_digest()?, "yes")?;
+    save(&late, &answer)?;
+    resume(&pipeline)?;
+    assert!(decision_on(&ordinary)?.is_none());
+    family("approved")?;
+    resume(&pipeline)?;
+    assert!(decision_on(&ordinary)?.is_some());
+    Ok(())
+}
+
+#[test]
 fn a_duplicate_can_name_a_problem_the_same_ratification_admits() -> R<()> {
     if !isolated("answers::a_duplicate_can_name_a_problem_the_same_ratification_admits")? {
         return Ok(());
@@ -456,7 +570,7 @@ fn a_duplicate_can_name_a_problem_the_same_ratification_admits() -> R<()> {
     put(&mut answer, "same_fault_as", s("GT-unknown"))?;
     save(&after, &indented(&answer))?;
     let refused = pipeline.ratify(&reviewed_digest()?, "yes").unwrap_err();
-    assert!(refused.contains("no known problem"), "{refused}");
+    assert!(refused.contains("no approved problem"), "{refused}");
     assert!(!pipeline.round()?.join("ratification.json").exists());
 
     put(&mut answer, "same_fault_as", s(problem))?;

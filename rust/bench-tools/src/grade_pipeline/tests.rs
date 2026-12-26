@@ -386,6 +386,14 @@ fn isolated(test: &str) -> R<bool> {
 }
 
 fn provisional_round(target: &str, subject: &str) -> R<(Pipeline, String, String)> {
+    provisional_round_at(target, subject, &s("revision"))
+}
+
+fn provisional_round_at(
+    target: &str,
+    subject: &str,
+    revision: &Value,
+) -> R<(Pipeline, String, String)> {
     let mut auth = fixture()?;
     put(&mut auth, "targets", Value::Array(vec![s(target)]))?;
     let root = Path::new("docs/research/fixture");
@@ -432,7 +440,10 @@ fn provisional_round(target: &str, subject: &str) -> R<(Pipeline, String, String
             ("round_opening", pin(&opening)?),
             ("decision_type", s("candidate")),
             ("target", s(target)),
-            ("filing", obj([("subject", s(subject))])),
+            (
+                "filing",
+                obj([("subject", s(subject)), ("revision", revision.clone())]),
+            ),
             (
                 "answers",
                 Value::Array(vec![obj([

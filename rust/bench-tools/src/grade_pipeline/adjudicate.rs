@@ -465,6 +465,20 @@ impl Pipeline {
             }
             return Err("candidate already decided".into());
         }
+        if self.v4() {
+            let before = read_json(&checked(Path::new("."), field(&result, "before")?)?)?;
+            let asked = if text(&before, "decision_type")? == "candidate" {
+                "eligibility"
+            } else {
+                "pre-existing-admission"
+            };
+            if asked != dimension
+                || text(row, "target")? != text(&before, "target")?
+                || !field(row, "revision")?.py_eq(field(field(&before, "filing")?, "revision")?)
+            {
+                return Err(format!("candidate {subject} changed since its question"));
+            }
+        }
         let mut decision = if owner && after == self.veto_path(text(&result, "ruling")?)? {
             self.owner_filing(after)?
         } else if owner {

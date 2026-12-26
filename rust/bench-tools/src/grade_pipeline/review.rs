@@ -158,7 +158,7 @@ impl Pipeline {
         }
         let receipt_path = self.round()?.join("ratification.json");
         let saved = if receipt_path.exists() {
-            Some(read_json(&receipt_path)?)
+            Some(self.saved_receipt()?)
         } else {
             None
         };
@@ -239,6 +239,19 @@ impl Pipeline {
         put(&mut self.state, "stage", s("ratified"))?;
         self.checkpoint()
     }
+    fn saved_receipt(&self) -> R<Value> {
+        let round = self.round()?;
+        let path = round.join("ratification.json");
+        let sheet = read_json(&round.join("rulings/round.json"))?;
+        let unchanged = match optional(&sheet, "ratification") {
+            Some(saved) => saved.py_eq(&pin(&path)?),
+            None => text(&self.state, "stage")? != "ratified",
+        };
+        if !unchanged {
+            return Err("ratification.json differs from the receipt that round.json pins".into());
+        }
+        read_json(&path)
+    }
     pub(super) fn file_late_answers(&mut self) -> R<()> {
         self.recover_filing()?;
         let pending = list(&self.state, "pending")?
@@ -252,7 +265,7 @@ impl Pipeline {
         {
             return Ok(());
         }
-        let receipt = read_json(&round.join("ratification.json"))?;
+        let receipt = self.saved_receipt()?;
         live::check_receipt(
             &crate::ruling::Repo::new(b"."),
             field(&self.auth, "opening")?,
@@ -466,7 +479,7 @@ impl Pipeline {
         for (name, target, problem) in duplicates {
             if !admitted.contains(&(target, problem)) && !known_problem(target, problem)? {
                 return Err(format!(
-                    "{name} is a duplicate of {problem}, which is no known problem of {target}"
+                    "{name} is a duplicate of {problem}, which is no approved problem of {target}"
                 ));
             }
         }
@@ -545,9 +558,11 @@ fn known_problem(target: &str, id: &str) -> R<bool> {
     let references = read_json(&Path::new(CURRENT).join("references.json"))?;
     for task in list(&references, "targets")? {
         if text(task, "target")? == target {
-            return Ok(list(task, "families")?
-                .iter()
-                .any(|family| text(family, "id") == Ok(id)));
+            return Ok(list(task, "families")?.iter().any(|family| {
+                text(family, "id") == Ok(id)
+                    && field(family, "eligibility")
+                        .is_ok_and(|eligibility| text(eligibility, "state") == Ok("approved"))
+            }));
         }
     }
     Ok(false)
