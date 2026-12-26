@@ -2031,6 +2031,83 @@ fn a_codex_review_code_report_normalizes_as_the_review_code_arm_does() {
     assert_eq!(text(field(&items[0], "native_action")), "must-fix");
 }
 
+/// A compact review-code report from a Claude skill arm: `tests/fixtures/review-code/second-readers/` holds what
+/// skill tree `c2ae59fa` exports for a review whose second readers added cases to a finding. The normalized findings
+/// carry the published text, and completeness comes from the finalized record.
+#[test]
+fn a_claude_review_code_report_keeps_its_second_reader_cases_and_completeness() {
+    let f = Fixture::new("claude-review-code");
+    write(
+        &f.root().join("bench/arms/arm-claude.json"),
+        r#"{"id": "arm-claude", "kind": "claude-skill", "model": "m-1", "effort": "high"}"#,
+    );
+    write(
+        &f.run_dir.join("inputs/runner.json"),
+        r#"{"normalizer": {"kind": "review-code", "native_file": "composition.json"}}"#,
+    );
+    let composition = include_str!("fixtures/review-code/second-readers/composition.json");
+    let finalized = include_str!("fixtures/review-code/second-readers/record.json");
+    let incomplete = finalized.replace(r#""coverage": "complete""#, r#""coverage": "incomplete""#);
+    assert_ne!(incomplete, finalized);
+    for (exported, complete) in [
+        (Some(finalized), "True"),
+        (Some(incomplete.as_str()), "False"),
+        (None, "False"),
+    ] {
+        let attempt = f.attempt(&f.next_id(), Harness::Claude, Some(0));
+        let reports = attempt.join("clone-work/review-code-artifacts");
+        let mut rows = Vec::new();
+        for (name, data) in [
+            ("composition.json", Some(composition)),
+            ("record.json", exported),
+        ] {
+            let Some(data) = data else { continue };
+            write(&reports.join(name), data);
+            rows.push(format!(
+                r#"{{"path": "{name}", "bytes": {}, "sha256": "{}"}}"#,
+                data.len(),
+                sha(data.as_bytes())
+            ));
+        }
+        write(
+            &attempt.join("native-artifacts.json"),
+            format!(
+                r#"{{"root": {}, "files": [{}]}}"#,
+                quoted(&reports.to_string_lossy()),
+                rows.join(", ")
+            ),
+        );
+        let done = f.filer_with(&attempt, Harness::Claude, &["--replay"]);
+        assert_eq!(done.status.code(), Some(0), "{}", report(&done));
+        let record = read(&f.filed_dir(&attempt).join("attempt.json"));
+        assert_eq!(text(field(&record, "arm_reported_complete")), complete);
+
+        let normalized = read(&attempt.join("normalized.json"));
+        let items = field(&normalized, "items").as_array().unwrap();
+        let consequences: Vec<String> = items
+            .iter()
+            .map(|item| text(field(item, "consequence")))
+            .collect();
+        assert_eq!(
+            consequences,
+            [
+                "The index raises IndexError.\nA caller that passes None gets a TypeError.\nA caller that passes a set gets a TypeError.",
+                "The name does not say that only the first item comes back.",
+            ]
+        );
+        let published = parse(finalized);
+        let published = field(&published, "items").as_array().unwrap();
+        assert_eq!(published.len(), items.len());
+        for (consequence, item) in consequences.iter().zip(published) {
+            let markdown = text(field(item, "markdown"));
+            assert!(
+                markdown.contains(&consequence.replace('\n', " ")),
+                "{markdown}"
+            );
+        }
+    }
+}
+
 #[test]
 fn partial_parent_stream_prices_only_a_minimum() {
     let f = Fixture::new("partial-parent");

@@ -214,12 +214,39 @@ fn relpath(path: Value, clone: Option<&[u8]>, what: &str) -> Result<Value, Strin
     }
 }
 
+/// A finding's impact as `render_review.py` publishes it: the text of each second-reader lead that adds a `case` to
+/// the finding follows on its own line. The saved composition keeps those cases under `leads`.
+fn published_impact(finding: &Object, answers: Option<&Object>) -> Value {
+    let impact = get(finding, "impact", Value::Null);
+    let (Some(written), Some(id), Some(answers)) = (
+        impact.as_str(),
+        finding.get("id").and_then(Value::as_str),
+        answers,
+    ) else {
+        return impact;
+    };
+    let mut lines = vec![written];
+    lines.extend(
+        answers
+            .iter()
+            .filter_map(|(_, answer)| answer.as_object())
+            .filter(|answer| answer.get("finding").and_then(Value::as_str) == Some(id))
+            .filter_map(|answer| answer.get("case").and_then(Value::as_str))
+            .map(pytext::strip),
+    );
+    text(&lines.join("\n"))
+}
+
 pub fn from_review_code(composition: &Value, clone: Option<&[u8]>) -> Result<Normalized, String> {
     let composition = composition
         .as_object()
         .ok_or("the composition is not an object")?;
     let mut items = Vec::new();
     let mut notes = Vec::new();
+    let answers = match mapping_or_empty(composition.get("leads"), "the leads")? {
+        Some(leads) => mapping_or_empty(leads.get("answers"), "the lead answers")?,
+        None => None,
+    };
     let findings = get(composition, "findings", Value::Array(Vec::new()));
     for finding in objects(&findings, "findings")? {
         let anchor = mapping_or_empty(finding.get("anchor"), "a finding's anchor")?;
@@ -234,7 +261,7 @@ pub fn from_review_code(composition: &Value, clone: Option<&[u8]>) -> Result<Nor
             line_start: anchor.map_or(Value::Null, |anchor| get(anchor, "start_line", Value::Null)),
             line_end: anchor.map_or(Value::Null, |anchor| get(anchor, "end_line", Value::Null)),
             claim: text(pytext::strip(&claim)),
-            consequence: get(finding, "impact", Value::Null),
+            consequence: published_impact(finding, answers),
             proposed_fix: get(finding, "change", Value::Null),
             native_priority: get(finding, "priority", Value::Null),
             native_action: get(finding, "action", Value::Null),
