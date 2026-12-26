@@ -421,9 +421,7 @@ impl Pipeline {
     }
     pub(super) fn file_candidate(&self, subject: &str, after: &Path) -> R<()> {
         let result = read_json(after)?;
-        let owner = self.v4()
-            && text(&result, "settled_by") == Ok("owner")
-            && after == self.veto_path(text(&result, "ruling")?)?;
+        let owner = self.v4() && text(&result, "settled_by") == Ok("owner");
         if !owner && text(&result, "settled_by")? != "agents" {
             return Err(format!(
                 "file the owner's ruling for {subject} before resuming"
@@ -467,8 +465,24 @@ impl Pipeline {
             }
             return Err("candidate already decided".into());
         }
-        let mut decision = if owner {
+        if self.v4() {
+            let before = read_json(&checked(Path::new("."), field(&result, "before")?)?)?;
+            let asked = if text(&before, "decision_type")? == "candidate" {
+                "eligibility"
+            } else {
+                "pre-existing-admission"
+            };
+            if asked != dimension
+                || text(row, "target")? != text(&before, "target")?
+                || !field(row, "revision")?.py_eq(field(field(&before, "filing")?, "revision")?)
+            {
+                return Err(format!("candidate {subject} changed since its question"));
+            }
+        }
+        let mut decision = if owner && after == self.veto_path(text(&result, "ruling")?)? {
             self.owner_filing(after)?
+        } else if owner {
+            self.answer_filing(after)?
         } else {
             self.settlement(after)?
         };
@@ -486,14 +500,33 @@ impl Pipeline {
         ] {
             put(&mut decision, k, v)?
         }
+        let mut packet = None;
+        if self.v4() && matches!(agreed, "problem" | "admitted") {
+            let ruling = text(&result, "ruling")?;
+            let (supplied, data) = self.admission(ruling, subject, text(row, "target")?)?;
+            if let Some(supplied) = supplied {
+                let record = self.round()?.join(format!("admissions/{ruling}.json"));
+                save(
+                    &record,
+                    &indented(&obj([
+                        ("round", field(&self.auth, "round")?.clone()),
+                        ("ruling", s(ruling)),
+                        ("decision", pin(after)?),
+                        ("packet", supplied.clone()),
+                    ])),
+                )?;
+                rows(&mut decision, "evidence")?.extend([pin(&record)?, supplied]);
+            }
+            packet = Some(data);
+        }
         put(row, "decision", id.clone())?;
         let mut records = read_json(&decisions)?;
         let items = rows(&mut records, "decisions")?;
         if !items.iter().any(|d| d.py_eq(&decision)) {
             items.push(decision);
         }
-        if self.v4() && matches!(agreed, "problem" | "admitted") {
-            return self.admit_candidate(subject, agreed, &id, &mut records, &doc);
+        if let Some(packet) = packet {
+            return self.admit_candidate(&packet, subject, agreed, &id, &mut records, &doc);
         }
         self.publish(&[("adjudications.json", &records), ("candidates.json", &doc)])
     }

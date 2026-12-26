@@ -236,6 +236,9 @@ impl Pipeline {
             let Some(after) = self.route(&before, &mut inbox)? else {
                 continue;
             };
+            if self.v4() && !self.fileable(&format!("label-{id}"))? {
+                continue;
+            }
             self.file_band(&after, Some(proposal))?;
         }
         if !inbox.is_empty() {
@@ -333,27 +336,7 @@ impl Pipeline {
         let row = &mut rows(&mut decisions, "decisions")?[position];
         let settlement = match (proposal, authority) {
             (None, "owner") => self.owner_filing(path)?,
-            (Some(_), "owner") if self.v4() => {
-                let receipt = read_json(&self.round()?.join("ratification.json"))?;
-                let answer = pin(path)?;
-                if !list(&receipt, "owner_answers")?
-                    .iter()
-                    .any(|pin| pin.py_eq(&answer))
-                {
-                    return Err("impact answer missing from ratification".into());
-                }
-                let reason = field(&result, "ground")?
-                    .as_str()
-                    .map(s)
-                    .unwrap_or_else(|| s(format!("The owner selected {outcome}.")));
-                obj([
-                    ("settled_by", s("owner")),
-                    ("receipt", answer),
-                    ("receipt_scope", s(indented(&s(outcome)).trim())),
-                    ("reason", reason),
-                    ("evidence", Value::Array(vec![source.clone()])),
-                ])
-            }
+            (Some(_), "owner") if self.v4() => self.answer_filing(path)?,
             (Some(_), "agents") => self.settlement(path)?,
             _ => return Err("unexpected authority for impact decision".into()),
         };

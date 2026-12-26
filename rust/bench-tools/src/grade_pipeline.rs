@@ -328,6 +328,9 @@ fn execute(command: Command, executable: PathBuf) -> R<()> {
         _ => {}
     }
     if list(&pipeline.state, "completed")?.len() == STAGES.len() {
+        if pipeline.v4() && text(&pipeline.state, "stage")? == "ratified" {
+            return pipeline.file_late_answers();
+        }
         return Ok(());
     }
     if let Err(error) = pipeline.drive() {
