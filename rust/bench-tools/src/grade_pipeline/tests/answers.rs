@@ -443,7 +443,7 @@ fn a_duplicate_can_name_a_problem_the_same_ratification_admits() -> R<()> {
     pipeline.ratify(&reviewed_digest()?, "yes")?;
     let decision = decision_on(duplicate)?.ok_or("not filed")?;
     assert_eq!(text(&decision, "outcome")?, "eligible");
-    assert_eq!(problems("families")?, [problem.clone()]);
+    assert_eq!(problems("families")?, [problem.as_str()]);
     Ok(())
 }
 
