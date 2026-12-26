@@ -47,13 +47,27 @@ fn empty_references() -> R<()> {
     let root = Path::new(CURRENT);
     save(
         &root.join("references.json"),
-        r#"{"targets":[{"target":"task","families":[]}]}"#,
+        r#"{"targets":[{"target":"task","families":[]},{"target":"another","families":[]}]}"#,
     )?;
     save(&root.join("credits.json"), r#"{"rulings":[]}"#)
 }
 
 fn round() -> R<Round> {
+    round_with_ordinary_on("task")
+}
+
+fn round_with_ordinary_on(ordinary_target: &str) -> R<Round> {
     let mut auth = fixture()?;
+    put(
+        &mut auth,
+        "targets",
+        Value::Array(
+            BTreeSet::from(["task", ordinary_target])
+                .into_iter()
+                .map(s)
+                .collect(),
+        ),
+    )?;
     put(&mut auth, "budgetCapUsd", int(100))?;
     script("git", "echo grading/fixture");
     empty_references()?;
@@ -68,6 +82,13 @@ fn round() -> R<Round> {
         .zip(DECIDED)
         .map(|(name, (kind, outcome))| (id(name), kind, outcome))
         .collect();
+    let target_of = |subject: &str| {
+        if subject == ordinary {
+            ordinary_target
+        } else {
+            "task"
+        }
+    };
     let mut candidates = Vec::new();
     for (subject, kind) in blind
         .iter()
@@ -77,7 +98,7 @@ fn round() -> R<Round> {
         candidates.push(obj([
             ("id", s(subject)),
             ("kind", s(kind)),
-            ("target", s("task")),
+            ("target", s(target_of(subject))),
             ("decision", Value::Null),
             ("revision", s("revision")),
             ("claim", s("issue")),
@@ -112,7 +133,7 @@ fn round() -> R<Round> {
                 } else {
                     "pre-existing-admission"
                 },
-                "task",
+                target_of(subject),
                 obj([("revision", s("revision")), ("subject", s(subject))]),
             ),
             &[
@@ -444,6 +465,63 @@ fn a_duplicate_can_name_a_problem_the_same_ratification_admits() -> R<()> {
     let decision = decision_on(duplicate)?.ok_or("not filed")?;
     assert_eq!(text(&decision, "outcome")?, "eligible");
     assert_eq!(problems("families")?, [problem.as_str()]);
+    Ok(())
+}
+
+#[test]
+fn an_interrupted_regrade_finishes_before_an_answer_on_another_target() -> R<()> {
+    if !isolated("answers::an_interrupted_regrade_finishes_before_an_answer_on_another_target")? {
+        return Ok(());
+    }
+    let Round {
+        mut pipeline,
+        blind,
+        ordinary,
+    } = round_with_ordinary_on("another")?;
+    io(fs::rename("tools", "other-tools"))?;
+    script(
+        "tools",
+        r#"filed() { grep -c "\"target\": \"$1\"" bench/grading/current/adjudications.json || true; }
+state() { if test "$(filed "$1")" = "$(cat "graded-$1" 2>/dev/null || echo 0)"; then echo current; else echo stale; fi; }
+case "$1 $2" in
+"methodology --out")
+ if test -f interrupt && grep -q 'duplicate of' bench/grading/current/adjudications.json; then exit 9; fi
+ echo '{"reviews":[],"batches":[{"target":"task","run":"runs/example","state":"'"$(state task)"'"},{"target":"another","run":"runs/other","state":"'"$(state another)"'"}]}' > "$3";;
+"regrade run")
+ for target in task another; do
+  if grep -q "\"target\": \"$target\"" "$(dirname "$4")/source.json"; then filed "$target" > "graded-$target"; fi
+ done
+ echo "$*" >> calls
+ mkdir -p "$6"
+ echo '{"state":"mapped","outstandingReservations":0,"spentUpperUsd":2}' > "$6/status.json";;
+*) exec ./other-tools "$@";;
+esac"#,
+    );
+    let problem = &blind[1].0;
+    supply(problem)?;
+    let after = owner_answer(&pipeline, &format!("candidate-{}", blind[0].0), "duplicate")?;
+    let mut answer = read_json(&after)?;
+    put(&mut answer, "same_fault_as", s(problem))?;
+    save(&after, &indented(&answer))?;
+    save(Path::new("interrupt"), "")?;
+    let stopped = pipeline.ratify(&reviewed_digest()?, "yes").unwrap_err();
+    assert!(stopped.contains("exit status: 9"), "{stopped}");
+    assert!(decision_on(&blind[0].0)?.is_some());
+
+    io(fs::remove_file("interrupt"))?;
+    owner_answer(&pipeline, &format!("candidate-{ordinary}"), "problem")?;
+    let packet_path = supply(&ordinary)?;
+    let mut admission = packet(&ordinary);
+    put(
+        members(&mut admission)?.get_mut("impact").unwrap(),
+        "target",
+        s("another"),
+    )?;
+    save(&packet_path, &indented(&admission))?;
+    pipeline.state = read_json(&pipeline.dir.join("pipeline-state.json"))?;
+    pipeline.ratify(&reviewed_digest()?, "yes")?;
+    assert!(decision_on(&ordinary)?.is_some());
+    assert_eq!(read(Path::new("calls"))?.matches("regrade run").count(), 5);
     Ok(())
 }
 

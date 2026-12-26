@@ -286,29 +286,38 @@ impl Pipeline {
         }
     }
     fn file_ratified(&mut self, manifest: &Value, names: &BTreeSet<String>) -> R<()> {
+        let candidates = read_json(&Path::new(CURRENT).join("candidates.json"))?;
         let mut entries = Vec::new();
+        let mut pending = Vec::new();
         for row in list(manifest, "entries")? {
             let name = text(row, "name")?;
-            let after = self.round()?.join(format!("rulings/{name}.after.json"));
-            let duplicate = after.exists() && text(&read_json(&after)?, "outcome")? == "duplicate";
-            entries.push((duplicate, name, after, row));
-        }
-        // A duplicate can name a problem that this same round admits.
-        entries.sort_by_key(|(duplicate, ..)| *duplicate);
-        let mut pending = Vec::new();
-        for (_, name, after, row) in entries {
             if !names.contains(name) || self.veto_path(name)?.exists() {
                 continue;
             }
+            if !matches!(text(row, "type")?, "candidate" | "pre-existing-admission") {
+                if !self.fileable(name)? {
+                    pending.push(s(name));
+                }
+                continue;
+            }
+            let before = read_json(&checked(Path::new("."), field(row, "before")?)?)?;
+            let subject = text(field(&before, "filing")?, "subject")?.to_owned();
+            let after = self.round()?.join(format!("rulings/{name}.after.json"));
+            let filed = list(&candidates, "candidates")?.iter().any(|candidate| {
+                text(candidate, "id") == Ok(&subject) && optional(candidate, "decision").is_some()
+            });
+            let duplicate = after.exists() && text(&read_json(&after)?, "outcome")? == "duplicate";
+            entries.push((!filed, duplicate, name, subject, after, row));
+        }
+        // An interrupted regrade leaves stale batches that block other targets, and a duplicate can name a
+        // problem that this same round admits.
+        entries.sort_by_key(|(unfiled, duplicate, ..)| (*unfiled, *duplicate));
+        for (_, _, name, subject, after, row) in entries {
             if !self.fileable(name)? {
                 pending.push(s(name));
                 continue;
             }
-            if !matches!(text(row, "type")?, "candidate" | "pre-existing-admission") {
-                continue;
-            }
-            let before = read_json(&checked(Path::new("."), field(row, "before")?)?)?;
-            self.file_candidate(text(field(&before, "filing")?, "subject")?, &after)?;
+            self.file_candidate(&subject, &after)?;
             self.queue_for(&format!("file-{name}"), true, Some(text(row, "target")?))?;
         }
         put(&mut self.state, "pending", Value::Array(pending))?;
