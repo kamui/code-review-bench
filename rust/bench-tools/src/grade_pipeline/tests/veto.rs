@@ -354,6 +354,18 @@ fn a_late_candidate_waits_when_its_regrade_cannot_be_reserved() -> R<()> {
     if !isolated("veto::a_late_candidate_waits_when_its_regrade_cannot_be_reserved")? {
         return Ok(());
     }
+    candidate_over_budget(false)
+}
+
+#[test]
+fn a_ratified_candidate_waits_when_its_regrade_cannot_be_reserved() -> R<()> {
+    if !isolated("veto::a_ratified_candidate_waits_when_its_regrade_cannot_be_reserved")? {
+        return Ok(());
+    }
+    candidate_over_budget(true)
+}
+
+fn candidate_over_budget(answer_before_ratification: bool) -> R<()> {
     let mut auth = fixture()?;
     put(&mut auth, "targets", Value::Array(vec![s("t-example")]))?;
     put(&mut auth, "audit", Value::Null)?;
@@ -402,8 +414,13 @@ fn a_late_candidate_waits_when_its_regrade_cannot_be_reserved() -> R<()> {
         }
     }
     pipeline.digest_v4()?;
+    if answer_before_ratification {
+        owner_answer(&pipeline, &ruling, "refuted")?;
+    }
     pipeline.ratify(&digest(&pipeline.round()?.join("digest.json"))?, "yes")?;
-    owner_answer(&pipeline, &ruling, "refuted")?;
+    if !answer_before_ratification {
+        owner_answer(&pipeline, &ruling, "refuted")?;
+    }
     for _ in 0..2 {
         pipeline.file_late_answers()?;
         pipeline.check()?;

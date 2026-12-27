@@ -1,24 +1,18 @@
 use super::adjudicate::Case;
 use super::*;
 
-fn failed_audit(directory: &Path) -> R<bool> {
+fn audit_passed(directory: &Path) -> R<Option<bool>> {
     let conclusion = directory.join("conclusion.json");
     if !conclusion.is_file() {
-        return Ok(false);
+        return Ok(None);
     }
     let conclusion = read_json(&conclusion)?;
-    if text(&conclusion, "contract") != Ok("evaluator-audit-conclusion/v2")
-        || !list(&conclusion, "strata")?
-            .iter()
-            .any(|row| matches!(optional(row, "within_tolerance"), Some(Value::Bool(false))))
-    {
-        return Ok(false);
+    if text(&conclusion, "contract") != Ok("evaluator-audit-conclusion/v2") {
+        return Ok(None);
     }
     for name in ["comparison", "reconciliation"] {
         if !field(&conclusion, name)?.py_eq(&pin(&directory.join(format!("{name}.json")))?) {
-            return Err(format!(
-                "failed audit's {name} changed since its conclusion"
-            ));
+            return Err(format!("audit's {name} changed since its conclusion"));
         }
     }
     let sample = directory.join("sample.json");
@@ -27,9 +21,19 @@ fn failed_audit(directory: &Path) -> R<bool> {
         || text(field(&read_json(&sample)?, "grades")?, "sha256")?
             != digest(&directory.join("grades.json"))?
     {
-        return Err("failed audit's drawn grades or sample changed since its conclusion".into());
+        return Err("audit's drawn grades or sample changed since its conclusion".into());
     }
-    Ok(true)
+    Ok(Some(!list(&conclusion, "strata")?.iter().any(|row| {
+        matches!(optional(row, "within_tolerance"), Some(Value::Bool(false)))
+    })))
+}
+
+fn active_audit_ready(audits: &Value) -> R<bool> {
+    let seed = local(text(field(audits, "plan")?, "seed")?)?;
+    let active = Path::new(CURRENT).join("audit").join(seed);
+    Ok(!active.join("sample.json").is_file()
+        || (active.join("conclusion.json").is_file() && text(audits, "state")? == "assessed")
+        || audit_passed(&active)? == Some(false))
 }
 
 impl Pipeline {
@@ -75,30 +79,30 @@ impl Pipeline {
         Ok(status)
     }
     pub(super) fn audit(&mut self) -> R<bool> {
+        let filing = self.v4() && self.round()?.join("ratification.json").is_file();
+        let root = Path::new(CURRENT);
         let Some(reference) = optional(&self.auth, "audit") else {
-            return Ok(true);
+            return Ok(!filing || active_audit_ready(&read_json(&root.join("audits.json"))?)?);
         };
         let path = checked(Path::new("."), reference)?;
         let config = read_json(&path)?;
         let seed = local(text(&config, "round")?)?;
-        let root = Path::new(CURRENT);
         let directory = root.join("audit").join(seed);
         let comparison = directory.join("comparison.json");
         let sample = directory.join("sample.json");
-        let filing = self.v4() && self.round()?.join("ratification.json").is_file();
         let deferred = filing && optional(&self.state, "auditDeferred").is_some();
-        if deferred && !sample.is_file() {
-            return Ok(true);
-        }
         let audits = read_json(&root.join("audits.json"))?;
         let active_seed = local(text(field(&audits, "plan")?, "seed")?)?;
-        if filing && failed_audit(&directory)? {
-            let active = root.join("audit").join(active_seed);
-            return Ok(active_seed == seed
-                || !active.join("sample.json").is_file()
-                || (active.join("conclusion.json").is_file()
-                    && text(&audits, "state")? == "assessed")
-                || failed_audit(&active)?);
+        if deferred && !sample.is_file() {
+            return active_audit_ready(&audits);
+        }
+        if filing && let Some(passed) = audit_passed(&directory)? {
+            if active_seed != seed {
+                return active_audit_ready(&audits);
+            }
+            if !passed {
+                return Ok(true);
+            }
         }
         if active_seed != seed {
             return Err("second pass names a different audit".into());
@@ -187,6 +191,9 @@ impl Pipeline {
                 continue;
             };
             let decision = read_json(&after)?;
+            if self.v4() && text(&decision, "outcome")? == "undetermined" {
+                continue;
+            }
             let mut row = if text(&decision, "settled_by")? == "agents" {
                 self.settlement(&after)?
             } else if self.v4() && after == self.veto_path(text(&decision, "ruling")?)? {
@@ -244,7 +251,7 @@ impl Pipeline {
             "--reconciliation",
             &shown(&reconciliation),
         ]) {
-            if !filing || !failed_audit(&directory)? {
+            if !filing || audit_passed(&directory)? != Some(false) {
                 return Err(error);
             }
             eprintln!("{error}");

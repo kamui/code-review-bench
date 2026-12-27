@@ -560,6 +560,11 @@ fn reconciled_audit(outside_tolerance: bool) -> R<()> {
     pipeline.audit()?;
     pipeline.digest_v4()?;
     owner_answer(&pipeline, candidate, "refuted")?;
+    owner_answer(&pipeline, reconciliation, "undetermined")?;
+    assert!(!pipeline.fileable(reconciliation)?);
+    let error = pipeline.ratify(&reviewed_digest()?, "yes").unwrap_err();
+    assert!(error.contains("undetermined"), "{error}");
+    assert!(!pipeline.round()?.join("ratification.json").exists());
     owner_answer(&pipeline, reconciliation, "first-correct")?;
     io(fs::rename("tools", "other-tools"))?;
     script(
@@ -634,6 +639,28 @@ fn an_old_round_holds_a_late_candidate_while_a_followup_sample_is_drawn() -> R<(
     if !isolated("answers::an_old_round_holds_a_late_candidate_while_a_followup_sample_is_drawn")? {
         return Ok(());
     }
+    followup_draw(Some(false))
+}
+
+#[test]
+fn a_passed_audit_holds_a_late_candidate_only_while_a_followup_sample_is_open() -> R<()> {
+    if !isolated(
+        "answers::a_passed_audit_holds_a_late_candidate_only_while_a_followup_sample_is_open",
+    )? {
+        return Ok(());
+    }
+    followup_draw(Some(true))
+}
+
+#[test]
+fn a_deferred_audit_holds_a_late_candidate_while_a_foreign_draw_is_open() -> R<()> {
+    if !isolated("answers::a_deferred_audit_holds_a_late_candidate_while_a_foreign_draw_is_open")? {
+        return Ok(());
+    }
+    followup_draw(None)
+}
+
+fn followup_draw(passed: Option<bool>) -> R<()> {
     let Round {
         mut pipeline,
         blind,
@@ -643,24 +670,26 @@ fn an_old_round_holds_a_late_candidate_while_a_followup_sample_is_drawn() -> R<(
     pipeline.ratify(&reviewed_digest()?, "yes")?;
     let current = Path::new(CURRENT);
     let audit = current.join("audit/seed");
-    let grades = audit.join("grades.json");
-    save(&grades, r#"{"batches":[]}"#)?;
-    let sample = audit.join("sample.json");
-    save(&sample, &indented(&obj([("grades", pin(&grades)?)])))?;
-    let comparison = audit.join("comparison.json");
-    save(&comparison, &indented(&obj([("sample", pin(&sample)?)])))?;
-    let reconciliation = audit.join("reconciliation.json");
-    save(&reconciliation, r#"{"decisions":[]}"#)?;
-    let conclusion = obj([
-        ("contract", s("evaluator-audit-conclusion/v2")),
-        ("comparison", pin(&comparison)?),
-        ("reconciliation", pin(&reconciliation)?),
-        (
-            "strata",
-            Value::Array(vec![obj([("within_tolerance", Value::Bool(false))])]),
-        ),
-    ]);
-    save(&audit.join("conclusion.json"), &indented(&conclusion))?;
+    if let Some(passed) = passed {
+        let grades = audit.join("grades.json");
+        save(&grades, r#"{"batches":[]}"#)?;
+        let sample = audit.join("sample.json");
+        save(&sample, &indented(&obj([("grades", pin(&grades)?)])))?;
+        let comparison = audit.join("comparison.json");
+        save(&comparison, &indented(&obj([("sample", pin(&sample)?)])))?;
+        let reconciliation = audit.join("reconciliation.json");
+        save(&reconciliation, r#"{"decisions":[]}"#)?;
+        let conclusion = obj([
+            ("contract", s("evaluator-audit-conclusion/v2")),
+            ("comparison", pin(&comparison)?),
+            ("reconciliation", pin(&reconciliation)?),
+            (
+                "strata",
+                Value::Array(vec![obj([("within_tolerance", Value::Bool(passed))])]),
+            ),
+        ]);
+        save(&audit.join("conclusion.json"), &indented(&conclusion))?;
+    }
     let audits = current.join("audits.json");
     save(&audits, r#"{"state":"unassessed","plan":{"seed":"next"}}"#)?;
     let next = current.join("audit/next");
@@ -668,6 +697,10 @@ fn an_old_round_holds_a_late_candidate_while_a_followup_sample_is_drawn() -> R<(
     owner_answer(&pipeline, &format!("candidate-{ordinary}"), "refuted")?;
     resume(&pipeline)?;
     assert!(decision_on(&ordinary)?.is_none());
+    if passed.is_none() {
+        put(&mut pipeline.auth, "audit", Value::Null)?;
+        assert!(!pipeline.audit()?);
+    }
     save(&next.join("conclusion.json"), "{}")?;
     save(&audits, r#"{"state":"assessed","plan":{"seed":"next"}}"#)?;
     resume(&pipeline)?;

@@ -196,6 +196,11 @@ impl Pipeline {
                         return Err("blind calls require an owner answer".into());
                     }
                     self.tool(&["ruling", "check", &shown(&before), &shown(&decision)])?;
+                    if saved.is_none() && text(&after, "outcome")? == "undetermined" {
+                        return Err(format!(
+                            "settle {name} before ratifying its undetermined answer"
+                        ));
+                    }
                     if text(row, "type")? == "band" {
                         filing::check_owner_band(
                             &read_json(&before)?,
@@ -295,7 +300,9 @@ impl Pipeline {
         }
         let after = read_json(&after)?;
         match text(&after, "outcome")? {
-            "cannot-tell" | "relied-on" | "not-applicable" | "unknown" => Ok(false),
+            "cannot-tell" | "relied-on" | "not-applicable" | "unknown" | "undetermined" => {
+                Ok(false)
+            }
             "duplicate" if text(&after, "settled_by")? == "owner" => {
                 let before = read_json(&rulings.join(format!("{name}.before.json")))?;
                 let target = text(&before, "target")?;

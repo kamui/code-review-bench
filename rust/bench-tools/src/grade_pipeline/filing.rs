@@ -139,7 +139,7 @@ impl Pipeline {
                 }
             }
             if candidate
-                && text(&self.state, "stage") == Ok("ratified")
+                && self.round()?.join("ratification.json").is_file()
                 && !invalidated.is_empty()
                 && crate::regrade::authorized_cap(&self.auth)?.is_some()
                 && !self.can_regrade(&invalidated)?
