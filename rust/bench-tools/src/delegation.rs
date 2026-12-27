@@ -887,10 +887,20 @@ fn admitted_as(repo: &Repo, before: &Value, decisions: &[Value]) -> Py<bool> {
                 && get(decision, "subject")?.py_eq(subject)
                 && get(decision, "target")?.py_eq(target)
                 && get(decision, "revision")?.py_eq(item(filing, "revision")?)
-                && pyvalue::is(get(decision, "settled_by")?, "agents")
-                && get(decision, "settlement")?.py_eq(pin)
-                && pyvalue::is(get(decision, "state")?, "ratified")
             {
+                if pyvalue::is(get(decision, "settled_by")?, "owner")
+                    && pyvalue::is(get(&admission, "settled_by")?, "owner")
+                    && pyvalue::is(get(&admission, "outcome")?, "problem")
+                    && get(decision, "receipt")?.py_eq(pin)
+                {
+                    return Ok(true);
+                }
+                if !pyvalue::is(get(decision, "settled_by")?, "agents")
+                    || !get(decision, "settlement")?.py_eq(pin)
+                    || !pyvalue::is(get(decision, "state")?, "ratified")
+                {
+                    continue;
+                }
                 let source = repo.load(&repo.path(item(item(&admission, "before")?, "path")?)?)?;
                 return ratified(repo, decision, &source, &admission);
             }

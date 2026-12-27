@@ -407,6 +407,41 @@ fn a_label_answered_after_ratification_is_filed() -> R<()> {
         put(&mut pipeline.state, key, value)?;
     }
     pipeline.candidates()?;
+    let before_path = pipeline.round()?.join("rulings/label-one.before.json");
+    let label_before = read_json(&before_path)?;
+    let repo = crate::ruling::Repo::new(b".");
+    let source = repo.join(&shown(&before_path));
+    let decisions_path = Path::new(CURRENT).join("adjudications.json");
+    let mut current = read_json(&decisions_path)?;
+    let original = current.clone();
+    let approval = obj([
+        ("dimension", s("eligibility")),
+        ("outcome", s("eligible")),
+        ("status", s("approved")),
+        ("authority", s("human")),
+        ("settled_by", s("owner")),
+        ("subject", s("one")),
+        ("target", s("task")),
+        (
+            "revision",
+            field(field(&label_before, "filing")?, "revision")?.clone(),
+        ),
+        ("receipt", pin(&admission)?),
+    ]);
+    rows(&mut current, "decisions")?.push(approval);
+    save(&decisions_path, &indented(&current))?;
+    let route = crate::delegation::route_under(&repo, &label_before, None, None, Some(&source))
+        .map_err(|e| e.describe())?;
+    assert!(
+        !route
+            .reasons
+            .iter()
+            .any(|reason| reason
+                .contains("the current records must show the same approved admission")),
+        "{:?}",
+        route.reasons
+    );
+    save(&decisions_path, &indented(&original))?;
     pipeline.bands()?;
     let digest_row = pipeline.round()?.join("digest/label-one.json");
     let saved = read(&digest_row)?;
@@ -709,6 +744,94 @@ fn followup_draw(passed: Option<bool>) -> R<()> {
 }
 
 #[test]
+fn a_superseded_draw_releases_candidates_after_the_active_draw_closes() -> R<()> {
+    if !isolated("answers::a_superseded_draw_releases_candidates_after_the_active_draw_closes")? {
+        return Ok(());
+    }
+    let Round {
+        mut pipeline,
+        blind,
+        ordinary,
+    } = round()?;
+    supply(&blind[1].0)?;
+    let current = Path::new(CURRENT);
+    let sample = current.join("audit/seed/sample.json");
+    save(&sample, AUDIT_SAMPLE)?;
+    let next = current.join("audit/next");
+    save(&next.join("sample.json"), AUDIT_SAMPLE)?;
+    let audits_path = current.join("audits.json");
+    let mut audits = json(r#"{"state":"unassessed","plan":{"seed":"next"},"superseded":[]}"#);
+    save(&audits_path, &indented(&audits))?;
+    let digest = reviewed_digest()?;
+    assert!(
+        pipeline
+            .ratify(&digest, "yes")
+            .unwrap_err()
+            .contains("different audit")
+    );
+    let closure = obj([
+        ("plan", obj([("seed", s("seed"))])),
+        ("evidence", Value::Array(vec![pin(&sample)?])),
+    ]);
+    rows(&mut audits, "superseded")?.push(closure);
+    save(&audits_path, &indented(&audits))?;
+    pipeline.ratify(&digest, "yes")?;
+    owner_answer(&pipeline, &format!("candidate-{ordinary}"), "refuted")?;
+    resume(&pipeline)?;
+    assert!(decision_on(&ordinary)?.is_none());
+    save(&next.join("conclusion.json"), "{}")?;
+    put(&mut audits, "state", s("assessed"))?;
+    save(&audits_path, &indented(&audits))?;
+    resume(&pipeline)?;
+    assert!(decision_on(&blind[0].0)?.is_some());
+    assert!(decision_on(&ordinary)?.is_some());
+    assert!(!current.join("audit/seed/conclusion.json").exists());
+    Ok(())
+}
+
+#[test]
+fn an_undetermined_reconciliation_veto_leaves_the_settlement_open_to_review() -> R<()> {
+    if !isolated(
+        "answers::an_undetermined_reconciliation_veto_leaves_the_settlement_open_to_review",
+    )? {
+        return Ok(());
+    }
+    let (mut pipeline, _, name) = provisional_round("task", "one")?;
+    let root = pipeline.round()?;
+    let before_path = root.join(format!("rulings/{name}.before.json"));
+    let after_path = root.join(format!("rulings/{name}.after.json"));
+    let entry_path = root.join(format!("digest/{name}.json"));
+    let mut before = read_json(&before_path)?;
+    put(&mut before, "decision_type", s("reconciliation"))?;
+    put(
+        &mut rows(&mut before, "answers")?[0],
+        "outcome",
+        s("first-correct"),
+    )?;
+    save(&before_path, &indented(&before))?;
+    let mut after = read_json(&after_path)?;
+    put(&mut after, "before", pin(&before_path)?)?;
+    put(&mut after, "outcome", s("first-correct"))?;
+    save(&after_path, &indented(&after))?;
+    let mut entry = read_json(&entry_path)?;
+    put(&mut entry, "before", pin(&before_path)?)?;
+    put(&mut entry, "after", pin(&after_path)?)?;
+    put(&mut entry, "type", s("reconciliation"))?;
+    put(&mut entry, "outcome", s("first-correct"))?;
+    save(&entry_path, &indented(&entry))?;
+    pipeline.digest_v4()?;
+    let error = pipeline
+        .veto(&name, "undetermined", "Evidence incomplete")
+        .unwrap_err();
+    assert!(error.contains("settle the reconciliation"), "{error}");
+    assert!(!pipeline.veto_path(&name)?.exists());
+    assert!(optional(&pipeline.state, "applyingVeto").is_none());
+    pipeline.veto(&name, "first-error", "The first call missed the defect.")?;
+    assert!(pipeline.veto_path(&name)?.is_file());
+    Ok(())
+}
+
+#[test]
 fn an_unreviewed_veto_cannot_hide_an_owner_answer() -> R<()> {
     if !isolated("answers::an_unreviewed_veto_cannot_hide_an_owner_answer")? {
         return Ok(());
@@ -832,6 +955,15 @@ fn a_duplicate_waits_for_its_problem_to_be_approved() -> R<()> {
     family("pending")?;
     duplicate(&blind[0].0)?;
     duplicate(&ordinary)?;
+    let agent = pipeline
+        .round()?
+        .join(format!("rulings/candidate-{ordinary}.after.json"));
+    let owner = read_json(&agent)?;
+    let mut settlement = owner.clone();
+    put(&mut settlement, "settled_by", s("agents"))?;
+    save(&agent, &indented(&settlement))?;
+    assert!(!pipeline.fileable(&format!("candidate-{ordinary}"))?);
+    save(&agent, &indented(&owner))?;
     let late = pipeline
         .round()?
         .join(format!("rulings/candidate-{ordinary}.after.json"));

@@ -105,6 +105,22 @@ impl Pipeline {
             }
         }
         if active_seed != seed {
+            if filing
+                && let Some(closed) = optional(&audits, "superseded").and_then(Value::as_array)
+            {
+                for round in closed {
+                    if text(field(round, "plan")?, "seed")? == seed {
+                        let draw = pin(&sample)?;
+                        if !list(round, "evidence")?
+                            .iter()
+                            .any(|saved| saved.py_eq(&draw))
+                        {
+                            return Err("superseded audit does not pin its draw".into());
+                        }
+                        return active_audit_ready(&audits);
+                    }
+                }
+            }
             return Err("second pass names a different audit".into());
         }
         let assessed =

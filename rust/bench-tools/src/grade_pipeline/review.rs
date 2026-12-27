@@ -103,6 +103,9 @@ impl Pipeline {
         if !allowed || reason.trim().is_empty() || outcome == text(row, "outcome")? {
             return Err("veto requires a different valid outcome and the owner's reason".into());
         }
+        if kind == "reconciliation" && outcome == "undetermined" {
+            return Err("settle the reconciliation before recording its veto".into());
+        }
         if !live::veto_outcome(kind, outcome) {
             return Err("outcome needs a separate owner filing".into());
         }
@@ -303,7 +306,7 @@ impl Pipeline {
             "cannot-tell" | "relied-on" | "not-applicable" | "unknown" | "undetermined" => {
                 Ok(false)
             }
-            "duplicate" if text(&after, "settled_by")? == "owner" => {
+            "duplicate" => {
                 let before = read_json(&rulings.join(format!("{name}.before.json")))?;
                 let target = text(&before, "target")?;
                 known_problem(target, text(&after, "same_fault_as")?)
@@ -485,7 +488,7 @@ impl Pipeline {
                         admitted.insert((target, subject));
                     }
                 }
-                "duplicate" if text(after, "settled_by")? == "owner" => {
+                "duplicate" => {
                     duplicates.push((name, target, text(after, "same_fault_as")?));
                 }
                 _ => {}
