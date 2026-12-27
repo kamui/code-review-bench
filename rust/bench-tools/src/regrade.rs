@@ -139,6 +139,34 @@ pub fn allowance(cap: Usd, used: Usd, items: usize) -> Option<Usd> {
     (remaining >= Usd::ONE).then(|| remaining.min(desired(items)).floor_cents())
 }
 
+pub(crate) fn eligible_for_empty<'a>(
+    root: &Path,
+    reviews: impl Iterator<Item = &'a Value>,
+) -> bool {
+    let mut reviews = reviews.peekable();
+    if reviews.peek().is_none() {
+        return false;
+    }
+    reviews.all(|review| {
+            if !matches!(optional(review, "items"), Some(Value::Int(n)) if n == "0")
+                || !matches!(optional(review, "parseStatus").and_then(Value::as_str), Some("parsed" | "empty"))
+                || optional(review, "admission")
+                    .and_then(|admission| optional(admission, "state"))
+                    .and_then(Value::as_str) != Some("admitted")
+            {
+                return false;
+            }
+            optional(review, "review")
+                .and_then(|pin| optional(pin, "path"))
+                .and_then(Value::as_str)
+                .and_then(|path| read_json(&root.join(path)).ok())
+                .is_some_and(|doc| {
+                    crate::grade::clean_parse(&doc)
+                        && matches!(optional(&doc, "items"), Some(Value::Array(items)) if items.is_empty())
+                })
+        })
+}
+
 fn reserved_total(outstanding: &[Option<Usd>]) -> Option<Usd> {
     outstanding
         .iter()
@@ -173,7 +201,7 @@ pub(crate) fn list<'v>(value: &'v Value, key: &str) -> R<&'v [Value]> {
         .ok_or_else(|| format!("field {} is not a list", pytext::repr_str(key)))
 }
 
-fn count(value: &Value, key: &str) -> R<usize> {
+pub(crate) fn count(value: &Value, key: &str) -> R<usize> {
     match field(value, key)? {
         Value::Int(digits) => digits.parse().ok(),
         _ => None,
@@ -1544,28 +1572,6 @@ impl<'e> Controller<'e> {
             .map_or(&[], Vec::as_slice)
     }
 
-    fn eligible_for_empty(&self, index: usize) -> bool {
-        let reviews = self.reviews(index);
-        !reviews.is_empty() && reviews.iter().all(|review| {
-            if !matches!(optional(review, "items"), Some(Value::Int(n)) if n == "0")
-                || !matches!(optional(review, "parseStatus").and_then(Value::as_str), Some("parsed" | "empty"))
-                || optional(review, "admission")
-                    .and_then(|admission| optional(admission, "state"))
-                    .and_then(Value::as_str) != Some("admitted")
-            {
-                return false;
-            }
-            optional(review, "review")
-                .and_then(|pin| optional(pin, "path"))
-                .and_then(Value::as_str)
-                .and_then(|path| read_json(&self.root.join(path)).ok())
-                .is_some_and(|doc| {
-                    crate::grade::clean_parse(&doc)
-                        && matches!(optional(&doc, "items"), Some(Value::Array(items)) if items.is_empty())
-                })
-        })
-    }
-
     fn check_inputs(&self, index: usize) -> R<()> {
         if let Some(reference) = optional(&self.authorization.value, "cacheReplacements") {
             checked(&self.root, reference)?;
@@ -2337,7 +2343,7 @@ impl<'e> Controller<'e> {
             return Ok(());
         }
         for &index in &self.queue {
-            if self.eligible_for_empty(index) {
+            if eligible_for_empty(&self.root, self.reviews(index).iter()) {
                 self.deterministic.insert(index);
             }
         }
