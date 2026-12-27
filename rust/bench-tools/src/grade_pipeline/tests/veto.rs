@@ -414,6 +414,7 @@ fn candidate_over_budget(answer_before_ratification: bool) -> R<()> {
         }
     }
     pipeline.digest_v4()?;
+    pipeline.refresh()?;
     if answer_before_ratification {
         owner_answer(&pipeline, &ruling, "refuted")?;
     }
