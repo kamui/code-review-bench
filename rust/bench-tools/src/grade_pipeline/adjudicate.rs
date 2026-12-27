@@ -419,7 +419,7 @@ impl Pipeline {
             ),
         ]))
     }
-    pub(super) fn file_candidate(&self, subject: &str, after: &Path) -> R<()> {
+    pub(super) fn file_candidate(&self, subject: &str, after: &Path) -> R<bool> {
         let result = read_json(after)?;
         let owner = self.v4() && text(&result, "settled_by") == Ok("owner");
         if !owner && text(&result, "settled_by")? != "agents" {
@@ -460,7 +460,7 @@ impl Pipeline {
                         && optional(d, if owner { "receipt" } else { "settlement" })
                             .is_some_and(|v| v.py_eq(&proof))
                 }) {
-                    return Ok(());
+                    return Ok(true);
                 }
             }
             return Err("candidate already decided".into());
@@ -528,7 +528,10 @@ impl Pipeline {
         if let Some(packet) = packet {
             return self.admit_candidate(&packet, subject, agreed, &id, &mut records, &doc);
         }
-        self.publish(&[("adjudications.json", &records), ("candidates.json", &doc)])
+        self.publish_records(
+            &[("adjudications.json", &records), ("candidates.json", &doc)],
+            true,
+        )
     }
     pub(super) fn candidates(&mut self) -> R<()> {
         let doc = read_json(&Path::new(CURRENT).join("candidates.json"))?;

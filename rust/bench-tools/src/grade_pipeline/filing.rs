@@ -73,6 +73,10 @@ impl Pipeline {
         Ok(())
     }
     pub(super) fn publish(&self, changes: &[(&str, &Value)]) -> R<()> {
+        self.publish_records(changes, false).map(|_| ())
+    }
+
+    pub(super) fn publish_records(&self, changes: &[(&str, &Value)], candidate: bool) -> R<bool> {
         self.check()?;
         let root = Path::new(CURRENT);
         let stage = self.dir.join("filing").join(clean_context::uuid4()?);
@@ -120,14 +124,28 @@ impl Pipeline {
                 .iter()
                 .map(|batch| Ok((text(batch, "run")?, text(batch, "target")?)))
                 .collect::<R<BTreeSet<_>>>()?;
+            let mut invalidated = BTreeSet::new();
             for batch in list(&current, "batches")? {
                 let key = (text(batch, "run")?, text(batch, "target")?);
-                if !kept.contains(&key) && !self.approved_batch(batch)? {
+                if kept.contains(&key) {
+                    continue;
+                }
+                invalidated.insert(key);
+                if !self.approved_batch(batch)? {
                     return Err(format!(
                         "proposed filing would invalidate unapproved batch {}/{}",
                         key.0, key.1
                     ));
                 }
+            }
+            if candidate
+                && text(&self.state, "stage") == Ok("ratified")
+                && !invalidated.is_empty()
+                && crate::regrade::authorized_cap(&self.auth)?.is_some()
+                && !self.can_regrade(&invalidated)?
+            {
+                io(fs::remove_dir_all(&stage))?;
+                return Ok(false);
             }
         }
         self.tool(&["current-grading", "check", "--current", &shown(&stage)])?;
@@ -138,8 +156,42 @@ impl Pipeline {
             &self.dir.join("publishing.json"),
             &indented(&Value::Array(files)),
         )?;
-        self.finish_filing()
+        self.finish_filing()?;
+        Ok(true)
     }
+
+    fn can_regrade(&self, invalidated: &BTreeSet<(&str, &str)>) -> R<bool> {
+        let cap = self.remaining()?;
+        if cap <= Usd::default() {
+            return Ok(false);
+        }
+        let root = current_grading::Root::new(b".").map_err(|e| format!("{e:?}"))?;
+        let plan =
+            crate::methodology::plan(&root).map_err(|e| format!("invalid regrade plan: {e:?}"))?;
+        let mut used = Usd::default();
+        for batch in list(&plan, "batches")? {
+            let key = (text(batch, "run")?, text(batch, "target")?);
+            if !invalidated.contains(&key) {
+                continue;
+            }
+            let reviews = list(&plan, "reviews")?
+                .iter()
+                .filter(|r| text(r, "run") == Ok(key.0) && text(r, "target") == Ok(key.1));
+            if crate::regrade::eligible_for_empty(Path::new("."), reviews.clone()) {
+                continue;
+            }
+            let mut items = 0;
+            for review in reviews {
+                items += crate::regrade::count(review, "items")?;
+            }
+            let Some(budget) = crate::regrade::allowance(cap, used, items) else {
+                return Ok(false);
+            };
+            used = used.plus(budget).plus(Usd::ONE);
+        }
+        Ok(true)
+    }
+
     pub(super) fn recover_filing(&self) -> R<()> {
         if self.dir.join("publishing.json").exists() {
             let _lock = io(current_grading::record_lock(b"."))?;

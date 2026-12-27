@@ -4,6 +4,19 @@ impl Pipeline {
     pub(super) fn veto_path(&self, name: &str) -> R<PathBuf> {
         Ok(self.round()?.join(format!("vetoes/{}.json", local(name)?)))
     }
+    pub(super) fn reviewed_veto(&self, row: &Value, manifest: &Value) -> R<Option<PathBuf>> {
+        let path = self.veto_path(text(row, "name")?)?;
+        let reference = list(manifest, "vetoes")?
+            .iter()
+            .find(|v| text(v, "path") == Ok(&shown(&path)));
+        match reference {
+            Some(saved) if optional(row, "after").is_some() && pin(&path)?.py_eq(saved) => {
+                Ok(Some(path))
+            }
+            None if !path.exists() => Ok(None),
+            _ => Err("finish applying the veto and review the updated digest".into()),
+        }
+    }
     fn ready_for_review(&self) -> R<()> {
         if !self.v4() || text(&self.state, "stage")? != "awaiting-ratification" {
             return Err("review requires a completed provisional v4 round".into());
@@ -136,9 +149,9 @@ impl Pipeline {
         let before = read_json(&checked(Path::new("."), field(row, "before")?)?)?;
         let filing = field(&before, "filing")?;
         match text(row, "type")? {
-            "pre-existing-admission" | "candidate" => {
-                self.file_candidate(text(filing, "subject")?, path)
-            }
+            "pre-existing-admission" | "candidate" => self
+                .file_candidate(text(filing, "subject")?, path)
+                .map(|_| ()),
             "band" => self.file_band(path, None),
             "reconciliation" => Ok(()),
             _ => Err("veto is not a delegated decision type".into()),
@@ -167,6 +180,9 @@ impl Pipeline {
         let mut decided = Vec::new();
         for row in list(&manifest, "entries")? {
             let name = text(row, "name")?;
+            if self.reviewed_veto(row, &manifest)?.is_some() {
+                continue;
+            }
             let Some(after) = optional(row, "after") else {
                 let before = checked(Path::new("."), field(row, "before")?)?;
                 let decision = before.with_file_name(format!("{name}.after.json"));
@@ -192,16 +208,6 @@ impl Pipeline {
                 }
                 continue;
             };
-            let veto = self.veto_path(name)?;
-            if veto.exists() {
-                if !list(&manifest, "vetoes")?
-                    .iter()
-                    .any(|v| pin(&veto).is_ok_and(|saved| saved.py_eq(v)))
-                {
-                    return Err("finish applying the veto and review the updated digest".into());
-                }
-                continue;
-            }
             let before = checked(Path::new("."), field(row, "before")?)?;
             let decision = checked(Path::new("."), after)?;
             self.tool(&["ruling", "check", &shown(&before), &shown(&decision)])?;
@@ -299,11 +305,12 @@ impl Pipeline {
         }
     }
     fn file_ratified(&mut self, manifest: &Value, names: &BTreeSet<String>) -> R<()> {
+        let audit_ready = self.audit()?;
         let mut entries = Vec::new();
         let mut pending = Vec::new();
         for row in list(manifest, "entries")? {
             let name = text(row, "name")?;
-            if !names.contains(name) || self.veto_path(name)?.exists() {
+            if !names.contains(name) || self.reviewed_veto(row, manifest)?.is_some() {
                 continue;
             }
             if !matches!(text(row, "type")?, "candidate" | "pre-existing-admission") {
@@ -323,20 +330,21 @@ impl Pipeline {
         // problem that this same round admits.
         entries.sort_by_key(|(waits, duplicate, ..)| (*waits, *duplicate));
         for (_, _, name, subject, after, row) in entries {
-            if !self.fileable(name)? {
+            if !audit_ready || !self.fileable(name)? {
                 pending.push(s(name));
                 continue;
             }
             put(&mut self.state, "filing", s(name))?;
             self.checkpoint()?;
-            self.file_candidate(&subject, &after)?;
+            if !self.file_candidate(&subject, &after)? {
+                eprintln!("{name} stays pending: the remaining budget cannot fund its regrade");
+                pending.push(s(name));
+                continue;
+            }
             self.queue_for(&format!("file-{name}"), true, Some(text(row, "target")?))?;
         }
         self.bands()?;
         self.queue("ratified", true)?;
-        if optional(&self.state, "auditDeferred").is_none() {
-            self.audit()?;
-        }
         self.check()?;
         put(&mut self.state, "filing", Value::Null)?;
         put(&mut self.state, "pending", Value::Array(pending))
@@ -493,7 +501,7 @@ impl Pipeline {
         id: &Value,
         decisions: &mut Value,
         candidates: &Value,
-    ) -> R<()> {
+    ) -> R<bool> {
         let candidate = list(candidates, "candidates")?
             .iter()
             .find(|c| text(c, "id") == Ok(subject))
@@ -537,13 +545,16 @@ impl Pipeline {
                 rows(document, key)?.push(new.clone());
             }
         }
-        self.publish(&[
-            ("adjudications.json", decisions),
-            ("references.json", &references),
-            ("claims.json", &claims),
-            ("credits.json", &credits),
-            ("candidates.json", candidates),
-        ])
+        self.publish_records(
+            &[
+                ("adjudications.json", decisions),
+                ("references.json", &references),
+                ("claims.json", &claims),
+                ("credits.json", &credits),
+                ("candidates.json", candidates),
+            ],
+            true,
+        )
     }
 }
 

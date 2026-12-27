@@ -348,3 +348,73 @@ fn an_owner_answer_with_a_supplied_packet_passes_the_current_record_checks() -> 
     assert!(after.is_file());
     Ok(())
 }
+
+#[test]
+fn a_late_candidate_waits_when_its_regrade_cannot_be_reserved() -> R<()> {
+    if !isolated("veto::a_late_candidate_waits_when_its_regrade_cannot_be_reserved")? {
+        return Ok(());
+    }
+    let mut auth = fixture()?;
+    put(&mut auth, "targets", Value::Array(vec![s("t-example")]))?;
+    put(&mut auth, "audit", Value::Null)?;
+    put(&mut auth, "budgetCapUsd", int(1))?;
+    records()?;
+    real_checks()?;
+    let current = Path::new(CURRENT);
+    let grades = pin(&current.join("grades.json"))?;
+    let candidates = pin(&current.join("candidates.json"))?;
+    let ruling = format!("candidate-{CANDIDATE}");
+    let mut names = BTreeSet::from([ruling.clone()]);
+    for i in 0.. {
+        names.insert(format!("candidate-{i}"));
+        if !live::audit_calls("seed", &names).contains(&ruling) {
+            break;
+        }
+    }
+    let roster: Vec<_> = names.iter().map(String::as_str).collect();
+    let mut pipeline = adopted_round(auth, &roster)?;
+    let current_candidates = read_json(&current.join("candidates.json"))?;
+    let revision = field(&list(&current_candidates, "candidates")?[0], "revision")?;
+    for name in &names {
+        saved_question(
+            &pipeline,
+            name,
+            (
+                "candidate",
+                "t-example",
+                obj([
+                    ("revision", revision.clone()),
+                    ("subject", s(name.trim_start_matches("candidate-"))),
+                ]),
+            ),
+            &[
+                ("recommender", "cannot-tell"),
+                ("inspector", "cannot-tell"),
+                ("assessor", "cannot-tell"),
+            ],
+        )?;
+        let before = pipeline
+            .round()?
+            .join(format!("rulings/{name}.before.json"));
+        pipeline.route_v4(&before)?;
+        if name != &ruling {
+            owner_answer(&pipeline, name, "cannot-tell")?;
+        }
+    }
+    pipeline.digest_v4()?;
+    pipeline.ratify(&digest(&pipeline.round()?.join("digest.json"))?, "yes")?;
+    owner_answer(&pipeline, &ruling, "refuted")?;
+    for _ in 0..2 {
+        pipeline.file_late_answers()?;
+        pipeline.check()?;
+        assert!(pin(&current.join("grades.json"))?.py_eq(&grades));
+        assert!(pin(&current.join("candidates.json"))?.py_eq(&candidates));
+        assert!(
+            list(&pipeline.state, "pending")?
+                .iter()
+                .any(|name| name.as_str() == Some(&ruling))
+        );
+        assert!(!pipeline.dir.join(format!("file-{ruling}")).exists());
+    }
+    Ok(())
+}

@@ -455,7 +455,9 @@ impl Pipeline {
                     self.candidates()?;
                     self.bands()?;
                 }
-                "audit" => self.audit()?,
+                "audit" => {
+                    self.audit()?;
+                }
                 "digest" => self.report()?,
                 _ => unreachable!(),
             }

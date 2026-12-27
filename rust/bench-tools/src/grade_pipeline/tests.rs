@@ -786,7 +786,8 @@ fn inspected_proposal(outcome: &str) -> R<(Value, Value)> {
 }
 
 fn adopted_round(mut auth: Value, rulings: &[&str]) -> R<Pipeline> {
-    let round = Path::new("docs/research/fixture");
+    let name = text(&auth, "round")?.to_owned();
+    let round = Path::new("docs/research").join(&name);
     save(
         Path::new(live::POLICY),
         include_str!("../../../../bench/grading/delegation.v4.json"),
@@ -796,7 +797,8 @@ fn adopted_round(mut auth: Value, rulings: &[&str]) -> R<Pipeline> {
         include_str!("../../../../bench/grading/rulings/delegation.v4.md"),
     )?;
     let opening = round.join("opening.json");
-    let mut snapshot = json(r#"{"round":"fixture","seed":"seed","closed_rounds":[]}"#);
+    let mut snapshot = json(r#"{"seed":"seed","closed_rounds":[]}"#);
+    put(&mut snapshot, "round", s(&name))?;
     put(
         &mut snapshot,
         "rulings",
@@ -806,8 +808,8 @@ fn adopted_round(mut auth: Value, rulings: &[&str]) -> R<Pipeline> {
     put(&mut snapshot, "policy", pin(Path::new(live::POLICY))?)?;
     save(&opening, &indented(&snapshot))?;
     put(&mut auth, "opening", pin(&opening)?)?;
-    let mut sheet =
-        json(r#"{"round":"fixture","opened":"2026-12-12","closed":false,"no_record":{}}"#);
+    let mut sheet = json(r#"{"opened":"2026-12-12","closed":false,"no_record":{}}"#);
+    put(&mut sheet, "round", s(&name))?;
     put(&mut sheet, "opening", pin(&opening)?)?;
     save(&round.join("rulings/round.json"), &indented(&sheet))?;
     save(Path::new("index.json"), r#"{"rulings":{}}"#)?;
@@ -830,7 +832,11 @@ fn saved_question(
     let round = pipeline.round()?;
     let case_path = round.join(format!("cases/{name}/case.md"));
     save(&case_path, "Neutral case.")?;
-    let subject = text(&filing, "subject")?;
+    let subject = if kind == "reconciliation" {
+        text(&filing, "unit")?
+    } else {
+        text(&filing, "subject")?
+    };
     save(
         &case_path.with_file_name("summary.json"),
         &format!(r#"[{{"kind":"candidate","group":"{subject}","recommendation":"refuted"}}]"#),
@@ -850,7 +856,7 @@ fn saved_question(
         ("ruling", s(name)),
         ("decision_type", s(kind)),
         ("target", s(target)),
-        ("group", field(&filing, "subject")?.clone()),
+        ("group", s(subject)),
         ("round_opening", field(&pipeline.auth, "opening")?.clone()),
         ("filing", filing),
         ("case", case),

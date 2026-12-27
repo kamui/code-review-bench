@@ -1,6 +1,37 @@
 use super::adjudicate::Case;
 use super::*;
 
+fn failed_audit(directory: &Path) -> R<bool> {
+    let conclusion = directory.join("conclusion.json");
+    if !conclusion.is_file() {
+        return Ok(false);
+    }
+    let conclusion = read_json(&conclusion)?;
+    if text(&conclusion, "contract") != Ok("evaluator-audit-conclusion/v2")
+        || !list(&conclusion, "strata")?
+            .iter()
+            .any(|row| matches!(optional(row, "within_tolerance"), Some(Value::Bool(false))))
+    {
+        return Ok(false);
+    }
+    for name in ["comparison", "reconciliation"] {
+        if !field(&conclusion, name)?.py_eq(&pin(&directory.join(format!("{name}.json")))?) {
+            return Err(format!(
+                "failed audit's {name} changed since its conclusion"
+            ));
+        }
+    }
+    let sample = directory.join("sample.json");
+    let comparison = read_json(&directory.join("comparison.json"))?;
+    if !field(&comparison, "sample")?.py_eq(&pin(&sample)?)
+        || text(field(&read_json(&sample)?, "grades")?, "sha256")?
+            != digest(&directory.join("grades.json"))?
+    {
+        return Err("failed audit's drawn grades or sample changed since its conclusion".into());
+    }
+    Ok(true)
+}
+
 impl Pipeline {
     fn second_pass(&self, path: &Path, config: &Value) -> R<Value> {
         let run = |action: &str, args: &[&str]| {
@@ -43,21 +74,40 @@ impl Pipeline {
         }
         Ok(status)
     }
-    pub(super) fn audit(&mut self) -> R<()> {
+    pub(super) fn audit(&mut self) -> R<bool> {
         let Some(reference) = optional(&self.auth, "audit") else {
-            return Ok(());
+            return Ok(true);
         };
         let path = checked(Path::new("."), reference)?;
         let config = read_json(&path)?;
         let seed = local(text(&config, "round")?)?;
         let root = Path::new(CURRENT);
-        let audits = read_json(&root.join("audits.json"))?;
-        if text(field(&audits, "plan")?, "seed")? != seed {
-            return Err("second pass names a different audit".into());
-        }
         let directory = root.join("audit").join(seed);
         let comparison = directory.join("comparison.json");
         let sample = directory.join("sample.json");
+        let filing = self.v4() && self.round()?.join("ratification.json").is_file();
+        let deferred = filing && optional(&self.state, "auditDeferred").is_some();
+        if deferred && !sample.is_file() {
+            return Ok(true);
+        }
+        let audits = read_json(&root.join("audits.json"))?;
+        let active_seed = local(text(field(&audits, "plan")?, "seed")?)?;
+        if filing && failed_audit(&directory)? {
+            let active = root.join("audit").join(active_seed);
+            return Ok(active_seed == seed
+                || !active.join("sample.json").is_file()
+                || (active.join("conclusion.json").is_file()
+                    && text(&audits, "state")? == "assessed")
+                || failed_audit(&active)?);
+        }
+        if active_seed != seed {
+            return Err("second pass names a different audit".into());
+        }
+        let assessed =
+            directory.join("conclusion.json").is_file() && text(&audits, "state")? == "assessed";
+        if filing && (assessed || deferred) {
+            return Ok(assessed);
+        }
         for candidate in list(&read_json(&root.join("candidates.json"))?, "candidates")? {
             if crate::evaluator_audit::pending_admission(candidate)
                 .map_err(|e| format!("invalid admission: {e:?}"))?
@@ -68,13 +118,14 @@ impl Pipeline {
                         "auditDeferred",
                         s("pending pre-existing admission"),
                     )?;
-                    return Ok(());
+                    return Ok(!sample.is_file());
                 }
                 return Err("pending pre-existing candidates block audit".into());
             }
         }
-        if directory.join("conclusion.json").exists() && text(&audits, "state")? == "assessed" {
-            return self.refresh();
+        if assessed {
+            self.refresh()?;
+            return Ok(true);
         }
         self.tool(&["evaluator-audit", "check"])?;
         if !sample.exists() {
@@ -172,11 +223,11 @@ impl Pipeline {
                     .filter(|u| !optional(u, "agreement").is_some_and(Value::truthy))
                     .count()
         {
-            return Ok(());
+            return Ok(false);
         }
         save(&self.dir.join("owner-inbox.md"), &inbox)?;
         if !self.v4() && !list(&self.state, "pending")?.is_empty() {
-            return Ok(());
+            return Ok(false);
         }
         self.check()?;
         let reconciliation = self.dir.join("reconciliation.json");
@@ -187,12 +238,18 @@ impl Pipeline {
             ("decisions", Value::Array(decisions)),
         ]);
         save(&reconciliation, &indented(&record))?;
-        self.tool(&[
+        if let Err(error) = self.tool(&[
             "evaluator-audit",
             "conclude",
             "--reconciliation",
             &shown(&reconciliation),
-        ])?;
-        self.refresh()
+        ]) {
+            if !filing || !failed_audit(&directory)? {
+                return Err(error);
+            }
+            eprintln!("{error}");
+        }
+        self.refresh()?;
+        Ok(true)
     }
 }

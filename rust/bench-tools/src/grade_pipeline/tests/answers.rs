@@ -311,7 +311,46 @@ fn a_label_answered_after_ratification_is_filed() -> R<()> {
     }
     let mut auth = fixture()?;
     script("git", "echo grading/fixture");
-    let (_, filing) = inspected_proposal("other-material")?;
+    let (mut decisions, mut filing) = inspected_proposal("other-material")?;
+    let mut earlier = auth.clone();
+    put(&mut earlier, "round", s("earlier"))?;
+    let prior = adopted_round(earlier, &["candidate-one"])?;
+    let sheet_path = prior.round()?.join("rulings/round.json");
+    let mut sheet = read_json(&sheet_path)?;
+    put(&mut sheet, "opened", s("2026-12-11"))?;
+    save(&sheet_path, &indented(&sheet))?;
+    let revision = obj([("head", s("a".repeat(40)))]);
+    let boundary = pin(Path::new("instructions"))?;
+    let proposal = &mut rows(&mut decisions, "decisions")?[1];
+    for (key, value) in [("revision", revision.clone()), ("boundary", boundary)] {
+        put(proposal, key, value.clone())?;
+        put(&mut filing, key, value)?;
+    }
+    save(
+        &Path::new(CURRENT).join("adjudications.json"),
+        &indented(&decisions),
+    )?;
+    saved_question(
+        &prior,
+        "candidate-one",
+        (
+            "candidate",
+            "task",
+            obj([("subject", s("one")), ("revision", revision)]),
+        ),
+        &[
+            ("recommender", "problem"),
+            ("inspector", "problem"),
+            ("assessor", "problem"),
+        ],
+    )?;
+    let admission = owner_answer(&prior, "candidate-one", "problem")?;
+    put(&mut filing, "admission", pin(&admission)?)?;
+    let references = Path::new(CURRENT).join("references.json");
+    save(
+        &references,
+        r#"{"targets":[{"target":"task","families":[{"id":"one","impact":{}}]}]}"#,
+    )?;
     put(&mut auth, "bands", Value::Array(vec![filing.clone()]))?;
     let mut names = BTreeSet::from(["label-one".to_owned()]);
     for id in 0.. {
@@ -369,6 +408,12 @@ fn a_label_answered_after_ratification_is_filed() -> R<()> {
     }
     pipeline.candidates()?;
     pipeline.bands()?;
+    let digest_row = pipeline.round()?.join("digest/label-one.json");
+    let saved = read(&digest_row)?;
+    assert!(
+        saved.contains("the current records must show the same approved admission"),
+        "{saved}"
+    );
     pipeline.digest_v4()?;
     pipeline.ratify(&reviewed_digest()?, "yes")?;
     let label = || -> R<Value> {
@@ -387,6 +432,7 @@ fn a_label_answered_after_ratification_is_filed() -> R<()> {
     for _ in 0..2 {
         resume(&pipeline)?;
         assert_eq!(text(&label()?, "status")?, "approved");
+        assert_eq!(read(&digest_row)?, saved);
         assert!(field(&label()?, "receipt")?.py_eq(&pin(&after)?));
         let state = read_json(&pipeline.dir.join("pipeline-state.json"))?;
         assert!(list(&state, "pending")?.is_empty());
@@ -435,6 +481,227 @@ fn a_late_answer_needs_a_valid_record_and_a_known_duplicate() -> R<()> {
     assert_eq!(text(&decision, "outcome")?, "eligible");
     assert!(text(&decision, "reason")?.contains(&format!("duplicate of {}", blind[1].0)));
     assert_eq!(problems("families")?, [blind[1].0.clone()]);
+    Ok(())
+}
+
+#[test]
+fn a_reconciled_audit_concludes_before_the_first_candidate_regrade() -> R<()> {
+    if !isolated("answers::a_reconciled_audit_concludes_before_the_first_candidate_regrade")? {
+        return Ok(());
+    }
+    reconciled_audit(false)
+}
+
+#[test]
+fn a_concluded_failed_audit_releases_candidates_and_remains_unassessed() -> R<()> {
+    if !isolated("answers::a_concluded_failed_audit_releases_candidates_and_remains_unassessed")? {
+        return Ok(());
+    }
+    reconciled_audit(true)
+}
+
+fn reconciled_audit(outside_tolerance: bool) -> R<()> {
+    let auth = fixture()?;
+    let current = Path::new(CURRENT);
+    let directory = current.join("audit/seed");
+    let candidate = "candidate-one";
+    let reconciliation = "reconciliation-00000";
+    let mut pipeline = adopted_round(auth, &[candidate, reconciliation])?;
+    put(&mut pipeline.state, "auditDeferred", Value::Null)?;
+    let candidates_path = current.join("candidates.json");
+    let mut candidates = read_json(&candidates_path)?;
+    rows(&mut candidates, "candidates")?.truncate(1);
+    save(&candidates_path, &indented(&candidates))?;
+    saved_question(
+        &pipeline,
+        candidate,
+        (
+            "candidate",
+            "task",
+            obj([("revision", s("revision")), ("subject", s("one"))]),
+        ),
+        &[
+            ("recommender", "refuted"),
+            ("inspector", "refuted"),
+            ("assessor", "refuted"),
+        ],
+    )?;
+    let sample = directory.join("sample.json");
+    let comparison = directory.join("comparison.json");
+    save(&sample, AUDIT_SAMPLE)?;
+    pipeline.tool(&["evaluator-audit", "compare"])?;
+    if outside_tolerance {
+        let grades = Path::new("drawn-grades.json");
+        save(grades, r#"{"batches":[]}"#)?;
+        save(
+            &current.join("audits.json"),
+            r#"{"state":"unassessed","plan":{"seed":"seed"}}"#,
+        )?;
+        let mut draw = read_json(&sample)?;
+        put(&mut draw, "grades", pin(grades)?)?;
+        save(&sample, &indented(&draw))?;
+        let mut compared = read_json(&comparison)?;
+        put(&mut compared, "sample", pin(&sample)?)?;
+        save(&comparison, &indented(&compared))?;
+        save(Path::new("outside-tolerance"), "")?;
+    }
+    let unit = "private/att-001#c1";
+    saved_question(
+        &pipeline,
+        reconciliation,
+        (
+            "reconciliation",
+            "task",
+            obj([("comparison", pin(&comparison)?), ("unit", s(unit))]),
+        ),
+        &[("recommender", "first-correct")],
+    )?;
+    pipeline.candidates()?;
+    pipeline.audit()?;
+    pipeline.digest_v4()?;
+    owner_answer(&pipeline, candidate, "refuted")?;
+    owner_answer(&pipeline, reconciliation, "first-correct")?;
+    io(fs::rename("tools", "other-tools"))?;
+    script(
+        "tools",
+        r#"if test "$1 $2" = 'evaluator-audit conclude'; then
+        if grep -q AD-one-eligibility bench/grading/current/candidates.json; then exit 9; fi
+        if test -f outside-tolerance; then
+            dir=bench/grading/current/audit/seed
+            cp drawn-grades.json "$dir/grades.json"
+            cp "$4" "$dir/reconciliation.json"
+            comparison=$(sha256sum "$dir/comparison.json" | cut -d' ' -f1)
+            reconciliation=$(sha256sum "$dir/reconciliation.json" | cut -d' ' -f1)
+            echo '{"contract":"evaluator-audit-conclusion/v2","strata":[{"within_tolerance":false}],"comparison":{"path":"'"$dir"'/comparison.json","sha256":"'"$comparison"'"},"reconciliation":{"path":"'"$dir"'/reconciliation.json","sha256":"'"$reconciliation"'"}}' > "$dir/conclusion.json"
+            exit 1
+        fi
+        echo '{}' > bench/grading/current/audit/seed/conclusion.json
+        echo '{"state":"assessed","plan":{"seed":"seed"}}' > bench/grading/current/audits.json
+    fi
+    exec ./other-tools "$@""#,
+    );
+    save(Path::new("first"), "")?;
+    pipeline.ratify(&reviewed_digest()?, "yes")?;
+    assert!(directory.join("conclusion.json").is_file());
+    assert!(decision_on("one")?.is_some());
+    if outside_tolerance {
+        let audits = current.join("audits.json");
+        assert_eq!(text(&read_json(&audits)?, "state")?, "unassessed");
+        save(&audits, r#"{"state":"unassessed","plan":{"seed":"next"}}"#)?;
+        assert!(pipeline.audit()?);
+        save(&directory.join("grades.json"), "changed")?;
+        assert!(pipeline.audit().unwrap_err().contains("drawn grades"));
+    }
+    Ok(())
+}
+
+#[test]
+fn a_drawn_audit_holds_ratified_and_late_candidates_until_conclusion() -> R<()> {
+    if !isolated("answers::a_drawn_audit_holds_ratified_and_late_candidates_until_conclusion")? {
+        return Ok(());
+    }
+    let Round {
+        mut pipeline,
+        blind,
+        ordinary,
+    } = round()?;
+    supply(&blind[1].0)?;
+    let current = Path::new(CURRENT);
+    let directory = current.join("audit/seed");
+    save(&directory.join("sample.json"), AUDIT_SAMPLE)?;
+    save(&directory.join("comparison.json"), r#"{"units":[]}"#)?;
+    pipeline.ratify(&reviewed_digest()?, "yes")?;
+    assert!(decision_on(&blind[0].0)?.is_none());
+    owner_answer(&pipeline, &format!("candidate-{ordinary}"), "refuted")?;
+    resume(&pipeline)?;
+    assert!(decision_on(&ordinary)?.is_none());
+    assert!(decision_on(&blind[0].0)?.is_none());
+
+    save(&directory.join("conclusion.json"), "{}")?;
+    save(
+        &current.join("audits.json"),
+        r#"{"state":"assessed","plan":{"seed":"seed"}}"#,
+    )?;
+    resume(&pipeline)?;
+    for subject in [&ordinary, &blind[0].0] {
+        assert!(decision_on(subject)?.is_some());
+    }
+    Ok(())
+}
+
+#[test]
+fn an_old_round_holds_a_late_candidate_while_a_followup_sample_is_drawn() -> R<()> {
+    if !isolated("answers::an_old_round_holds_a_late_candidate_while_a_followup_sample_is_drawn")? {
+        return Ok(());
+    }
+    let Round {
+        mut pipeline,
+        blind,
+        ordinary,
+    } = round()?;
+    supply(&blind[1].0)?;
+    pipeline.ratify(&reviewed_digest()?, "yes")?;
+    let current = Path::new(CURRENT);
+    let audit = current.join("audit/seed");
+    let grades = audit.join("grades.json");
+    save(&grades, r#"{"batches":[]}"#)?;
+    let sample = audit.join("sample.json");
+    save(&sample, &indented(&obj([("grades", pin(&grades)?)])))?;
+    let comparison = audit.join("comparison.json");
+    save(&comparison, &indented(&obj([("sample", pin(&sample)?)])))?;
+    let reconciliation = audit.join("reconciliation.json");
+    save(&reconciliation, r#"{"decisions":[]}"#)?;
+    let conclusion = obj([
+        ("contract", s("evaluator-audit-conclusion/v2")),
+        ("comparison", pin(&comparison)?),
+        ("reconciliation", pin(&reconciliation)?),
+        (
+            "strata",
+            Value::Array(vec![obj([("within_tolerance", Value::Bool(false))])]),
+        ),
+    ]);
+    save(&audit.join("conclusion.json"), &indented(&conclusion))?;
+    let audits = current.join("audits.json");
+    save(&audits, r#"{"state":"unassessed","plan":{"seed":"next"}}"#)?;
+    let next = current.join("audit/next");
+    save(&next.join("sample.json"), AUDIT_SAMPLE)?;
+    owner_answer(&pipeline, &format!("candidate-{ordinary}"), "refuted")?;
+    resume(&pipeline)?;
+    assert!(decision_on(&ordinary)?.is_none());
+    save(&next.join("conclusion.json"), "{}")?;
+    save(&audits, r#"{"state":"assessed","plan":{"seed":"next"}}"#)?;
+    resume(&pipeline)?;
+    assert!(decision_on(&ordinary)?.is_some());
+    Ok(())
+}
+
+#[test]
+fn an_unreviewed_veto_cannot_hide_an_owner_answer() -> R<()> {
+    if !isolated("answers::an_unreviewed_veto_cannot_hide_an_owner_answer")? {
+        return Ok(());
+    }
+    let Round {
+        mut pipeline,
+        blind,
+        ordinary,
+    } = round()?;
+    supply(&blind[1].0)?;
+    let stray = pipeline.veto_path(&format!("candidate-{}", blind[0].0))?;
+    save(&stray, "{}")?;
+    let error = pipeline.ratify(&reviewed_digest()?, "yes").unwrap_err();
+    assert!(error.contains("review the updated digest"), "{error}");
+    assert!(!pipeline.round()?.join("ratification.json").exists());
+    io(fs::remove_file(stray))?;
+    pipeline.ratify(&reviewed_digest()?, "yes")?;
+    assert!(decision_on(&blind[0].0)?.is_some());
+    let late = format!("candidate-{ordinary}");
+    owner_answer(&pipeline, &late, "refuted")?;
+    save(&pipeline.veto_path(&late)?, "{}")?;
+    assert!(resume(&pipeline).is_err());
+    assert!(decision_on(&ordinary)?.is_none());
+    io(fs::remove_file(pipeline.veto_path(&late)?))?;
+    resume(&pipeline)?;
+    assert!(decision_on(&ordinary)?.is_some());
     Ok(())
 }
 

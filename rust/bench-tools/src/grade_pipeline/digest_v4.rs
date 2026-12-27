@@ -66,6 +66,31 @@ impl Pipeline {
         if !faults.is_empty() {
             return Err(faults.join("; "));
         }
+        let after = path.with_file_name(format!("{name}.after.json"));
+        let receipt = self.round()?.join("ratification.json");
+        if receipt.is_file() {
+            let receipt = read_json(&receipt)?;
+            let manifest = read_json(&checked(Path::new("."), field(&receipt, "digest")?)?)?;
+            let row = list(&manifest, "entries")?
+                .iter()
+                .find(|row| text(row, "name") == Ok(name))
+                .ok_or("ruling missing from ratified digest")?;
+            if !field(row, "before")?.py_eq(&pin(path)?) {
+                return Err("ruling differs from the ratified question".into());
+            }
+            if let Some(veto) = self.reviewed_veto(row, &manifest)? {
+                return Ok(Some(veto));
+            }
+            if let Some(settled) = optional(row, "after") {
+                checked(Path::new("."), settled)?;
+            } else if !after.is_file() {
+                return Ok(None);
+            } else if text(&read_json(&after)?, "settled_by")? != "owner" {
+                return Err("ratified question requires an owner answer".into());
+            }
+            self.tool(&["ruling", "check", &shown(path), &shown(&after)])?;
+            return Ok(Some(after));
+        }
         let route = py(delegation::route_under(
             &repo,
             &before,
@@ -76,8 +101,6 @@ impl Pipeline {
         if route.version != 4 {
             return Err("ruling did not bind adopted policy v4".into());
         }
-        let after = path.with_file_name(format!("{name}.after.json"));
-        let ratified = self.round()?.join("ratification.json").is_file();
         let case = text(field(&before, "case")?, "path")?;
         let mut row = obj([
             ("name", s(name)),
@@ -124,10 +147,9 @@ impl Pipeline {
             let blind = !route.withheld.is_empty();
             put(&mut row, "tier", s(if blind { "blind" } else { "owner" }))?;
             put(&mut row, "reason", s(route.reasons.join(", ")))?;
-            if !ratified
-                && !list(&self.state, "pending")?
-                    .iter()
-                    .any(|n| n.as_str() == Some(name))
+            if !list(&self.state, "pending")?
+                .iter()
+                .any(|n| n.as_str() == Some(name))
             {
                 rows(&mut self.state, "pending")?.push(s(name));
             }
@@ -136,13 +158,6 @@ impl Pipeline {
             &self.round()?.join(format!("digest/{name}.json")),
             &indented(&row),
         )?;
-        if ratified && self.veto_path(name)?.is_file() {
-            return self.veto_path(name).map(Some);
-        }
-        if ratified && after.is_file() {
-            self.tool(&["ruling", "check", &shown(path), &shown(&after)])?;
-            return Ok(Some(after));
-        }
         Ok(None)
     }
 
