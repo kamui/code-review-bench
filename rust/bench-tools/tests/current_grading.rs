@@ -11,6 +11,7 @@ mod grading_fixture;
 
 use bench_tools::current_grading::{self, Documents, Failure, Root, validate_documents};
 use bench_tools::pyjson::{self, Duplicates, Value};
+use bench_tools::pytext::PyPath;
 use bench_tools::sha256::hex_digest;
 use grading_fixture::{RUN, Variant, build};
 use std::path::{Path, PathBuf};
@@ -374,6 +375,38 @@ fn an_inventory_pins_an_attempt_by_the_hash_of_the_file_it_names() {
         }));
         finished.store(true, Ordering::Relaxed);
         checked.unwrap();
+    });
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn a_pin_never_names_a_file_that_became_a_link_by_the_hash_of_its_target() {
+    let directory = root("file-or-link").canonicalize().unwrap();
+    for name in ["one", "two"] {
+        write(&directory, name, name);
+    }
+    let [file, link, path] = ["file", "link", "path"].map(|name| directory.join(name));
+    std::fs::hard_link(directory.join("one"), &path).unwrap();
+    let path_bytes = PyPath::new(path.as_os_str().as_encoded_bytes());
+    let pins = [pin("path", "one"), pin("two", "two")].map(|pin| json(&pin).py_str());
+
+    let finished = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            while !finished.load(Ordering::Relaxed) {
+                std::os::unix::fs::symlink("two", &link).unwrap();
+                std::fs::rename(&link, &path).unwrap();
+                std::fs::hard_link(directory.join("one"), &file).unwrap();
+                std::fs::rename(&file, &path).unwrap();
+            }
+        });
+        let root = opened(&directory);
+        let mismatched = (0..2_000).find_map(|at| {
+            let pinned = root.pin_file(&path_bytes).map(|pin| pin.py_str());
+            (!pinned.as_ref().is_ok_and(|pinned| pins.contains(pinned))).then_some((at, pinned))
+        });
+        finished.store(true, Ordering::Relaxed);
+        assert!(mismatched.is_none(), "{mismatched:?}");
     });
     std::fs::remove_dir_all(directory).unwrap();
 }

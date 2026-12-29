@@ -9,7 +9,7 @@ use crate::sha256;
 use std::cell::{OnceCell, RefCell};
 use std::collections::HashMap;
 use std::fs::{File, Metadata};
-use std::io::Read;
+use std::io::{self, Read};
 use std::os::unix::fs::OpenOptionsExt;
 use std::rc::Rc;
 
@@ -20,10 +20,10 @@ fn readable(found: &Metadata) -> Py<()> {
     Err(Raised::Os("not a regular file".into()))
 }
 
-/// The file at `path`, open for reading. A FIFO or device is refused before it is opened, because opening a FIFO
-/// releases a writer that waits for a reader. One swapped in after that check is refused once open, and `O_NONBLOCK`
-/// keeps that open from waiting for a writer.
-fn open(path: &PyPath) -> Py<File> {
+/// The file at `path`, open for reading with `flags`, or the error that open returned. A FIFO or device is refused
+/// before it is opened, because opening a FIFO releases a writer that waits for a reader. One swapped in after that
+/// check is refused once open, and `O_NONBLOCK` keeps that open from waiting for a writer.
+fn open(path: &PyPath, flags: i32) -> Py<io::Result<File>> {
     if path.as_bytes().contains(&0) {
         return Err(Raised::Value("embedded null byte".into()));
     }
@@ -31,13 +31,17 @@ fn open(path: &PyPath) -> Py<File> {
     let name = path.to_path_buf();
     readable(&past_replaced_links(|| std::fs::metadata(&name)).map_err(failed)?)?;
     let mut options = File::options();
-    options.read(true).custom_flags(nix::libc::O_NONBLOCK);
-    let file = past_replaced_links(|| options.open(&name)).map_err(failed)?;
-    readable(&file.metadata().map_err(failed)?)?;
-    Ok(file)
+    options
+        .read(true)
+        .custom_flags(nix::libc::O_NONBLOCK | flags);
+    let opened = past_replaced_links(|| options.open(&name));
+    if let Ok(file) = &opened {
+        readable(&file.metadata().map_err(failed)?)?;
+    }
+    Ok(opened)
 }
 
-fn failed(path: &PyPath, error: &std::io::Error) -> Raised {
+fn failed(path: &PyPath, error: &io::Error) -> Raised {
     Raised::Os(pytext::os_error(error, path.as_bytes()))
 }
 
@@ -71,7 +75,23 @@ pub(super) struct Files(RefCell<HashMap<Vec<u8>, Rc<Contents>>>);
 
 impl Files {
     pub(super) fn read(&self, path: &PyPath) -> Py<Rc<Contents>> {
-        let mut file = open(path)?;
+        let file = open(path, 0)?.map_err(|error| failed(path, &error))?;
+        self.contents(path, file)
+    }
+
+    /// `read` for a path whose links are already resolved, or `None` when its last part is a symbolic link by now, so
+    /// that the bytes are never those of a file with another name.
+    pub(super) fn read_resolved(&self, path: &PyPath) -> Py<Option<Rc<Contents>>> {
+        match open(path, nix::libc::O_NOFOLLOW)? {
+            Err(error) if error.raw_os_error() == Some(nix::libc::ELOOP) => Ok(None),
+            opened => {
+                let file = opened.map_err(|error| failed(path, &error))?;
+                self.contents(path, file).map(Some)
+            }
+        }
+    }
+
+    fn contents(&self, path: &PyPath, mut file: File) -> Py<Rc<Contents>> {
         let mut bytes = Vec::new();
         file.read_to_end(&mut bytes)
             .map_err(|error| failed(path, &error))?;
