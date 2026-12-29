@@ -596,6 +596,18 @@ fn a_concluded_failed_audit_releases_candidates_and_remains_unassessed() -> R<()
     reconciled_audit(true)
 }
 
+fn conclusion(comparison: &Path, reconciliation: &Path, passed: bool) -> R<String> {
+    Ok(indented(&obj([
+        ("contract", s("evaluator-audit-conclusion/v2")),
+        ("comparison", pin(comparison)?),
+        ("reconciliation", pin(reconciliation)?),
+        (
+            "strata",
+            Value::Array(vec![obj([("within_tolerance", Value::Bool(passed))])]),
+        ),
+    ])))
+}
+
 fn reconciled_audit(outside_tolerance: bool) -> R<()> {
     let auth = fixture()?;
     let current = Path::new(CURRENT);
@@ -639,7 +651,12 @@ fn reconciled_audit(outside_tolerance: bool) -> R<()> {
         let mut compared = read_json(&comparison)?;
         put(&mut compared, "sample", pin(&sample)?)?;
         save(&comparison, &indented(&compared))?;
-        save(Path::new("outside-tolerance"), "")?;
+        let reconciliation = directory.join("reconciliation.json");
+        save(&reconciliation, r#"{"decisions":[]}"#)?;
+        save(
+            Path::new("failed-conclusion.json"),
+            &conclusion(&comparison, &reconciliation, false)?,
+        )?;
     }
     let unit = "private/att-001#c1";
     saved_question(
@@ -667,13 +684,11 @@ fn reconciled_audit(outside_tolerance: bool) -> R<()> {
         "tools",
         r#"if test "$1 $2" = 'evaluator-audit conclude'; then
         if grep -q AD-one-eligibility bench/grading/current/candidates.json; then exit 9; fi
-        if test -f outside-tolerance; then
+        if test -f failed-conclusion.json; then
+            test -f "$4"
             dir=bench/grading/current/audit/seed
             cp drawn-grades.json "$dir/grades.json"
-            cp "$4" "$dir/reconciliation.json"
-            comparison=$(sha256sum "$dir/comparison.json" | cut -d' ' -f1)
-            reconciliation=$(sha256sum "$dir/reconciliation.json" | cut -d' ' -f1)
-            echo '{"contract":"evaluator-audit-conclusion/v2","strata":[{"within_tolerance":false}],"comparison":{"path":"'"$dir"'/comparison.json","sha256":"'"$comparison"'"},"reconciliation":{"path":"'"$dir"'/reconciliation.json","sha256":"'"$reconciliation"'"}}' > "$dir/conclusion.json"
+            cp failed-conclusion.json "$dir/conclusion.json"
             exit 1
         fi
         echo '{}' > bench/grading/current/audit/seed/conclusion.json
@@ -775,16 +790,10 @@ fn followup_draw(passed: Option<bool>) -> R<()> {
         save(&comparison, &indented(&obj([("sample", pin(&sample)?)])))?;
         let reconciliation = audit.join("reconciliation.json");
         save(&reconciliation, r#"{"decisions":[]}"#)?;
-        let conclusion = obj([
-            ("contract", s("evaluator-audit-conclusion/v2")),
-            ("comparison", pin(&comparison)?),
-            ("reconciliation", pin(&reconciliation)?),
-            (
-                "strata",
-                Value::Array(vec![obj([("within_tolerance", Value::Bool(passed))])]),
-            ),
-        ]);
-        save(&audit.join("conclusion.json"), &indented(&conclusion))?;
+        save(
+            &audit.join("conclusion.json"),
+            &conclusion(&comparison, &reconciliation, passed)?,
+        )?;
     }
     let audits = current.join("audits.json");
     save(&audits, r#"{"state":"unassessed","plan":{"seed":"next"}}"#)?;
