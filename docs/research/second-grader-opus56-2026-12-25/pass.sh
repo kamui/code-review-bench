@@ -16,13 +16,15 @@ READ_SECONDS=120
 here=$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
 private=$(CDPATH='' cd -- "$here/../../.." && pwd -P)/.local
 CAP_USD=150
-usage() { echo "usage: pass.sh authorize|left|launch|status|stop|meters r3b|last|r1|r2" >&2; exit 2; }
+usage() { echo "usage: pass.sh authorize|left|launch|status|stop|meters r3b|last|r1|r2|sonnet-last|sonnet-r1" >&2; exit 2; }
 action=${1:-} part=${2:-}
 case $part in
     r3b) root=$private/roots/main state=.local/second-dec21-main-r3b-v1 config=$(cd "$here" && ls stage1.config.v*.json | sort -V | tail -n 1) ;;
     last) root=$private/roots/last state=.local/second-dec19-v1 config=stage2.last.config.v1.json ;;
     r1) root=$private/roots/main state=.local/second-dec19-v1 config=stage2.r1.config.v1.json ;;
     r2) root=$private/roots/main state=.local/second-dec20-main-round2-v1 config=stage2.r2.config.v2.json ;;
+    sonnet-last) root=$private/roots/last state=.local/second-dec29-v1 config=sonnet.last.config.v1.json ;;
+    sonnet-r1) root=$private/roots/main state=.local/second-dec29-v1 config=sonnet.r1.config.v1.json ;;
     *) usage ;;
 esac
 config=docs/research/$(basename "$here")/$config
@@ -80,7 +82,7 @@ case $action in
         own_the_test
         cap=$(left "$root/$(jq -r .plan "$here/$(basename "$config")")")
         jq --argjson cap "$cap" '.authorization.approval.capUsd = $cap' "$here/$(basename "$config")" >"$root/$config"
-        cp "$here"/approval{,.v4}.md "$here"/cache-root.v{2,3}.md "$root/$(dirname "$config")/"
+        cp "$here"/approval{,.v4,.v5}.md "$here"/cache-root.v{2,3}.md "$root/$(dirname "$config")/"
         second_pass authorize
         ;;
     meters) read_meters ;;
