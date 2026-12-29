@@ -172,6 +172,17 @@ fn standing_cap(auth: &Value) -> R<Usd> {
     }
 }
 
+fn check_directory(auth: &Value, dir: &Path) -> R<()> {
+    if Path::new(text(auth, "directory")?) != dir
+        || !dir.starts_with(".local")
+        || dir
+            .components()
+            .any(|p| !matches!(p, std::path::Component::Normal(_)))
+    {
+        return Err("authorization must name this checkout-relative .local directory".into());
+    }
+    Ok(())
+}
 fn validate(auth: &Value, dir: &Path) -> R<()> {
     let grader = field(auth, "grader")?;
     if !matches!(text(grader, "model")?, OPUS_56 | NEON)
@@ -186,14 +197,7 @@ fn validate(auth: &Value, dir: &Path) -> R<()> {
         return Err("require a positive standing budget for adjudication".into());
     }
     quota_stop_percent(auth, f64::NAN)?;
-    if Path::new(text(auth, "directory")?) != dir
-        || !dir.starts_with(".local")
-        || dir
-            .components()
-            .any(|p| !matches!(p, std::path::Component::Normal(_)))
-    {
-        return Err("authorization must name this checkout-relative .local directory".into());
-    }
+    check_directory(auth, dir)?;
     local(text(auth, "round")?)?;
     field(auth, "runtimes")?;
     if let Some(reference) = optional(auth, "audit") {
@@ -304,7 +308,8 @@ fn execute(command: Command, executable: PathBuf) -> R<()> {
         read_json(&path)?
     };
     let auth = read_json(&checked(Path::new("."), field(&state, "authorization")?)?)?;
-    validate(&auth, &dir)?;
+    check_directory(&auth, &dir)?;
+    let valid = validate(&auth, &dir);
 
     if text(field(&auth, "grader")?, "model")? == NEON && start.is_some() {
         put(&mut state, "gradingListPriceUsd", int(0))?;
@@ -318,8 +323,8 @@ fn execute(command: Command, executable: PathBuf) -> R<()> {
     };
     let saves_error =
         pipeline.v4() || !matches!(command, Command::Veto { .. } | Command::Ratify { .. });
-    let result = match pipeline.validate_round() {
-        Err(error) if start.is_some() => return Err(error),
+    let result = match valid.and_then(|()| pipeline.validate_round()) {
+        Err(error) if start.is_some() || !pipeline.v4() => return Err(error),
         Err(error) => Err(error),
         Ok(()) => pipeline.dispatch(command),
     };
