@@ -22,7 +22,7 @@ case $part in
     r3b) root=$private/roots/main state=.local/second-dec21-main-r3b-v1 config=$(cd "$here" && ls stage1.config.v*.json | sort -V | tail -n 1) ;;
     last) root=$private/roots/last state=.local/second-dec19-v1 config=stage2.last.config.v1.json ;;
     r1) root=$private/roots/main state=.local/second-dec19-v1 config=stage2.r1.config.v1.json ;;
-    r2) root=$private/roots/main state=.local/second-dec20-main-round2-v1 config=stage2.r2.config.v1.json ;;
+    r2) root=$private/roots/main state=.local/second-dec20-main-round2-v1 config=stage2.r2.config.v2.json ;;
     *) usage ;;
 esac
 config=docs/research/$(basename "$here")/$config
