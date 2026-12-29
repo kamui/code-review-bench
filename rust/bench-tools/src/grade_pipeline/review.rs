@@ -138,7 +138,9 @@ impl Pipeline {
             let record = read_json(&before)?;
             let subject = text(field(&record, "filing")?, "subject")?;
             if !self.can_file_veto(subject, ruling, &review)? {
-                put(&mut self.state, "applyingVeto", Value::Null)?;
+                if optional(&self.state, "applyingVeto").is_some() {
+                    put(&mut self.state, "applyingVeto", Value::Null)?;
+                }
                 return Err(format!(
                     "the remaining budget cannot fund the regrade that a veto of {ruling} needs"
                 ));

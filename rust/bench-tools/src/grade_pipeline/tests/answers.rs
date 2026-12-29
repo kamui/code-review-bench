@@ -328,9 +328,21 @@ fn a_failed_command_stays_in_the_state_until_a_retry_succeeds() -> R<()> {
     let error = ratify().unwrap_err();
     assert!(error.contains("admission.json"), "{error}");
     assert_eq!(text(&saved()?, "error")?, error);
+    let on_another_branch = || {
+        script("git", "echo main");
+        let error = resume(&pipeline).unwrap_err();
+        assert!(error.contains("staging branch"), "{error}");
+        assert_eq!(text(&saved()?, "error")?, error);
+        script("git", "echo grading/fixture");
+        resume(&pipeline)?;
+        assert!(optional(&saved()?, "error").is_none());
+        R::Ok(())
+    };
+    on_another_branch()?;
     supply(&blind[1].0)?;
     ratify()?;
     assert!(optional(&saved()?, "error").is_none());
+    on_another_branch()?;
 
     let late = owner_answer(&pipeline, &format!("candidate-{ordinary}"), "problem")?;
     for outcome in ["cannot-tell", "withdrawn"] {

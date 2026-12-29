@@ -516,7 +516,7 @@ fn refused_veto() -> R<(Pipeline, String)> {
     assert!(!pipeline.veto_path(&ruling)?.exists());
     assert_eq!(records(), original);
     let state = saved_state(&pipeline)?;
-    assert!(optional(&state, "applyingVeto").is_none());
+    assert!(field(&state, "applyingVeto").is_err());
     assert_eq!(text(&state, "error")?, error);
     Ok((pipeline, ruling))
 }

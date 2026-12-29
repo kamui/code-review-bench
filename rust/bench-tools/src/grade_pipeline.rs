@@ -316,22 +316,12 @@ fn execute(command: Command, executable: PathBuf) -> R<()> {
         auth,
         state,
     };
-    pipeline.validate_round()?;
     let saves_error =
         pipeline.v4() || !matches!(command, Command::Veto { .. } | Command::Ratify { .. });
-    let result = match command {
-        Command::Veto {
-            ruling,
-            outcome,
-            reason,
-            ..
-        } => pipeline.veto(&ruling, &outcome, &reason),
-        Command::Ratify { digest, answer, .. } => pipeline.ratify(&digest, &answer),
-        _ if list(&pipeline.state, "completed")?.len() < STAGES.len() => pipeline.drive(),
-        _ if pipeline.v4() && text(&pipeline.state, "stage")? == "ratified" => {
-            pipeline.file_late_answers()
-        }
-        _ => return Ok(()),
+    let result = match pipeline.validate_round() {
+        Err(error) if start.is_some() => return Err(error),
+        Err(error) => Err(error),
+        Ok(()) => pipeline.dispatch(command),
     };
     if let Err(error) = &result
         && saves_error
@@ -343,6 +333,21 @@ fn execute(command: Command, executable: PathBuf) -> R<()> {
 }
 
 impl Pipeline {
+    fn dispatch(&mut self, command: Command) -> R<()> {
+        match command {
+            Command::Veto {
+                ruling,
+                outcome,
+                reason,
+                ..
+            } => self.veto(&ruling, &outcome, &reason),
+            Command::Ratify { digest, answer, .. } => self.ratify(&digest, &answer),
+            _ if list(&self.state, "completed")?.len() < STAGES.len() => self.drive(),
+            _ if !self.v4() => Ok(()),
+            _ if text(&self.state, "stage")? == "ratified" => self.file_late_answers(),
+            _ => self.checkpoint(),
+        }
+    }
     fn tool(&self, args: &[&str]) -> R<String> {
         let mut cmd = Process::new(&self.executable);
         cmd.args(args);
