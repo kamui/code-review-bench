@@ -79,7 +79,8 @@ impl Pipeline {
     }
 
     pub(super) fn publish_records(&self, changes: &[(&str, &Value)], candidate: bool) -> R<bool> {
-        let (stage, files, invalidated) = self.stage_records(changes)?;
+        let stage = self.dir.join("filing").join(clean_context::uuid4()?);
+        let (files, invalidated) = self.stage_records(changes, &stage)?;
         if candidate
             && self.round()?.join("ratification.json").is_file()
             && !self.can_regrade(&invalidated)?
@@ -99,11 +100,10 @@ impl Pipeline {
         Ok(true)
     }
 
-    fn stage_records(&self, changes: &[(&str, &Value)]) -> R<(PathBuf, Vec<Value>, Batches)> {
+    fn stage_records(&self, changes: &[(&str, &Value)], stage: &Path) -> R<(Vec<Value>, Batches)> {
         self.check()?;
         let root = Path::new(CURRENT);
-        let stage = self.dir.join("filing").join(clean_context::uuid4()?);
-        io(fs::create_dir_all(&stage))?;
+        io(fs::create_dir_all(stage))?;
         let invalidate = changes.iter().any(|(name, _)| {
             *name == "claims.json"
                 || self.v4()
@@ -162,7 +162,7 @@ impl Pipeline {
                 invalidated.insert((key.0.to_owned(), key.1.to_owned()));
             }
         }
-        Ok((stage, files, invalidated))
+        Ok((files, invalidated))
     }
 
     pub(super) fn can_file_veto(&self, subject: &str, ruling: &str, review: &Value) -> R<bool> {
@@ -171,17 +171,21 @@ impl Pipeline {
         }
         let _lock = io(current_grading::record_lock(b"."))?;
         let draft = self.dir.join("filing").join(clean_context::uuid4()?);
-        let veto = super::review::veto_path(&draft, ruling)?;
+        io(fs::create_dir_all(&draft))?;
+        let funded = self.can_file_draft(subject, ruling, review, &draft);
+        io(fs::remove_dir_all(draft))?;
+        funded
+    }
+
+    fn can_file_draft(&self, subject: &str, ruling: &str, review: &Value, draft: &Path) -> R<bool> {
+        let veto = super::review::veto_path(draft, ruling)?;
         save(&veto, &indented(review))?;
         let changes = self
-            .candidate_records(subject, &veto, &draft)?
+            .candidate_records(subject, &veto, draft)?
             .ok_or("candidate already decided")?;
         let changes: Vec<_> = changes.iter().map(|(name, doc)| (*name, doc)).collect();
-        let (stage, _, invalidated) = self.stage_records(&changes)?;
-        let funded = self.can_regrade(&invalidated)?;
-        io(fs::remove_dir_all(stage))?;
-        io(fs::remove_dir_all(draft))?;
-        Ok(funded)
+        let (_, invalidated) = self.stage_records(&changes, &draft.join("records"))?;
+        self.can_regrade(&invalidated)
     }
 
     fn can_regrade(&self, invalidated: &Batches) -> R<bool> {

@@ -8,6 +8,7 @@ mod b64;
 mod packed;
 
 const CANDIDATE: &str = "NC-0123456789ab";
+const STATE: &str = ".local/test/pipeline-state.json";
 const TEST: &str = "veto::veto_replaces_a_grade_naming_the_decided_candidate";
 
 fn corpus() -> R<Value> {
@@ -181,6 +182,11 @@ fn tool(args: &[&str]) -> R<()> {
             current_grading::redacted_evidence::recheck(&root, &docs.redacted).unwrap();
         }
         ["calibration", op, ..] => {
+            if Path::new("replacement").exists() && Path::new("block-checkpoint").exists() {
+                io(fs::remove_file("block-checkpoint"))?;
+                io(fs::rename(STATE, "saved-state.json"))?;
+                io(fs::create_dir(STATE))?;
+            }
             match calibration::run(b".", op, CURRENT.as_bytes(), proposed, None, None).unwrap() {
                 calibration::Outcome::Done(bytes) => stdout = bytes,
                 calibration::Outcome::Problems(bytes) => {
@@ -589,5 +595,103 @@ fn an_interrupted_veto_resumes_when_the_budget_no_longer_covers_a_regrade() -> R
     pipeline.veto(&ruling, "refuted", "The lock prevents the race.")?;
     assert!(optional(&pipeline.state, "applyingVeto").is_none());
     assert_eq!(pipeline.count("batches")?, 1);
+    Ok(())
+}
+
+#[test]
+fn a_veto_resumes_after_losing_the_checkpoint_of_its_digest() -> R<()> {
+    if !isolated("veto::a_veto_resumes_after_losing_the_checkpoint_of_its_digest")? {
+        return Ok(());
+    }
+    resume_after_digest_interruption(false)
+}
+
+#[test]
+fn a_veto_resumes_when_only_its_report_was_replaced() -> R<()> {
+    if !isolated("veto::a_veto_resumes_when_only_its_report_was_replaced")? {
+        return Ok(());
+    }
+    resume_after_digest_interruption(true)
+}
+
+fn resume_after_digest_interruption(only_report: bool) -> R<()> {
+    let reason = "The lock prevents the race.";
+    let (mut pipeline, ruling, _) = provisional_round_at("t-example", CANDIDATE, &corpus()?)?;
+    records()?;
+    real_checks()?;
+    pipeline.refresh()?;
+    let round = pipeline.round()?;
+    let (manifest, report) = (round.join("digest.json"), round.join("digest.md"));
+    let (old_manifest, old_report) = (read(&manifest)?, read(&report)?);
+    save(Path::new("block-checkpoint"), "")?;
+    pipeline.veto(&ruling, "refuted", reason).unwrap_err();
+    assert_ne!(read(&manifest)?, old_manifest);
+    assert_ne!(read(&report)?, old_report);
+    if only_report {
+        save(&manifest, &old_manifest)?;
+    }
+    io(fs::remove_dir(STATE))?;
+    io(fs::rename("saved-state.json", STATE))?;
+    pipeline.state = saved_state(&pipeline)?;
+    assert_eq!(text(&pipeline.state, "applyingVeto")?, ruling);
+
+    let interrupted = read(&manifest)?;
+    save(&manifest, "{}")?;
+    let error = pipeline.veto(&ruling, "refuted", reason).unwrap_err();
+    assert!(error.contains("changed"), "{error}");
+    assert_eq!(read(&manifest)?, "{}");
+    save(&manifest, &interrupted)?;
+
+    for _ in 0..2 {
+        pipeline.veto(&ruling, "refuted", reason)?;
+        let state = saved_state(&pipeline)?;
+        assert!(optional(&state, "applyingVeto").is_none());
+        assert!(field(&state, "digest")?.py_eq(&pin(&manifest)?));
+        assert_eq!(pipeline.count("batches")?, 1);
+    }
+    save(&manifest, "{}")?;
+    let error = pipeline.veto(&ruling, "refuted", reason).unwrap_err();
+    assert_eq!(error, "digest changed since the checkpoint");
+    Ok(())
+}
+
+#[test]
+fn a_resume_keeps_the_error_of_an_unfinished_veto() -> R<()> {
+    if !isolated("veto::a_resume_keeps_the_error_of_an_unfinished_veto")? {
+        return Ok(());
+    }
+    let (mut pipeline, ruling) = refused_veto()?;
+    put(&mut pipeline.state, "applyingVeto", s(ruling))?;
+    put(&mut pipeline.state, "error", s("interrupted regrade"))?;
+    pipeline.checkpoint()?;
+    execute(
+        Command::Resume {
+            dir: pipeline.dir.clone(),
+        },
+        pipeline.executable.clone(),
+    )?;
+    assert_eq!(
+        text(&saved_state(&pipeline)?, "error")?,
+        "interrupted regrade"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_veto_that_cannot_be_staged_leaves_no_draft() -> R<()> {
+    if !isolated("veto::a_veto_that_cannot_be_staged_leaves_no_draft")? {
+        return Ok(());
+    }
+    let (mut pipeline, ruling) = refused_veto()?;
+    put(
+        &mut pipeline.auth,
+        "runs",
+        Value::Array(vec![s("runs/other")]),
+    )?;
+    let error = pipeline
+        .veto(&ruling, "suggestion", "The write is optional.")
+        .unwrap_err();
+    assert!(error.contains("unapproved batch"), "{error}");
+    assert_eq!(io(fs::read_dir(pipeline.dir.join("filing")))?.count(), 0);
     Ok(())
 }

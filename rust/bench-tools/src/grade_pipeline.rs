@@ -350,6 +350,7 @@ impl Pipeline {
             _ if list(&self.state, "completed")?.len() < STAGES.len() => self.drive(),
             _ if !self.v4() => Ok(()),
             _ if text(&self.state, "stage")? == "ratified" => self.file_late_answers(),
+            _ if optional(&self.state, "applyingVeto").is_some_and(Value::truthy) => Ok(()),
             _ => self.checkpoint(),
         }
     }

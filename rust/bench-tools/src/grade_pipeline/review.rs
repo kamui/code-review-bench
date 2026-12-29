@@ -87,6 +87,7 @@ impl Pipeline {
             return Err("finish the interrupted veto before another review".into());
         }
         self.recover_filing()?;
+        self.recover_digest()?;
         let path = self.veto_path(ruling)?;
         let (_, manifest) = self.verified_digest()?;
         let row = list(&manifest, "entries")?

@@ -1,9 +1,18 @@
 use super::*;
 use crate::delegation;
 use crate::ruling::{Repo, record};
+use crate::sha256::hex_digest;
 
 fn py<T>(result: crate::pyvalue::Py<T>) -> R<T> {
     result.map_err(|e| e.describe())
+}
+
+fn saved_digest(path: &Path) -> R<Value> {
+    if io(path.try_exists())? {
+        Ok(s(digest(path)?))
+    } else {
+        Ok(Value::Null)
+    }
 }
 
 impl Pipeline {
@@ -284,17 +293,57 @@ impl Pipeline {
             text(&self.auth, "round")?,
             &manifest,
         )?;
-        let path = self.round()?.join("digest.md");
-        save(&path, &report)?;
         save(&self.dir.join("digest.md"), &report)?;
-        put(&mut manifest, "digest", pin(&path)?)?;
+        let path = self.round()?.join("digest.md");
+        put(
+            &mut manifest,
+            "digest",
+            obj([
+                ("path", s(shown(&path))),
+                ("sha256", s(hex_digest(report.as_bytes()))),
+            ]),
+        )?;
         put(
             &mut manifest,
             "read",
             Value::Array(selected.into_iter().map(s).collect()),
         )?;
-        let path = self.round()?.join("digest.json");
-        save(&path, &indented(&manifest))?;
-        put(&mut self.state, "digest", pin(&path)?)
+        let mut journal = obj([]);
+        for (name, content) in [("digest.md", report), ("digest.json", indented(&manifest))] {
+            let old = saved_digest(&self.round()?.join(name))?;
+            put(&mut journal, name, obj([("old", old), ("new", s(content))]))?;
+        }
+        save(&self.digest_journal(), &indented(&journal))?;
+        self.finish_digest()
+    }
+
+    fn digest_journal(&self) -> PathBuf {
+        self.dir.join("publishing-digest.json")
+    }
+    pub(super) fn recover_digest(&mut self) -> R<()> {
+        if self.digest_journal().exists() {
+            self.finish_digest()?;
+        }
+        Ok(())
+    }
+    fn finish_digest(&mut self) -> R<()> {
+        let round = self.round()?;
+        let journal = read_json(&self.digest_journal())?;
+        for name in ["digest.md", "digest.json"] {
+            let change = field(&journal, name)?;
+            let content = text(change, "new")?;
+            let path = round.join(name);
+            let saved = saved_digest(&path)?;
+            if saved.as_str() == Some(&hex_digest(content.as_bytes())) {
+                continue;
+            }
+            if !saved.py_eq(field(change, "old")?) {
+                return Err(format!("{name} changed while the digest was being saved"));
+            }
+            save(&path, content)?;
+        }
+        put(&mut self.state, "digest", pin(&round.join("digest.json"))?)?;
+        self.checkpoint()?;
+        io(fs::remove_file(self.digest_journal()))
     }
 }
