@@ -317,28 +317,29 @@ fn execute(command: Command, executable: PathBuf) -> R<()> {
         state,
     };
     pipeline.validate_round()?;
-    match command {
+    let saves_error =
+        pipeline.v4() || !matches!(command, Command::Veto { .. } | Command::Ratify { .. });
+    let result = match command {
         Command::Veto {
             ruling,
             outcome,
             reason,
             ..
-        } => return pipeline.veto(&ruling, &outcome, &reason),
-        Command::Ratify { digest, answer, .. } => return pipeline.ratify(&digest, &answer),
-        _ => {}
-    }
-    if list(&pipeline.state, "completed")?.len() == STAGES.len() {
-        if pipeline.v4() && text(&pipeline.state, "stage")? == "ratified" {
-            return pipeline.file_late_answers();
+        } => pipeline.veto(&ruling, &outcome, &reason),
+        Command::Ratify { digest, answer, .. } => pipeline.ratify(&digest, &answer),
+        _ if list(&pipeline.state, "completed")?.len() < STAGES.len() => pipeline.drive(),
+        _ if pipeline.v4() && text(&pipeline.state, "stage")? == "ratified" => {
+            pipeline.file_late_answers()
         }
-        return Ok(());
-    }
-    if let Err(error) = pipeline.drive() {
-        put(&mut pipeline.state, "error", s(&error))?;
+        _ => return Ok(()),
+    };
+    if let Err(error) = &result
+        && saves_error
+    {
+        put(&mut pipeline.state, "error", s(error))?;
         pipeline.checkpoint()?;
-        return Err(error);
     }
-    Ok(())
+    result
 }
 
 impl Pipeline {

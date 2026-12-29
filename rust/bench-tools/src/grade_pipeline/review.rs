@@ -2,7 +2,7 @@ use super::*;
 
 impl Pipeline {
     pub(super) fn veto_path(&self, name: &str) -> R<PathBuf> {
-        Ok(self.round()?.join(format!("vetoes/{}.json", local(name)?)))
+        veto_path(&self.round()?, name)
     }
     pub(super) fn reviewed_veto(&self, row: &Value, manifest: &Value) -> R<Option<PathBuf>> {
         let path = self.veto_path(text(row, "name")?)?;
@@ -133,6 +133,16 @@ impl Pipeline {
         ]);
         if path.exists() && read(&path)? != indented(&review) {
             return Err("cannot change an existing veto".into());
+        }
+        if !path.exists() && matches!(kind, "candidate" | "pre-existing-admission") {
+            let record = read_json(&before)?;
+            let subject = text(field(&record, "filing")?, "subject")?;
+            if !self.can_file_veto(subject, ruling, &review)? {
+                put(&mut self.state, "applyingVeto", Value::Null)?;
+                return Err(format!(
+                    "the remaining budget cannot fund the regrade that a veto of {ruling} needs"
+                ));
+            }
         }
         put(&mut self.state, "applyingVeto", s(ruling))?;
         self.checkpoint()?;
@@ -277,7 +287,7 @@ impl Pipeline {
             .iter()
             .any(|name| round.join(format!("rulings/{name}.after.json")).exists())
         {
-            return Ok(());
+            return self.checkpoint();
         }
         let receipt = self.saved_receipt()?;
         live::check_receipt(
@@ -290,10 +300,10 @@ impl Pipeline {
         for name in &pending {
             if self.fileable(name)? {
                 self.file_ratified(&manifest, &pending)?;
-                return self.checkpoint();
+                break;
             }
         }
-        Ok(())
+        self.checkpoint()
     }
     pub(super) fn fileable(&self, name: &str) -> R<bool> {
         let rulings = self.round()?.join("rulings");
@@ -504,22 +514,21 @@ impl Pipeline {
         Ok(())
     }
     pub(super) fn admit_candidate(
-        &self,
         packet: &Value,
         subject: &str,
         outcome: &str,
         id: &Value,
-        decisions: &mut Value,
-        candidates: &Value,
-    ) -> R<bool> {
-        let candidate = list(candidates, "candidates")?
+        mut decisions: Value,
+        candidates: Value,
+    ) -> R<Vec<(&'static str, Value)>> {
+        let candidate = list(&candidates, "candidates")?
             .iter()
             .find(|c| text(c, "id") == Ok(subject))
             .ok_or("unknown candidate")?;
         let target = text(candidate, "target")?;
         let mut family = field(packet, "family")?.clone();
         let impact = field(packet, "impact")?;
-        rows(decisions, "decisions")?.push(impact.clone());
+        rows(&mut decisions, "decisions")?.push(impact.clone());
         let root = Path::new(CURRENT);
         let mut references = read_json(&root.join("references.json"))?;
         let task = rows(&mut references, "targets")?
@@ -533,7 +542,7 @@ impl Pipeline {
             }
             rows(task, "pre_existing_problems")?.push(family);
         } else {
-            let decision = list(decisions, "decisions")?
+            let decision = list(&decisions, "decisions")?
                 .iter()
                 .find(|d| optional(d, "id").is_some_and(|v| v.py_eq(id)))
                 .ok_or("missing eligibility")?;
@@ -555,17 +564,18 @@ impl Pipeline {
                 rows(document, key)?.push(new.clone());
             }
         }
-        self.publish_records(
-            &[
-                ("adjudications.json", decisions),
-                ("references.json", &references),
-                ("claims.json", &claims),
-                ("credits.json", &credits),
-                ("candidates.json", candidates),
-            ],
-            true,
-        )
+        Ok(vec![
+            ("adjudications.json", decisions),
+            ("references.json", references),
+            ("claims.json", claims),
+            ("credits.json", credits),
+            ("candidates.json", candidates),
+        ])
     }
+}
+
+pub(super) fn veto_path(root: &Path, name: &str) -> R<PathBuf> {
+    Ok(root.join(format!("vetoes/{}.json", local(name)?)))
 }
 
 fn answer_pin<'a>(receipt: &'a Value, answer: &Path) -> R<Option<&'a Value>> {

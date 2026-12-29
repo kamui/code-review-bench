@@ -305,6 +305,53 @@ fn an_answer_after_ratification_is_filed_once() -> R<()> {
 }
 
 #[test]
+fn a_failed_command_stays_in_the_state_until_a_retry_succeeds() -> R<()> {
+    if !isolated("answers::a_failed_command_stays_in_the_state_until_a_retry_succeeds")? {
+        return Ok(());
+    }
+    let Round {
+        pipeline,
+        blind,
+        ordinary,
+    } = round()?;
+    let saved = || read_json(&pipeline.dir.join("pipeline-state.json"));
+    let ratify = || {
+        execute(
+            Command::Ratify {
+                dir: pipeline.dir.clone(),
+                digest: reviewed_digest()?,
+                answer: "yes".into(),
+            },
+            pipeline.executable.clone(),
+        )
+    };
+    let error = ratify().unwrap_err();
+    assert!(error.contains("admission.json"), "{error}");
+    assert_eq!(text(&saved()?, "error")?, error);
+    supply(&blind[1].0)?;
+    ratify()?;
+    assert!(optional(&saved()?, "error").is_none());
+
+    let late = owner_answer(&pipeline, &format!("candidate-{ordinary}"), "problem")?;
+    for outcome in ["cannot-tell", "withdrawn"] {
+        let error = resume(&pipeline).unwrap_err();
+        assert!(error.contains("admission.json"), "{error}");
+        assert_eq!(text(&saved()?, "error")?, error);
+        if outcome == "withdrawn" {
+            io(fs::remove_file(&late))?;
+        } else {
+            owner_answer(&pipeline, &format!("candidate-{ordinary}"), outcome)?;
+        }
+        resume(&pipeline)?;
+        assert!(optional(&saved()?, "error").is_none());
+        if outcome != "withdrawn" {
+            owner_answer(&pipeline, &format!("candidate-{ordinary}"), "problem")?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn a_label_answered_after_ratification_is_filed() -> R<()> {
     if !isolated("answers::a_label_answered_after_ratification_is_filed")? {
         return Ok(());
