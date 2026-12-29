@@ -3,19 +3,19 @@
 #
 # `left` prints what the cap leaves for the batches of the part's plan, or of the plan given after PART.
 # `authorize` writes a stage 2 part's authorization with that. resume.sh does it for stage 1.
+# Only one part may be authorized or launched at a time. `launch` refuses an authorization whose cap is more than what
+# the other parts have left since it was written.
 # `launch` starts `bench-tools evaluator-audit second-pass launch` and reads the plan's meters every two minutes until
 # it ends. The tool reads them only before a launch and compares the rounded percentage, so it starts no session from
-# half a point below its own stop. At week_stop percent of the unrounded week, on `stop`, or when this script ends early, the watchdog stops this
+# half a point below its own stop. At WEEK_STOP percent of the unrounded week, on `stop`, or when this script ends early, the watchdog stops this
 # part's running sessions until the launcher has ended.
 set -euo pipefail
 shopt -s nullglob
-# week-limit.v1.md: 99% until the week resets on 2026-12-26 at 09:00 UTC.
-WEEK_RESET=$(date -u -d 2026-12-26T09:00:00Z +%s)
-week_stop() { if [ "$(date -u +%s)" -lt "$WEEK_RESET" ]; then echo 99; else echo 95; fi; }
+WEEK_STOP=95
 READ_SECONDS=120
 here=$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
 private=$(CDPATH='' cd -- "$here/../../.." && pwd -P)/.local
-CAP_USD=130
+CAP_USD=150
 usage() { echo "usage: pass.sh authorize|left|launch|status|stop|meters r3b|last|r1|r2" >&2; exit 2; }
 action=${1:-} part=${2:-}
 case $part in
@@ -68,13 +68,19 @@ left() {
     done | jq -s --argjson cap "$CAP_USD" '(($cap - (map(. // 0) | add // 0)) * 100 | floor) / 100'
 }
 
+own_the_test() {
+    exec 8>"$private/test.lock"
+    flock -n 8 || { echo "another part of the test is being authorized or run" >&2; exit 1; }
+}
+
 case $action in
     left) left "${3:-$root/$(jq -r .plan "$here/$(basename "$config")")}" ;;
     authorize)
         [ "$part" != r3b ] || { echo "resume.sh authorizes stage 1" >&2; exit 2; }
+        own_the_test
         cap=$(left "$root/$(jq -r .plan "$here/$(basename "$config")")")
         jq --argjson cap "$cap" '.authorization.approval.capUsd = $cap' "$here/$(basename "$config")" >"$root/$config"
-        cp "$here/approval.md" "$here/cache-root.v2.md" "$root/$(dirname "$config")/"
+        cp "$here"/approval{,.v4}.md "$here"/cache-root.v{2,3}.md "$root/$(dirname "$config")/"
         second_pass authorize
         ;;
     meters) read_meters ;;
@@ -91,15 +97,22 @@ case $action in
         echo "asked the watchdog to stop; it acts within a minute"
         ;;
     launch)
-        if [ "$(date -u +%s)" -ge "$WEEK_RESET" ] && [ "$(jq .authorization.quotaStopPercent "$here/$(basename "$config")")" -gt 94 ]; then
-            echo "the higher weekly limit ended with the week; authorize the next version with resume.sh" >&2
+        [ -f "$root/$authorization" ] || { echo "$part is not authorized" >&2; exit 2; }
+        if ! jq -e '.quotaStopPercent <= 94' "$root/$authorization" >/dev/null; then
+            echo "the higher weekly limit ended with its week; authorize the next version" >&2
+            exit 2
+        fi
+        own_the_test
+        remains=$(left "$root/$(jq -r .plan.path "$root/$authorization")")
+        if ! jq -e --argjson remains "$remains" '.budgetCapUsd <= $remains' "$root/$authorization" >/dev/null; then
+            echo "$part's cap is more than the \$$remains the other parts leave it; authorize the next version" >&2
             exit 2
         fi
         mkdir -p "$control"
         exec 9>"$control/lock"
         flock -n 9 || { echo "a watchdog already runs for $part" >&2; exit 1; }
         rm -f "$control/stop"
-        second_pass launch --authorization "$authorization" 9>&- &
+        second_pass launch --authorization "$authorization" 8>&- 9>&- &
         launcher=$!
         trap 'note "the watchdog is ending; stopping any running session"; stop_sessions' EXIT
         note "watching launcher $launcher"
@@ -112,10 +125,9 @@ case $action in
             fi
             if [ "$SECONDS" -ge "$next" ]; then
                 next=$((SECONDS + READ_SECONDS))
-                if week=$(read_meters 9>&- | jq -er '.claude.seven_day | .utilization_precise // .utilization'); then
-                    stop=$(week_stop)
-                    if jq -en --argjson week "$week" --argjson stop "$stop" '$week >= $stop' >/dev/null; then
-                        note "the week is at $week%, at or over $stop%; stopping this part's sessions"
+                if week=$(read_meters 8>&- 9>&- | jq -er '.claude.seven_day | .utilization_precise // .utilization'); then
+                    if jq -en --argjson week "$week" --argjson stop "$WEEK_STOP" '$week >= $stop' >/dev/null; then
+                        note "the week is at $week%, at or over $WEEK_STOP%; stopping this part's sessions"
                         stop_sessions
                         break
                     fi
