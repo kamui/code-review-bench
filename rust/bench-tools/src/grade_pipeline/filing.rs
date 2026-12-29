@@ -1,6 +1,8 @@
 use super::adjudicate::Case;
 use super::*;
 
+type Batches = BTreeSet<(String, String)>;
+
 fn band_parties(before: &Value) -> R<(&Value, &Value)> {
     let answers = list(before, "answers")?;
     let recommender = answers
@@ -77,10 +79,31 @@ impl Pipeline {
     }
 
     pub(super) fn publish_records(&self, changes: &[(&str, &Value)], candidate: bool) -> R<bool> {
+        let stage = self.dir.join("filing").join(clean_context::uuid4()?);
+        let (files, invalidated) = self.stage_records(changes, &stage)?;
+        if candidate
+            && self.round()?.join("ratification.json").is_file()
+            && !self.can_regrade(&invalidated)?
+        {
+            io(fs::remove_dir_all(&stage))?;
+            return Ok(false);
+        }
+        self.tool(&["current-grading", "check", "--current", &shown(&stage)])?;
+        let queue = self.tool(&["calibration", "queue", "--proposed", &shown(&stage)])?;
+        save(&stage.join("decision-queue.json"), &queue)?;
+        self.tool(&["calibration", "check", "--proposed", &shown(&stage)])?;
+        save(
+            &self.dir.join("publishing.json"),
+            &indented(&Value::Array(files)),
+        )?;
+        self.finish_filing()?;
+        Ok(true)
+    }
+
+    fn stage_records(&self, changes: &[(&str, &Value)], stage: &Path) -> R<(Vec<Value>, Batches)> {
         self.check()?;
         let root = Path::new(CURRENT);
-        let stage = self.dir.join("filing").join(clean_context::uuid4()?);
-        io(fs::create_dir_all(&stage))?;
+        io(fs::create_dir_all(stage))?;
         let invalidate = changes.iter().any(|(name, _)| {
             *name == "claims.json"
                 || self.v4()
@@ -117,6 +140,7 @@ impl Pipeline {
             crate::grade::invalidate(b".", stage.as_os_str().as_encoded_bytes())
                 .map_err(|e| format!("invalid proposed claim links: {e:?}"))?;
         }
+        let mut invalidated = BTreeSet::new();
         if invalidate && self.v4() {
             let current = read_json(&root.join("grades.json"))?;
             let proposed = read_json(&stage.join("grades.json"))?;
@@ -124,43 +148,50 @@ impl Pipeline {
                 .iter()
                 .map(|batch| Ok((text(batch, "run")?, text(batch, "target")?)))
                 .collect::<R<BTreeSet<_>>>()?;
-            let mut invalidated = BTreeSet::new();
             for batch in list(&current, "batches")? {
                 let key = (text(batch, "run")?, text(batch, "target")?);
                 if kept.contains(&key) {
                     continue;
                 }
-                invalidated.insert(key);
                 if !self.approved_batch(batch)? {
                     return Err(format!(
                         "proposed filing would invalidate unapproved batch {}/{}",
                         key.0, key.1
                     ));
                 }
-            }
-            if candidate
-                && self.round()?.join("ratification.json").is_file()
-                && !invalidated.is_empty()
-                && crate::regrade::authorized_cap(&self.auth)?.is_some()
-                && !self.can_regrade(&invalidated)?
-            {
-                io(fs::remove_dir_all(&stage))?;
-                return Ok(false);
+                invalidated.insert((key.0.to_owned(), key.1.to_owned()));
             }
         }
-        self.tool(&["current-grading", "check", "--current", &shown(&stage)])?;
-        let queue = self.tool(&["calibration", "queue", "--proposed", &shown(&stage)])?;
-        save(&stage.join("decision-queue.json"), &queue)?;
-        self.tool(&["calibration", "check", "--proposed", &shown(&stage)])?;
-        save(
-            &self.dir.join("publishing.json"),
-            &indented(&Value::Array(files)),
-        )?;
-        self.finish_filing()?;
-        Ok(true)
+        Ok((files, invalidated))
     }
 
-    fn can_regrade(&self, invalidated: &BTreeSet<(&str, &str)>) -> R<bool> {
+    pub(super) fn can_file_veto(&self, subject: &str, ruling: &str, review: &Value) -> R<bool> {
+        if crate::regrade::authorized_cap(&self.auth)?.is_none() {
+            return Ok(true);
+        }
+        let _lock = io(current_grading::record_lock(b"."))?;
+        let draft = self.dir.join("filing").join(clean_context::uuid4()?);
+        io(fs::create_dir_all(&draft))?;
+        let funded = self.can_file_draft(subject, ruling, review, &draft);
+        io(fs::remove_dir_all(draft))?;
+        funded
+    }
+
+    fn can_file_draft(&self, subject: &str, ruling: &str, review: &Value, draft: &Path) -> R<bool> {
+        let veto = super::review::veto_path(draft, ruling)?;
+        save(&veto, &indented(review))?;
+        let changes = self
+            .candidate_records(subject, &veto, draft)?
+            .ok_or("candidate already decided")?;
+        let changes: Vec<_> = changes.iter().map(|(name, doc)| (*name, doc)).collect();
+        let (_, invalidated) = self.stage_records(&changes, &draft.join("records"))?;
+        self.can_regrade(&invalidated)
+    }
+
+    fn can_regrade(&self, invalidated: &Batches) -> R<bool> {
+        if invalidated.is_empty() || crate::regrade::authorized_cap(&self.auth)?.is_none() {
+            return Ok(true);
+        }
         let cap = self.remaining()?;
         if cap <= Usd::default() {
             return Ok(false);
@@ -171,7 +202,7 @@ impl Pipeline {
         let mut used = Usd::default();
         for batch in list(&plan, "batches")? {
             let key = (text(batch, "run")?, text(batch, "target")?);
-            if !invalidated.contains(&key) {
+            if !invalidated.contains(&(key.0.to_owned(), key.1.to_owned())) {
                 continue;
             }
             let reviews = list(&plan, "reviews")?

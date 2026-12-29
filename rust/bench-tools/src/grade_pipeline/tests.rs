@@ -358,6 +358,13 @@ fn unattended_pipeline() -> R<()> {
     );
     resume()?;
     assert_eq!(read(Path::new("calls"))?, calls);
+    let ratify = Command::Ratify {
+        dir: dir.clone(),
+        digest: "digest".into(),
+        answer: "yes".into(),
+    };
+    assert!(execute(ratify, tool).unwrap_err().contains("v4 round"));
+    assert!(read_json(&dir.join("pipeline-state.json"))?.py_eq(&state));
     Ok(())
 }
 

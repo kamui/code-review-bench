@@ -1,3 +1,4 @@
+use super::review::veto_path;
 use super::*;
 use std::process::Stdio;
 
@@ -420,6 +421,20 @@ impl Pipeline {
         ]))
     }
     pub(super) fn file_candidate(&self, subject: &str, after: &Path) -> R<bool> {
+        let _lock = io(current_grading::record_lock(b"."))?;
+        let Some(changes) = self.candidate_records(subject, after, &self.round()?)? else {
+            return Ok(true);
+        };
+        let changes: Vec<_> = changes.iter().map(|(name, doc)| (*name, doc)).collect();
+        self.publish_records(&changes, true)
+    }
+    /// `root` holds the `vetoes` and `admissions` directories: the round's own, or a draft of them.
+    pub(super) fn candidate_records(
+        &self,
+        subject: &str,
+        after: &Path,
+        root: &Path,
+    ) -> R<Option<Vec<(&'static str, Value)>>> {
         let result = read_json(after)?;
         let owner = self.v4() && text(&result, "settled_by") == Ok("owner");
         if !owner && text(&result, "settled_by")? != "agents" {
@@ -436,10 +451,9 @@ impl Pipeline {
                 .find_map(|(answer, filing)| (answer == agreed).then_some(filing))
                 .ok_or("not a delegated candidate outcome")?,
         };
-        let _lock = io(current_grading::record_lock(b"."))?;
-        let root = Path::new(CURRENT);
-        let decisions = root.join("adjudications.json");
-        let candidates = root.join("candidates.json");
+        let current = Path::new(CURRENT);
+        let decisions = current.join("adjudications.json");
+        let candidates = current.join("candidates.json");
         let mut doc = read_json(&candidates)?;
         let row = rows(&mut doc, "candidates")?
             .iter_mut()
@@ -460,7 +474,7 @@ impl Pipeline {
                         && optional(d, if owner { "receipt" } else { "settlement" })
                             .is_some_and(|v| v.py_eq(&proof))
                 }) {
-                    return Ok(true);
+                    return Ok(None);
                 }
             }
             return Err("candidate already decided".into());
@@ -479,7 +493,7 @@ impl Pipeline {
                 return Err(format!("candidate {subject} changed since its question"));
             }
         }
-        let mut decision = if owner && after == self.veto_path(text(&result, "ruling")?)? {
+        let mut decision = if owner && after == veto_path(root, text(&result, "ruling")?)? {
             self.owner_filing(after)?
         } else if owner {
             self.answer_filing(after)?
@@ -505,7 +519,7 @@ impl Pipeline {
             let ruling = text(&result, "ruling")?;
             let (supplied, data) = self.admission(ruling, subject, text(row, "target")?)?;
             if let Some(supplied) = supplied {
-                let record = self.round()?.join(format!("admissions/{ruling}.json"));
+                let record = root.join(format!("admissions/{ruling}.json"));
                 save(
                     &record,
                     &indented(&obj([
@@ -526,12 +540,12 @@ impl Pipeline {
             items.push(decision);
         }
         if let Some(packet) = packet {
-            return self.admit_candidate(&packet, subject, agreed, &id, &mut records, &doc);
+            return Self::admit_candidate(&packet, subject, agreed, &id, records, doc).map(Some);
         }
-        self.publish_records(
-            &[("adjudications.json", &records), ("candidates.json", &doc)],
-            true,
-        )
+        Ok(Some(vec![
+            ("adjudications.json", records),
+            ("candidates.json", doc),
+        ]))
     }
     pub(super) fn candidates(&mut self) -> R<()> {
         let doc = read_json(&Path::new(CURRENT).join("candidates.json"))?;
