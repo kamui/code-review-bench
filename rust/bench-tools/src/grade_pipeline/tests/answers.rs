@@ -685,6 +685,7 @@ fn reconciled_audit(outside_tolerance: bool) -> R<()> {
         r#"if test "$1 $2" = 'evaluator-audit conclude'; then
         if grep -q AD-one-eligibility bench/grading/current/candidates.json; then exit 9; fi
         if test -f failed-conclusion.json; then
+            test "$4" = .local/test/reconciliation.json
             test -f "$4"
             dir=bench/grading/current/audit/seed
             cp drawn-grades.json "$dir/grades.json"
