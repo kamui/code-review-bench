@@ -1,6 +1,7 @@
 //! Files one command reads more than once. A saved review is named by its claims, its grades and its batch's
 //! fingerprint, and each of them hashes and parses it.
 
+use crate::pyfs::past_replaced_links;
 use crate::pyjson::Value;
 use crate::pytext::{self, PyPath};
 use crate::pyvalue::{self, Py, Raised};
@@ -27,12 +28,11 @@ fn open(path: &PyPath) -> Py<File> {
         return Err(Raised::Value("embedded null byte".into()));
     }
     let failed = |error| failed(path, &error);
-    readable(&std::fs::metadata(path.to_path_buf()).map_err(failed)?)?;
-    let file = File::options()
-        .read(true)
-        .custom_flags(nix::libc::O_NONBLOCK)
-        .open(path.to_path_buf())
-        .map_err(failed)?;
+    let name = path.to_path_buf();
+    readable(&past_replaced_links(|| std::fs::metadata(&name)).map_err(failed)?)?;
+    let mut options = File::options();
+    options.read(true).custom_flags(nix::libc::O_NONBLOCK);
+    let file = past_replaced_links(|| options.open(&name)).map_err(failed)?;
     readable(&file.metadata().map_err(failed)?)?;
     Ok(file)
 }

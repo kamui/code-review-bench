@@ -4,11 +4,26 @@
 //! symbolic-link loops are kept as written rather than refused.
 
 use std::ffi::OsStr;
+use std::io;
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 
 fn os(path: &[u8]) -> &Path {
     Path::new(OsStr::from_bytes(path))
+}
+
+/// `call`, made again while it returns `EINVAL`, up to a limit that still reports a lasting one. macOS returns it from
+/// a call that reads a symbolic link just as `rename` replaces it, and the next call reads the new link:
+/// <https://github.com/kamui/code-review-bench/issues/682>.
+pub(crate) fn past_replaced_links<T>(mut call: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    const RETRIES: usize = 15;
+    for _ in 0..RETRIES {
+        match call() {
+            Err(error) if error.raw_os_error() == Some(nix::libc::EINVAL) => {}
+            result => return result,
+        }
+    }
+    call()
 }
 
 /// `Path(path).resolve()`. A relative path is taken from the current directory.
@@ -62,7 +77,7 @@ pub fn resolve(path: &[u8]) -> Vec<u8> {
             current = known.clone().unwrap_or_else(|| next.clone());
             continue;
         }
-        let Ok(target) = std::fs::read_link(os(&next)) else {
+        let Ok(target) = past_replaced_links(|| std::fs::read_link(os(&next))) else {
             current = next;
             continue;
         };
@@ -167,6 +182,26 @@ pub fn normpath(path: &[u8]) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_passing_einval_is_read_past() {
+        let failing = |errno: i32, times: usize| {
+            let mut calls = 0;
+            let result = past_replaced_links(|| {
+                calls += 1;
+                if calls <= times {
+                    Err(io::Error::from_raw_os_error(errno))
+                } else {
+                    Ok(())
+                }
+            });
+            (result.map_err(|error| error.raw_os_error().unwrap()), calls)
+        };
+        let (invalid, missing) = (nix::libc::EINVAL, nix::libc::ENOENT);
+        assert_eq!(failing(invalid, 3), (Ok(()), 4));
+        assert_eq!(failing(missing, 3), (Err(missing), 1));
+        assert_eq!(failing(invalid, usize::MAX).0, Err(invalid));
+    }
 
     #[test]
     fn resolve_follows_links_and_keeps_missing_parts() {
