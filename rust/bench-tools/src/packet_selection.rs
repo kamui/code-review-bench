@@ -33,12 +33,14 @@ pub fn path_of(value: &Value) -> Py<PyPath> {
     }
 }
 
-/// `path.resolve()`.
+/// `path.resolve()`, refused when a symbolic link in it could not be read.
 pub fn resolve(path: &PyPath) -> Py<PyPath> {
     if path.as_bytes().contains(&0) {
         return value_error("lstat: embedded null character in path");
     }
-    Ok(PyPath::new(&pyfs::resolve(path.as_bytes())))
+    pyfs::resolve_through_links(path.as_bytes())
+        .map(|resolved| PyPath::new(&resolved))
+        .map_err(|unread| Raised::Os(pytext::os_error(&unread.error, &unread.path)))
 }
 
 /// `json.loads(raw)` for bytes, which `json` decodes by the encoding it detects. Rust holds only UTF-8 text, so the

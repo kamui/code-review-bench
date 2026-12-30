@@ -11,6 +11,7 @@ mod grading_fixture;
 
 use bench_tools::current_grading::{self, Documents, Failure, Root, validate_documents};
 use bench_tools::pyjson::{self, Duplicates, Value};
+use bench_tools::pytext::PyPath;
 use bench_tools::sha256::hex_digest;
 use grading_fixture::{RUN, Variant, build};
 use std::path::{Path, PathBuf};
@@ -375,5 +376,69 @@ fn an_inventory_pins_an_attempt_by_the_hash_of_the_file_it_names() {
         finished.store(true, Ordering::Relaxed);
         checked.unwrap();
     });
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+/// What pinning `name` returned each time, while another thread keeps calling `swap`.
+fn pins_during(
+    directory: &Path,
+    name: &str,
+    swap: impl Fn() + Sync,
+) -> Vec<Result<String, Failure>> {
+    let path = PyPath::new(directory.join(name).as_os_str().as_encoded_bytes());
+    let root = opened(directory);
+    let finished = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            while !finished.load(Ordering::Relaxed) {
+                swap();
+            }
+        });
+        let pins = (0..2_000).map(|_| root.pin_file(&path).map(|pin| pin.py_str()));
+        let pins = pins.collect();
+        finished.store(true, Ordering::Relaxed);
+        pins
+    })
+}
+
+#[test]
+fn a_pin_never_names_a_file_that_became_a_link_by_the_hash_of_its_target() {
+    let directory = root("file-or-link").canonicalize().unwrap();
+    for name in ["one", "two"] {
+        write(&directory, name, name);
+    }
+    let [one, file, link, path] = ["one", "file", "link", "path"].map(|name| directory.join(name));
+    std::fs::hard_link(&one, &path).unwrap();
+    let expected = [pin("path", "one"), pin("two", "two")].map(|pin| json(&pin).py_str());
+    let pins = pins_during(&directory, "path", || {
+        std::os::unix::fs::symlink("two", &link).unwrap();
+        std::fs::rename(&link, &path).unwrap();
+        std::fs::hard_link(&one, &file).unwrap();
+        std::fs::rename(&file, &path).unwrap();
+    });
+    for pin in pins {
+        assert!(expected.contains(&pin.unwrap()));
+    }
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn a_pin_never_names_a_file_by_the_hash_of_one_its_directory_came_to_lead_to() {
+    let directory = root("directory-or-link").canonicalize().unwrap();
+    write(&directory, "record/file", "one");
+    write(&directory, "other/file", "two");
+    let [record, aside] = ["record", "aside"].map(|name| directory.join(name));
+    let expected = [pin("record/file", "one"), pin("other/file", "two")];
+    let expected = expected.map(|pin| json(&pin).py_str());
+    let pins = pins_during(&directory, "record/file", || {
+        std::fs::rename(&record, &aside).unwrap();
+        std::os::unix::fs::symlink("other", &record).unwrap();
+        std::fs::remove_file(&record).unwrap();
+        std::fs::rename(&aside, &record).unwrap();
+    });
+    assert!(pins.iter().any(Result::is_ok));
+    for pin in pins.into_iter().flatten() {
+        assert!(expected.contains(&pin), "{pin}");
+    }
     std::fs::remove_dir_all(directory).unwrap();
 }

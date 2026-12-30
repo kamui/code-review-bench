@@ -1,15 +1,19 @@
 //! Files one command reads more than once. A saved review is named by its claims, its grades and its batch's
 //! fingerprint, and each of them hashes and parses it.
 
+use crate::pyfs::{self, past_replaced_links};
 use crate::pyjson::Value;
 use crate::pytext::{self, PyPath};
 use crate::pyvalue::{self, Py, Raised};
 use crate::sha256;
+use nix::fcntl::{self, OFlag};
+use nix::sys::stat::Mode;
 use std::cell::{OnceCell, RefCell};
 use std::collections::HashMap;
 use std::fs::{File, Metadata};
-use std::io::Read;
+use std::io::{self, Read};
 use std::os::unix::fs::OpenOptionsExt;
+use std::path::Path;
 use std::rc::Rc;
 
 fn readable(found: &Metadata) -> Py<()> {
@@ -19,25 +23,38 @@ fn readable(found: &Metadata) -> Py<()> {
     Err(Raised::Os("not a regular file".into()))
 }
 
-/// The file at `path`, open for reading. A FIFO or device is refused before it is opened, because opening a FIFO
-/// releases a writer that waits for a reader. One swapped in after that check is refused once open, and `O_NONBLOCK`
-/// keeps that open from waiting for a writer.
-fn open(path: &PyPath) -> Py<File> {
+/// What `opened` made of `path`, whose open must not wait for a writer. A FIFO or device is refused before it is
+/// opened, because opening a FIFO releases a writer that waits for a reader. One swapped in after that check is
+/// refused once open.
+fn open(path: &PyPath, opened: impl FnOnce(&Path) -> io::Result<File>) -> Py<io::Result<File>> {
     if path.as_bytes().contains(&0) {
         return Err(Raised::Value("embedded null byte".into()));
     }
     let failed = |error| failed(path, &error);
-    readable(&std::fs::metadata(path.to_path_buf()).map_err(failed)?)?;
-    let file = File::options()
-        .read(true)
-        .custom_flags(nix::libc::O_NONBLOCK)
-        .open(path.to_path_buf())
-        .map_err(failed)?;
-    readable(&file.metadata().map_err(failed)?)?;
+    let name = path.to_path_buf();
+    readable(&past_replaced_links(|| std::fs::metadata(&name)).map_err(failed)?)?;
+    let file = opened(&name);
+    if let Ok(file) = &file {
+        readable(&file.metadata().map_err(failed)?)?;
+    }
     Ok(file)
 }
 
-fn failed(path: &PyPath, error: &std::io::Error) -> Raised {
+fn through_links(path: &Path) -> io::Result<File> {
+    let mut options = File::options();
+    options.read(true).custom_flags(nix::libc::O_NONBLOCK);
+    past_replaced_links(|| options.open(path))
+}
+
+/// The file `parts` lead to below `base`, or `ELOOP` when one of them is a symbolic link.
+fn without_links(base: &Path, parts: &[&[u8]]) -> io::Result<File> {
+    let flags = OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK | OFlag::O_CLOEXEC;
+    parts.iter().try_fold(through_links(base)?, |parent, part| {
+        Ok(fcntl::openat(&parent, *part, flags, Mode::empty())?.into())
+    })
+}
+
+fn failed(path: &PyPath, error: &io::Error) -> Raised {
     Raised::Os(pytext::os_error(error, path.as_bytes()))
 }
 
@@ -71,7 +88,25 @@ pub(super) struct Files(RefCell<HashMap<Vec<u8>, Rc<Contents>>>);
 
 impl Files {
     pub(super) fn read(&self, path: &PyPath) -> Py<Rc<Contents>> {
-        let mut file = open(path)?;
+        let file = open(path, through_links)?.map_err(|error| failed(path, &error))?;
+        self.contents(path, file)
+    }
+
+    /// `read` for a resolved path inside `base`, or `None` when a part of it below `base` is a symbolic link by now,
+    /// so that the bytes are never those of a file with another name.
+    pub(super) fn read_resolved(&self, path: &PyPath, base: &PyPath) -> Py<Option<Rc<Contents>>> {
+        let parts =
+            pyfs::relative_parts(path.as_bytes(), base.as_bytes()).expect("path is inside base");
+        match open(path, |_| without_links(&base.to_path_buf(), &parts))? {
+            Err(error) if error.raw_os_error() == Some(nix::libc::ELOOP) => Ok(None),
+            file => {
+                let file = file.map_err(|error| failed(path, &error))?;
+                self.contents(path, file).map(Some)
+            }
+        }
+    }
+
+    fn contents(&self, path: &PyPath, mut file: File) -> Py<Rc<Contents>> {
         let mut bytes = Vec::new();
         file.read_to_end(&mut bytes)
             .map_err(|error| failed(path, &error))?;

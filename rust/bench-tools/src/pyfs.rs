@@ -4,15 +4,56 @@
 //! symbolic-link loops are kept as written rather than refused.
 
 use std::ffi::OsStr;
+use std::io;
 use std::os::unix::ffi::OsStrExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 fn os(path: &[u8]) -> &Path {
     Path::new(OsStr::from_bytes(path))
 }
 
+/// `call`, made again while it returns `EINVAL`, up to a limit that still reports a lasting one. macOS returns it from
+/// a call that reads a symbolic link just as `rename` replaces it, and a later call reads the new link:
+/// <https://github.com/kamui/code-review-bench/issues/682>.
+pub(crate) fn past_replaced_links<T>(mut call: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    const RETRIES: usize = 15;
+    for _ in 0..RETRIES {
+        match call() {
+            Err(error) if is_invalid(&error) => {}
+            result => return result,
+        }
+    }
+    call()
+}
+
+fn is_invalid(error: &io::Error) -> bool {
+    error.raw_os_error() == Some(nix::libc::EINVAL)
+}
+
 /// `Path(path).resolve()`. A relative path is taken from the current directory.
 pub fn resolve(path: &[u8]) -> Vec<u8> {
+    walk(path, |link| std::fs::read_link(link)).0
+}
+
+/// A symbolic link that kept returning `EINVAL`.
+pub struct UnreadLink {
+    pub path: Vec<u8>,
+    pub error: io::Error,
+}
+
+/// `resolve`, refused when a link stayed unreadable, since the path would then name the link and not where it leads.
+pub fn resolve_through_links(path: &[u8]) -> Result<Vec<u8>, UnreadLink> {
+    match walk(path, |link| std::fs::read_link(link)) {
+        (_, Some(unread)) => Err(unread),
+        (resolved, None) => Ok(resolved),
+    }
+}
+
+/// `resolve`, with the first link that stayed unreadable.
+fn walk(
+    path: &[u8],
+    mut read_link: impl FnMut(&Path) -> io::Result<PathBuf>,
+) -> (Vec<u8>, Option<UnreadLink>) {
     enum Part {
         Name(Vec<u8>),
         /// A symbolic link whose target parts precede this marker on the stack has been resolved.
@@ -31,6 +72,7 @@ pub fn resolve(path: &[u8]) -> Vec<u8> {
             .unwrap_or_else(|_| b"/".to_vec())
     };
     let mut seen: std::collections::HashMap<Vec<u8>, Option<Vec<u8>>> = Default::default();
+    let mut unread = None;
     while let Some(part) = rest.pop() {
         let name = match part {
             Part::Resolved(link) => {
@@ -52,17 +94,27 @@ pub fn resolve(path: &[u8]) -> Vec<u8> {
             next.push(b'/');
         }
         next.extend_from_slice(&name);
-        let is_link =
-            std::fs::symlink_metadata(os(&next)).is_ok_and(|meta| meta.file_type().is_symlink());
-        if !is_link {
-            current = next;
-            continue;
-        }
         if let Some(known) = seen.get(&next) {
             current = known.clone().unwrap_or_else(|| next.clone());
             continue;
         }
-        let Ok(target) = std::fs::read_link(os(&next)) else {
+        let target = past_replaced_links(|| {
+            let link = os(&next);
+            let found = std::fs::symlink_metadata(link)?;
+            found
+                .file_type()
+                .is_symlink()
+                .then(|| read_link(link))
+                .transpose()
+        });
+        let target = target.unwrap_or_else(|error| {
+            if unread.is_none() && is_invalid(&error) {
+                let path = next.clone();
+                unread = Some(UnreadLink { path, error });
+            }
+            None
+        });
+        let Some(target) = target else {
             current = next;
             continue;
         };
@@ -79,7 +131,7 @@ pub fn resolve(path: &[u8]) -> Vec<u8> {
                 .map(|part| Part::Name(part.to_vec())),
         );
     }
-    current
+    (current, unread)
 }
 
 fn parts(path: &[u8]) -> Vec<&[u8]> {
@@ -167,6 +219,52 @@ pub fn normpath(path: &[u8]) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_passing_einval_is_read_past() {
+        let failing = |errno: i32, times: usize| {
+            let mut calls = 0;
+            let result = past_replaced_links(|| {
+                calls += 1;
+                if calls <= times {
+                    Err(io::Error::from_raw_os_error(errno))
+                } else {
+                    Ok(())
+                }
+            });
+            (result.map_err(|error| error.raw_os_error().unwrap()), calls)
+        };
+        let (invalid, missing) = (nix::libc::EINVAL, nix::libc::ENOENT);
+        assert_eq!(failing(invalid, 3), (Ok(()), 4));
+        assert_eq!(failing(missing, 3), (Err(missing), 1));
+        assert_eq!(failing(invalid, usize::MAX).0, Err(invalid));
+    }
+
+    #[test]
+    fn a_link_that_stays_unreadable_is_reported_and_one_that_became_a_file_is_not() {
+        let base = std::env::temp_dir().join(format!("bench-tools-unread-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let base = base.canonicalize().unwrap();
+        let link = base.join("link");
+        let path = link.as_os_str().as_bytes();
+        std::os::unix::fs::symlink("target", &link).unwrap();
+        let invalid = || Err(io::Error::from_raw_os_error(nix::libc::EINVAL));
+
+        let (resolved, unread) = walk(path, |_| invalid());
+        let unread = unread.unwrap();
+        assert_eq!((resolved.as_slice(), unread.path.as_slice()), (path, path));
+        assert_eq!(unread.error.raw_os_error(), Some(nix::libc::EINVAL));
+
+        let (resolved, unread) = walk(path, |link| {
+            std::fs::remove_file(link)?;
+            std::fs::write(link, "")?;
+            invalid()
+        });
+        assert_eq!(resolved, path);
+        assert!(unread.is_none());
+        std::fs::remove_dir_all(&base).unwrap();
+    }
 
     #[test]
     fn resolve_follows_links_and_keeps_missing_parts() {

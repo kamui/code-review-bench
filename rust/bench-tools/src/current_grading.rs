@@ -495,16 +495,27 @@ impl Root {
         }
     }
 
-    /// `pin_file(path, root)`.
+    /// `pin_file(path, root)`. A path that leads through a symbolic link again after it was resolved is resolved again,
+    /// so the pin never gives one file's name with another file's hash.
     pub fn pin_file(&self, path: &PyPath) -> R<Value> {
-        let path = packet_selection::resolve(path)?;
-        let relative = pyfs::relative_to(path.as_bytes(), self.path.as_bytes())
-            .map_err(|message| Failure::Crash(format!("ValueError: {message}")))?;
-        let relative = text_of(&relative)?;
-        Ok(obj(vec![
-            ("path", Value::Str(relative)),
-            ("sha256", s(self.contents(&path)?.sha256())),
-        ]))
+        const ATTEMPTS: usize = 16;
+        for _ in 0..ATTEMPTS {
+            let path = packet_selection::resolve(path)?;
+            let relative = pyfs::relative_to(path.as_bytes(), self.path.as_bytes())
+                .map_err(|message| Failure::Crash(format!("ValueError: {message}")))?;
+            let relative = text_of(&relative)?;
+            let read = self.files.read_resolved(&path, &self.path);
+            if let Some(contents) = read.map_err(|raised| unhashed(&path, raised))? {
+                return Ok(obj(vec![
+                    ("path", Value::Str(relative)),
+                    ("sha256", s(contents.sha256())),
+                ]));
+            }
+        }
+        Err(cannot_read(
+            path.as_bytes(),
+            &format!("still leads through a symbolic link after it was resolved {ATTEMPTS} times"),
+        ))
     }
 
     fn contents(&self, path: &PyPath) -> R<Rc<files::Contents>> {
