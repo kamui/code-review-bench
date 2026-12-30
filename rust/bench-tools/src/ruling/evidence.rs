@@ -151,7 +151,8 @@ fn contradiction(record: &Value) -> Result<(), String> {
     Ok(())
 }
 
-fn audit_requirements(record: &Value, row: &Value, subject: &str) -> Result<(), String> {
+/// What the evidence for one disagreement between two graders lacks. `row` holds its `unit` and both answers.
+pub(crate) fn audit_requirements(record: &Value, row: &Value, subject: &str) -> Result<(), String> {
     let kind = text(row, "unit")?;
     let pairs = field(record, "decision_evidence")
         .and_then(|e| field(e, "comparisons"))

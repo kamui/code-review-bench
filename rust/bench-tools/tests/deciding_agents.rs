@@ -1,6 +1,8 @@
 //! The executors of `grade-pipeline` run through it: a fixture checkout with a real executor file for each client,
 //! fake `claude` and `codex` clients, a fake sign-in home and a fake `bench-tools` for the pipeline's other steps.
 //! No model is called. Each test runs in a process of its own, because the pipeline works in its current directory.
+//! Only a debug build can stand in for the Claude usage endpoint, so a release build has no such tests.
+#![cfg(debug_assertions)]
 
 use bench_tools::grade_pipeline::{Command as Pipeline, execute};
 use bench_tools::pyjson::{Dumps, Duplicates, Value, dumps, loads};
@@ -16,6 +18,7 @@ use std::time::{Duration, Instant};
 const TOOLS: &str = env!("CARGO_BIN_EXE_bench-tools");
 const ACCOUNT: &str = "0f9d2c1e-1111-4222-8333-444455556666";
 const TARGET: &str = "t-task";
+const HOST: &str = "fixture-workstation";
 
 /// The `claude` stand-in. Files beside it choose what it does, since the executor clears its environment.
 const CLAUDE: &str = r#"here=$(dirname "$0")
@@ -41,8 +44,9 @@ if test -f mcp.json; then
  reply=research
  "$here/probe" "$PWD" > "$here/claude.tools"
 fi
-ended=success
+ended=success; stop=end_turn
 case "$mode" in
+cut-off) stop=max_tokens;;
 budget) ended=error_max_budget_usd;;
 wrong-model) model=claude-sonnet-5-5;;
 wrong-effort) effort=low;;
@@ -52,12 +56,13 @@ if test "$mode" = tool; then tool='{"type":"tool_use","id":"t","name":"Bash","in
 logs="$HOME/.claude/projects/work"
 mkdir -p "$logs"
 {
-echo '{"type":"assistant","requestId":"r1","effort":"'"$effort"'",@ORGANIZATION@,"message":{"model":"'"$model"'","stop_reason":"end_turn","content":['"$tool"'{"type":"text","text":"done"}],"usage":{"input_tokens":10,"cache_creation_input_tokens":100,"cache_read_input_tokens":1000,"output_tokens":50,"cache_creation":{"ephemeral_5m_input_tokens":100,"ephemeral_1h_input_tokens":0}}}}'
+echo '{"type":"assistant","requestId":"r1","effort":"'"$effort"'",@ORGANIZATION@,"message":{"model":"'"$model"'","stop_reason":"'"$stop"'","content":['"$tool"'{"type":"text","text":"@HOST@"}],"usage":{"input_tokens":10,"cache_creation_input_tokens":100,"cache_read_input_tokens":1000,"output_tokens":50,"cache_creation":{"ephemeral_5m_input_tokens":100,"ephemeral_1h_input_tokens":0}}}}'
 if test "$mode" != incomplete; then
  echo '{"type":"cost-state","sessionId":"s","modelUsage":{"'"$model"'":{"inputTokens":10,"cacheCreationInputTokens":100,"cacheReadInputTokens":1000,"outputTokens":50}}}'
 fi
 } > "$logs/session.jsonl"
 if test "$mode" = hang; then echo $$ > "$here/pid"; exec sleep 60; fi
+if test "$mode" = blocked-logs; then mkdir transcripts; fi
 if test "$mode" = fail; then echo 'lost the connection' >&2; exit 3; fi
 printf '%s' '{"type":"result","subtype":"'$ended'","is_error":false,"total_cost_usd":0.001,"result":'
 cat "$here/$reply.string"
@@ -102,16 +107,25 @@ mkdir -p "$CODEX_HOME/sessions"
 echo '{"type":"session_meta","payload":{"id":"fresh",@CREATOR@}}'
 echo '{"type":"turn_context","payload":{"model":"'"$model"'","effort":"'"$effort"'"}}'
 if test "$mode" = tool; then echo '{"type":"response_item","payload":{"type":"web_search_call"}}'; fi
+if test "$mode" = silent; then
+ echo '{"type":"response_item","payload":{"type":"function_call","name":"mcp__grading__inspect"}}'
+ echo '{"type":"response_item","payload":{"type":"function_call_output"}}'
+else
+echo '{"type":"response_item","payload":{"type":"message","role":"assistant","text":"@HOST@"}}'
 echo '{"type":"token_usage_record","payload":{"response_id":"r1","usage":{"input_tokens":100,"cached_input_tokens":50,"cache_write_input_tokens":0,"output_tokens":'$output',"reasoning_output_tokens":0}}}'
+fi
+if test "$mode" = unpriced; then echo '{"type":"response_item","payload":{"type":"message","role":"assistant"}}'; fi
 if test "$mode" != incomplete; then echo '{"type":"event_msg","payload":{"type":"task_complete"}}'; fi
 } > "$CODEX_HOME/sessions/rollout-root.jsonl"
-case "$mode" in hang|spend) echo $$ > "$here/pid"; exec sleep 60;; esac
+if test "$mode" = blocked-logs; then mkdir transcripts; fi
+case "$mode" in hang|spend|silent) echo $$ > "$here/pid"; exec sleep 60;; esac
 if test "$mode" = fail; then echo 'lost the connection' >&2; exit 3; fi
 cat "$here/$reply.json" > "$out"
 "#;
 
 /// Calls the two research tools on the session's own workspace.
 const PROBE: &str = r#"cd "$1"
+grep -q '"bwrap_path": "@BWRAP@"' command-policy.json
 {
 echo '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}'
 echo '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"run","arguments":{"argv":["git","diff","main...review-head"],"cwd":"clone"}}}'
@@ -171,6 +185,14 @@ fn save(path: impl AsRef<Path>, content: &str) {
 fn script(path: impl AsRef<Path>, body: &str) {
     let body = body
         .replace("@TOOLS@", TOOLS)
+        .replace("@HOST@", HOST)
+        .replace(
+            "@BWRAP@",
+            &std::env::current_dir()
+                .unwrap()
+                .join("bwrap")
+                .to_string_lossy(),
+        )
         .replace(
             "@ORGANIZATION@",
             &format!(r#""organization{}":"{ACCOUNT}""#, "Uuid"),
@@ -334,6 +356,12 @@ impl Fixture {
         fixture.mode("ok");
         script("steps", STEPS);
         script("bin/bun", "echo card");
+        std::os::unix::fs::symlink("/usr/bin/bwrap", "bwrap").unwrap();
+        let values = fixture.root.join("values.json");
+        save(
+            &values,
+            &format!(r#"{{"schema_version":1,"hosts":{{"{HOST}":"machine-stand-in-01"}}}}"#),
+        );
         for client in ["claude", "codex"] {
             let done = Command::new(TOOLS)
                 .args([
@@ -346,6 +374,11 @@ impl Fixture {
                 .arg(fixture.client(client))
                 .args(["--out", &format!(".local/{client}")])
                 .env("HOME", fixture.root.join("account"))
+                .env("BENCH_REDACTION_VALUES", &values)
+                .env(
+                    "BENCH_BWRAP",
+                    std::env::current_dir().unwrap().join("bwrap"),
+                )
                 .output()
                 .unwrap();
             let printed = String::from_utf8(done.stdout).unwrap();
@@ -432,6 +465,7 @@ impl Fixture {
             ),
         );
         save(format!("{target}/packet.md"), "old packet");
+        save(format!("{target}/packet.v3.md"), "a later packet");
         save(
             format!("{target}/packet.v2.md"),
             "packet as reviewers saw it",
@@ -441,6 +475,13 @@ impl Fixture {
             r#"["captured issue"]"#,
         );
         let current = "bench/grading/current";
+        save(
+            format!("{current}/inventory.json"),
+            &format!(
+                r#"{{"tasks":[{{"id":"{TARGET}","packet":{}}}]}}"#,
+                pin(&format!("{target}/packet.v2.md"))
+            ),
+        );
         save(format!("{current}/claims.json"), r#"{"claims":[]}"#);
         save(
             "bench/arms/private.json",
@@ -459,19 +500,26 @@ impl Fixture {
             r#"{"settled_by":"owner","outcome":"problem"}"#,
         );
         save("config", r#"{"round":"seed"}"#);
-        let audit = format!("{current}/audit/seed");
+        self.graders("unsupported");
+        save("bench/grading/delegation.v3.json", r#"{"receipt":{}}"#);
+    }
+
+    /// The one disagreement of the audit, whose first grade is `first`.
+    fn graders(&self, first: &str) {
+        let audit = "bench/grading/current/audit/seed";
         save(
             format!("{audit}/sample.json"),
-            r#"{"units":[{"id":"u1","target":"t-task","subject":"c1","first":{"result":"unsupported"}}]}"#,
+            &format!(
+                r#"{{"units":[{{"id":"u1","target":"t-task","subject":"c1","first":{{"result":"{first}"}}}}]}}"#
+            ),
         );
         save(
             format!("{audit}/comparison.json"),
             &format!(
-                r#"{{"sample":{},"units":[{{"id":"u1","unit":"claim","agreement":false,"first":{{"result":"unsupported"}},"second":{{"result":"supported"}}}}]}}"#,
+                r#"{{"sample":{},"units":[{{"id":"u1","unit":"claim","agreement":false,"first":{{"result":"{first}"}},"second":{{"result":"supported"}}}}]}}"#,
                 pin(&format!("{audit}/sample.json"))
             ),
         );
-        save("bench/grading/delegation.v3.json", r#"{"receipt":{}}"#);
     }
 
     /// Resume a pipeline that stands at the stage `case`'s decision belongs to.
@@ -486,7 +534,7 @@ impl Fixture {
         save(format!("{round}/instructions.md"), "Apply the rule.");
         save(
             format!("{round}/index.json"),
-            r#"{"rulings":{"R1":{"aliases":[],"reading":"current"}}}"#,
+            r#"{"rulings":{"R1":{"aliases":[],"reading":"current"},"R20":{"aliases":["old one"],"reading":"earlier"}}}"#,
         );
         save(
             format!("{round}/opening.json"),
@@ -615,6 +663,7 @@ impl Fixture {
             "claude-secret",
             "codex-secret",
             ACCOUNT,
+            HOST,
             &self.root.join("account").to_string_lossy(),
         ] {
             assert!(!text.contains(private), "{private} in {text}");
@@ -814,6 +863,11 @@ fn a_session_that_did_not_run_as_approved_is_never_complete() {
                 },
             ),
             ("fail", "the client exited 3"),
+            if client == "claude" {
+                ("cut-off", "the last reply was cut off")
+            } else {
+                ("unpriced", "the last reply has no usage record")
+            },
             ("bad-reply", "a band outcome must be one of"),
         ] {
             fixture.mode(mode);
@@ -915,17 +969,94 @@ fn a_stopped_or_overspent_session_leaves_its_charge_and_no_credential() {
         show(&log)
     );
 
-    fixture.mode("spend");
-    let case = label("overspent", "codex");
-    fixture.run(&case, "serious").unwrap_err();
-    gone(started());
-    let (receipt, log) = fixture.session("overspent", "recommender");
-    assert!(
-        show(&log).contains("reached its dollar limit"),
-        "{}",
-        show(&log)
-    );
-    assert!(number(get(&receipt, "spentUpperUsd")) > 9.0);
+    for (mode, problem, least) in [
+        ("spend", "reached its dollar limit", 9.0),
+        ("silent", "spend could not be read", 2.0),
+    ] {
+        fixture.mode(mode);
+        fixture.run(&label(mode, "codex"), "serious").unwrap_err();
+        gone(started());
+        fs::remove_file(&pid).unwrap();
+        let (receipt, log) = fixture.session(mode, "recommender");
+        assert!(show(&log).contains(problem), "{}", show(&log));
+        assert!(number(get(&receipt, "spentUpperUsd")) > least);
+    }
+}
+
+/// Answers that name what the round cannot file, or that say they were not blind.
+#[test]
+fn an_answer_the_round_could_not_file_is_refused() {
+    if !alone("an_answer_the_round_could_not_file_is_refused") {
+        return;
+    }
+    let fixture = Fixture::new();
+    let good = answer("serious").replace("{", r#"{"exposure":"none","#);
+    let cases = [
+        (
+            "unknown-ruling",
+            r#"["R1"]"#,
+            r#"["R2"]"#,
+            "R2 is not a ruling",
+        ),
+        (
+            "earlier-reading",
+            r#"["R1"]"#,
+            r#"["old one"]"#,
+            "must name `no-precedent`",
+        ),
+        (
+            "exposed",
+            r#""exposure":"none""#,
+            r#""exposure":"The case gives the recommendation.""#,
+            "reports an exposure",
+        ),
+    ];
+    for (name, from, to, problem) in cases {
+        let reply = good.replace(from, to);
+        assert_ne!(reply, good);
+        fixture.reply("answer", &reply);
+        let error = fixture.run(&label(name, "claude"), "").unwrap_err();
+        assert!(error.contains("inspect its reservation"), "{error}");
+        let (receipt, log) = fixture.session(name, "recommender");
+        assert!(show(&log).contains(problem), "{}", show(&log));
+        assert_eq!(get(&receipt, "rejected").as_str(), Some(&*reply));
+    }
+}
+
+#[test]
+fn a_session_whose_logs_cannot_be_kept_is_not_complete() {
+    if !alone("a_session_whose_logs_cannot_be_kept_is_not_complete") {
+        return;
+    }
+    let fixture = Fixture::new();
+    fixture.mode("blocked-logs");
+    for client in ["claude", "codex"] {
+        let name = format!("lost-{client}");
+        fixture.run(&label(&name, client), "serious").unwrap_err();
+        let path = format!(".local/lost-{client}/sessions/label-GT-1/recommender");
+        let receipt = read_json(format!("{path}/response.json"));
+        assert!(matches!(get(&receipt, "complete"), Value::Bool(false)));
+        assert!(matches!(get(&receipt, "result"), Value::Null));
+        assert!(
+            get(&receipt, "rejected")
+                .as_str()
+                .unwrap()
+                .contains("serious")
+        );
+        assert!(read(format!("{path}/stderr.log")).contains("logs could not be kept"));
+        let reservation = read_json(format!("{path}/reservation.json"));
+        let home = PathBuf::from(get(&reservation, "context.home").as_str().unwrap());
+        let (kept, sign_in) = if client == "claude" {
+            (
+                ".claude/projects/work/session.jsonl",
+                ".claude/.credentials.json",
+            )
+        } else {
+            (".codex/sessions/rollout-root.jsonl", ".codex/auth.json")
+        };
+        assert!(home.join(kept).is_file());
+        assert!(!home.join(sign_in).exists() && !home.join(".claude.json").exists());
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -968,6 +1099,14 @@ fn research_that_breaks_its_contract_is_kept_out_of_the_round() {
             .exists()
         );
     }
+    fixture.graders("refuted");
+    fixture.reply("research", &good);
+    let case = Case {
+        name: "unrefuted",
+        ..Case::default()
+    };
+    fixture.failing(&case, "missing refutation evidence");
+
     let mut unproved = research("candidate");
     unproved = unproved.replace(
         r#""proof":{"kind":"code-trace","content":"app.txt:1 drops it."},"#,
@@ -981,13 +1120,29 @@ fn research_that_breaks_its_contract_is_kept_out_of_the_round() {
         ..Case::default()
     };
     fixture.failing(&case, "needs `proof`");
-    let missing = research("candidate").replace("sources/readme.txt", "sources/absent.txt");
+    let missing = research("candidate").replace("sources/readme.txt", "summary.json");
     fixture.reply("research", &missing);
     fixture.failing(
         &Case {
             name: "unsaved",
             ..case
         },
-        "must name a saved, non-empty response",
+        "must name a nonempty entry of `sources`",
+    );
+
+    fixture.reply("research", &research("candidate"));
+    let numeric = answer("duplicate").replace(r#""same_fault_as":null"#, r#""same_fault_as":7"#);
+    fixture.reply("answer", &numeric);
+    let case = Case {
+        name: "numeric",
+        kind: "candidate",
+        ..Case::default()
+    };
+    fixture.run(&case, "").unwrap_err();
+    let (_, log) = fixture.session("numeric", "recommender");
+    assert!(
+        show(&log).contains("`same_fault_as` when it names a problem"),
+        "{}",
+        show(&log)
     );
 }

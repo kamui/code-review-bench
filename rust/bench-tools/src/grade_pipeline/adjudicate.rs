@@ -58,6 +58,20 @@ impl Pipeline {
                 }
                 Ok(stream.into())
             };
+            // An answer's input names neither its decision type nor the tables its names must come from.
+            let mut approved = Vec::new();
+            if deciding::is_executor(&adapter) {
+                let settings = field(field(&self.auth, "rules")?, kind)?;
+                let path = |pin| checked(Path::new("."), pin).map(|path| shown(&path));
+                approved = vec![
+                    kind.to_owned(),
+                    path(field(settings, "rulings")?)?,
+                    optional(settings, "clauses")
+                        .map(path)
+                        .transpose()?
+                        .unwrap_or_default(),
+                ];
+            }
             let mut cmd = Process::new(adapter);
             cmd.current_dir(&neutral)
                 .env_clear()
@@ -69,8 +83,8 @@ impl Pipeline {
                     text(party, "effort")?,
                     &limit.to_string(),
                     &field(&self.auth, "quotaStopPercent")?.py_str(),
-                    kind,
                 ])
+                .args(approved)
                 .stdin(io(fs::File::open(&request))?)
                 .stdout(log(&response)?)
                 .stderr(log(&path.join("stderr.log"))?);
