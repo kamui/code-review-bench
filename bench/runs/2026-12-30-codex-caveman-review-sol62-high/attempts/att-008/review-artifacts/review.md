@@ -1,0 +1,1 @@
+src/utils/body.ts:L126: 🔴 bug: After middleware calls `c.req.formData()`, `parseBody()` reserializes the cached form with a new boundary and parses it with the original header, so valid multipart requests fail. Reuse `request.bodyCache.formData` when present before calling `arrayBuffer()`.
