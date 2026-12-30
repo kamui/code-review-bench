@@ -391,6 +391,8 @@ struct Decision {
     target: String,
     /// The candidate or problem it is about; a reconciliation has none.
     subject: Option<String>,
+    /// The rulings a policy v4 round's opening registers. An earlier policy's round has no such list.
+    roster: Option<Vec<Value>>,
     rule: String,
     precedents: String,
     rulings: Value,
@@ -446,14 +448,24 @@ impl Decision {
             subject: optional(field(&context, "filing")?, "subject")
                 .and_then(Value::as_str)
                 .map(str::to_string),
+            roster: optional(&context, "opening")
+                .map(|_| {
+                    Ok::<_, String>(list(&read_json(&pinned("opening")?)?, "rulings")?.to_vec())
+                })
+                .transpose()?,
         })
     }
 
-    /// Whether a duplicate may name `id`: an approved problem of the target, or another ordinary candidate there that is
-    /// still undecided, since this round may admit it.
+    /// Whether a duplicate may name `id`: an approved problem of the target, or another ordinary candidate there that
+    /// this round may still admit, so one that is undecided and that the round's opening registers, when it lists any.
     fn may_name(&self, id: &str) -> S<bool> {
         if known_problem(&self.checkout, &self.target, id)? {
             return Ok(true);
+        }
+        let name = format!("candidate-{id}");
+        let registered = |roster: &Vec<Value>| roster.iter().any(|row| row.as_str() == Some(&name));
+        if !self.roster.as_ref().is_none_or(registered) {
+            return Ok(false);
         }
         let candidates = read_json(&self.checkout.join(CANDIDATES))?;
         Ok(self.subject.as_deref() != Some(id)

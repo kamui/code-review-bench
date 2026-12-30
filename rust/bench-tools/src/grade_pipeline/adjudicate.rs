@@ -172,6 +172,12 @@ impl Pipeline {
                     .cloned()
                     .unwrap_or(Value::Null),
             ),
+            (
+                "opening",
+                optional(&self.auth, "opening")
+                    .cloned()
+                    .unwrap_or(Value::Null),
+            ),
         ]);
         let repo = crate::ruling::Repo::new(b".");
         let needs_evidence =
