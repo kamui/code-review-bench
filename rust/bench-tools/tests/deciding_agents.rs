@@ -32,7 +32,7 @@ env | sed 's/=.*//' | sort > "$here/claude.env"
 pwd > "$here/claude.cwd"
 cat > "$here/claude.prompt"
 grep -q '"accessToken": "claude-secret"' "$HOME/.claude/.credentials.json"
-! grep -q mcpOAuth "$HOME/.claude/.credentials.json"
+if grep -q mcpOAuth "$HOME/.claude/.credentials.json"; then exit 1; fi
 test ! -e "$HOME/.codex"
 model=; effort=
 while [ $# -gt 0 ]; do
@@ -126,7 +126,7 @@ cat "$here/$reply.json" > "$out"
 /// Calls the two research tools on the session's own workspace.
 const PROBE: &str = r#"cd "$1"
 grep -q '"bwrap_path": "@BWRAP@"' command-policy.json
-! grep -rqs -e bench-cache -e .cache/bench clone/.git
+if grep -rqs -e bench-cache -e .cache/bench clone/.git; then exit 1; fi
 {
 echo '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}'
 echo '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"run","arguments":{"argv":["git","diff","main...review-head"],"cwd":"clone"}}}'
