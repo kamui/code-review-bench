@@ -20,8 +20,8 @@ use crate::redaction::{Rules, redact};
 use crate::regrade::{checked, digest, field, indented, list, optional, read_json};
 use crate::ruling::{self, dossier, evidence, record};
 use crate::subscription_meters::{Pinned, model_limit_stop, quota_stop};
-use crate::{child, current_grading, interrupt, provision, review_isolation, sha256};
-use std::collections::BTreeSet;
+use crate::{child, current_grading, interrupt, provision, review_isolation, sha256, usage};
+use std::collections::{BTreeSet, HashSet};
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
@@ -59,6 +59,8 @@ const ANSWER_SECONDS: u64 = 1800;
 const RESEARCH_SECONDS: u64 = 7200;
 /// Readings of a running Codex session's log, one a second, that may fail to show its spend before it is stopped.
 const UNREADABLE_SECONDS: u32 = 5;
+/// How long a Codex session may run without a new usage record. One request at the output estimate takes less.
+const SILENT_SECONDS: u64 = 900;
 /// Linux reads this much of a file's first line to find its interpreter.
 const FIRST_LINE_BYTES: usize = 255;
 
@@ -384,23 +386,49 @@ impl Workspace {
         String::from_utf8_lossy(redacted.bytes(text.as_bytes())).into_owned()
     }
 
-    fn keep_logs(&self) -> S<()> {
-        let kept = self.root.join("transcripts");
-        fs::create_dir(&kept).map_err(failed(&kept))?;
-        let (mut logs, subagents) = transcripts(&self.root)?;
-        logs.extend(subagents);
-        logs.extend(client::rollouts(&self.root.join("home/.codex/sessions"))?);
-        logs.extend(["stdout.txt", "stderr.txt"].map(|name| self.root.join(name)));
-        for log in logs.iter().filter(|log| log.is_file()) {
-            let bytes = fs::read(log).map_err(failed(log))?;
-            let to = kept.join(log.file_name().unwrap_or_default());
-            fs::write(&to, self.clean(&String::from_utf8_lossy(&bytes))).map_err(failed(&to))?;
+    /// Redact the session's logs where they are, then move them to `transcripts`. Returns the logs that could not
+    /// move, which stay redacted, and what went wrong. A log that cannot be redacted is deleted.
+    fn keep_logs(&self) -> (Vec<PathBuf>, Vec<String>) {
+        let mut problems = Vec::new();
+        let mut logs = ["stdout.txt", "stderr.txt"]
+            .map(|name| self.root.join(name))
+            .to_vec();
+        match transcripts(&self.root) {
+            Ok((roots, subagents)) => logs.extend(roots.into_iter().chain(subagents)),
+            Err(error) => problems.push(error),
         }
-        Ok(())
+        match client::rollouts(&self.root.join("home/.codex/sessions")) {
+            Ok(rollouts) => logs.extend(rollouts),
+            Err(error) => problems.push(error),
+        }
+        logs.retain(|log| log.is_file());
+        logs.retain(|log| {
+            let redacted = fs::read(log).map_err(failed(log)).and_then(|bytes| {
+                let clean = self.clean(&String::from_utf8_lossy(&bytes));
+                crate::redaction::replace(log, clean.as_bytes()).map_err(|error| error.to_string())
+            });
+            redacted
+                .map_err(|error| {
+                    problems.push(error);
+                    let _ = fs::remove_file(log);
+                })
+                .is_ok()
+        });
+        let kept = self.root.join("transcripts");
+        if let Err(error) = fs::create_dir(&kept) {
+            problems.push(failed(&kept)(error));
+            return (logs, problems);
+        }
+        logs.retain(|log| {
+            fs::rename(log, kept.join(log.file_name().unwrap_or_default()))
+                .map_err(|error| problems.push(failed(log)(error)))
+                .is_err()
+        });
+        (logs, problems)
     }
 
     /// Remove everything but the redacted logs. The first list says why the session may not count: a sign-in that is
-    /// still there, or logs that could not be kept, whose originals then stay. The second is what else was left.
+    /// not known to be gone, or logs that could not be kept. The second is what else was left.
     fn close(&mut self) -> (Vec<String>, Vec<String>) {
         if std::mem::replace(&mut self.closed, true) {
             return (Vec::new(), Vec::new());
@@ -415,34 +443,42 @@ impl Workspace {
         for file in &sign_ins {
             let _ = fs::remove_file(file);
         }
-        let lost = self.keep_logs().err();
+        let (mut keep, problems) = self.keep_logs();
+        keep.extend(["transcripts", "clean-context.json"].map(|name| self.root.join(name)));
         let mut left = Vec::new();
-        for entry in fs::read_dir(&self.root).into_iter().flatten().flatten() {
-            let name = entry.file_name();
-            let logs = ["home", "stdout.txt", "stderr.txt"].map(std::ffi::OsStr::new);
-            if name == "transcripts"
-                || name == "clean-context.json"
-                || (lost.is_some() && logs.contains(&&*name))
-            {
-                continue;
-            }
-            if let Err(error) =
-                crate::grade::provision::remove_tree(pytext::os_bytes(entry.path().as_os_str()))
-            {
-                left.push(error);
-            }
-        }
-        let mut failed: Vec<String> = lost
+        prune(&self.root, &keep, &mut left);
+        let mut failed: Vec<String> = problems
             .into_iter()
             .map(|error| format!("the session's logs could not be kept: {error}"))
             .collect();
-        if sign_ins
-            .iter()
-            .any(|file| fs::symlink_metadata(file).is_ok())
-        {
-            failed.push("the copied sign-in could not be removed; delete it by hand".into());
+        let gone = |file: &PathBuf| {
+            fs::symlink_metadata(file)
+                .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+        };
+        if !sign_ins.iter().all(gone) {
+            failed.push("the copied sign-in is not known to be gone; delete it by hand".into());
         }
         (failed, left)
+    }
+}
+
+/// Remove everything under `directory` but the paths in `keep`.
+fn prune(directory: &Path, keep: &[PathBuf], problems: &mut Vec<String>) {
+    let entries = match fs::read_dir(directory) {
+        Ok(entries) => entries,
+        Err(error) => return problems.push(failed(directory)(error)),
+    };
+    for path in entries.flatten().map(|entry| entry.path()) {
+        if keep.contains(&path) {
+            continue;
+        }
+        if keep.iter().any(|kept| kept.starts_with(&path)) {
+            prune(&path, keep, problems);
+        } else if let Err(error) =
+            crate::grade::provision::remove_tree(pytext::os_bytes(path.as_os_str()))
+        {
+            problems.push(error);
+        }
     }
 }
 
@@ -513,7 +549,7 @@ fn answer_prompt(request: &Request, input: &str) -> S<String> {
          `no-precedent` when `nearest` is empty.\n\
          - `would_settle`: true at high confidence, else false\n\
          - `exposure`: `none`, or what the text above shows you of a recommendation, a saved outcome or another \
-         party's answer\n\
+         party's answer for this same case. The earlier rulings do not count.\n\
          - `reason`: one sentence naming the fact that decided it\n",
         outcomes.join(", ")
     ))
@@ -790,10 +826,10 @@ struct Turns {
 /// output and before it answers the tool calls in it.
 #[derive(Default)]
 struct Coverage {
-    /// Model output that no later record prices.
+    /// Model output that no later record of another response prices.
     open: bool,
-    /// A tool answer to such output, so a request is or will be running past an unpriced one.
-    passed: bool,
+    /// A tool answered such output, so one request ended unpriced whatever comes later.
+    gap: bool,
 }
 
 impl Coverage {
@@ -801,25 +837,81 @@ impl Coverage {
         let mut found = Self::default();
         for path in client::rollouts(&root.join("home/.codex/sessions"))? {
             let raw = fs::read_to_string(&path).map_err(failed(&path))?;
-            for line in raw.lines() {
-                let row =
-                    pyjson::loads(line, Duplicates::KeepLast).map_err(|error| error.to_string())?;
-                let said = |key: &str| optional(field(&row, "payload").ok()?, key)?.as_str();
-                match optional(&row, "type").and_then(Value::as_str) {
-                    Some("token_usage_record") => found = Self::default(),
-                    Some("response_item") => {
-                        let item = said("type").unwrap_or_default();
-                        let wrote = item == "reasoning"
-                            || item.ends_with("_call")
-                            || (item == "message" && said("role") == Some("assistant"));
-                        found.passed |= found.open && item.ends_with("_call_output");
-                        found.open |= wrote;
+            found.add(&raw)?;
+        }
+        Ok(found)
+    }
+
+    fn add(&mut self, raw: &str) -> S<()> {
+        let mut priced = HashSet::new();
+        for line in raw.lines() {
+            let row =
+                pyjson::loads(line, Duplicates::KeepLast).map_err(|error| error.to_string())?;
+            let empty = Object::default();
+            let payload = optional(&row, "payload")
+                .and_then(Value::as_object)
+                .unwrap_or(&empty);
+            let said = |key: &str| payload.get(key).and_then(Value::as_str);
+            match optional(&row, "type").and_then(Value::as_str) {
+                Some("token_usage_record") => {
+                    let response =
+                        usage::codex::response_id(payload, optional(&row, "ordinal"), "log")?;
+                    if priced.insert(response) {
+                        self.open = false;
                     }
-                    _ => {}
+                }
+                Some("response_item") => {
+                    let item = said("type").unwrap_or_default();
+                    self.gap |= self.open && item.ends_with("_call_output");
+                    self.open |= item == "reasoning"
+                        || item.ends_with("_call")
+                        || (item == "message" && said("role") == Some("assistant"));
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Decides, from one reading of a Codex session's spend a second, whether the session must stop.
+struct Monitor {
+    stop_at: f64,
+    unreadable: u32,
+    /// The last spend read, and the second it was first read in.
+    spent: Option<f64>,
+    since: u64,
+}
+
+impl Monitor {
+    fn new(stop_at: f64) -> Self {
+        Self {
+            stop_at,
+            unreadable: 0,
+            spent: None,
+            since: 0,
+        }
+    }
+
+    fn check(&mut self, second: u64, reading: S<Option<f64>>) -> Option<&'static str> {
+        match reading {
+            Err(_) => self.unreadable += 1,
+            Ok(spent) => {
+                self.unreadable = 0;
+                if spent != self.spent {
+                    (self.spent, self.since) = (spent, second);
                 }
             }
         }
-        Ok(found)
+        if self.spent.is_some_and(|spent| spent >= self.stop_at) {
+            Some("the session reached its dollar limit")
+        } else if self.unreadable >= UNREADABLE_SECONDS
+            || second.saturating_sub(self.since) >= SILENT_SECONDS
+        {
+            Some("the session's spend could not be read")
+        } else {
+            None
+        }
     }
 }
 
@@ -931,8 +1023,9 @@ fn codex_evidence(root: &Path, plan: &Plan, problems: &mut Vec<String>) -> S<Evi
     if field(&found, "subagents")?.truthy() {
         problems.push("the session started a subagent".into());
     }
-    if Coverage::read(root)?.open {
-        problems.push("incomplete usage: the last reply has no usage record".into());
+    let coverage = Coverage::read(root)?;
+    if coverage.open || coverage.gap {
+        problems.push("incomplete usage: a request has no usage record".into());
     }
     let mut usage = field(&found, "usage")?.clone();
     if let Value::Object(usage) = &mut usage {
@@ -1018,33 +1111,24 @@ fn converse(
         RESEARCH_SECONDS
     };
     let started = Instant::now();
-    let (mut checks, mut unreadable) = (0, 0);
+    let mut monitor = Monitor::new(plan.stop_at);
+    let mut checked = 0;
     let mut stopped = None;
     let expired = || {
-        if started.elapsed() >= Duration::from_secs(seconds) {
+        let second = started.elapsed().as_secs();
+        if second >= seconds {
             stopped = Some(format!("the session did not finish within {seconds} s"));
-        } else if executor.kind == Kind::Codex && started.elapsed().as_secs() > checks {
-            checks = started.elapsed().as_secs();
+        } else if executor.kind == Kind::Codex && second > checked {
+            checked = second;
             let reading = Coverage::read(root).and_then(|coverage| {
-                require(!coverage.passed, "a finished request has no usage")?;
-                client::codex_evidence(root, &plan.rate)
+                require(!coverage.gap, "a finished request has no usage")?;
+                let found = client::codex_evidence(root, &plan.rate)?;
+                Ok(number(optional(
+                    field(&found, "usage")?,
+                    "priced_total_usd",
+                )))
             });
-            match reading {
-                Ok(found) => {
-                    unreadable = 0;
-                    let spent = optional(&found, "usage")
-                        .and_then(|usage| number(optional(usage, "priced_total_usd")));
-                    if spent.is_some_and(|spent| spent >= plan.stop_at) {
-                        stopped = Some("the session reached its dollar limit".to_string());
-                    }
-                }
-                Err(_) => {
-                    unreadable += 1;
-                    if unreadable >= UNREADABLE_SECONDS {
-                        stopped = Some("the session's spend could not be read".to_string());
-                    }
-                }
-            }
+            stopped = monitor.check(second, reading).map(str::to_string);
         }
         stopped.is_some()
     };
@@ -1080,7 +1164,20 @@ fn reply_object(reply: &str) -> S<Object> {
     }
 }
 
-fn check_answer(executor: &Executor, request: &Request, mut answer: Object) -> S<Value> {
+/// Whether `text` holds `name` and not only as part of a longer word or number.
+fn names_whole(text: &str, name: &str) -> bool {
+    text.match_indices(name).any(|(at, _)| {
+        let joined = |next: Option<char>| next.is_some_and(char::is_alphanumeric);
+        !joined(text[..at].chars().next_back()) && !joined(text[at + name.len()..].chars().next())
+    })
+}
+
+fn check_answer(
+    executor: &Executor,
+    request: &Request,
+    prompt: &str,
+    mut answer: Object,
+) -> S<Value> {
     match answer.get("exposure") {
         None | Some(Value::Null) => {}
         Some(Value::Str(seen)) if ["", "none"].contains(&seen.trim().to_lowercase().as_str()) => {}
@@ -1099,15 +1196,30 @@ fn check_answer(executor: &Executor, request: &Request, mut answer: Object) -> S
         )?
         .clone()
     };
-    let faults = record::unfiled_answer_faults(
-        &request.decision_type,
-        &answer,
-        &clauses,
-        field(&index, "rulings")?,
-    )
-    .map_err(|error| error.describe())?;
+    let rulings = field(&index, "rulings")?;
+    let faults = record::unfiled_answer_faults(&request.decision_type, &answer, &clauses, rulings)
+        .map_err(|error| error.describe())?;
     require(faults.is_empty(), faults.join("; "))?;
-    Ok(Value::Object(answer))
+    let answer = Value::Object(answer);
+    for cited in list(&answer, "nearest")? {
+        let name = record::canonical(cited, rulings)
+            .map_err(|error| error.describe())?
+            .py_str();
+        let aliases = field(field(rulings, &name)?, "aliases")?;
+        let mut names = vec![name.as_str()];
+        names.extend(
+            aliases
+                .as_array()
+                .unwrap_or_default()
+                .iter()
+                .filter_map(Value::as_str),
+        );
+        require(
+            names.iter().any(|name| names_whole(prompt, name)),
+            format!("`nearest` cites {name}, which the session was not shown"),
+        )?;
+    }
+    Ok(answer)
 }
 
 fn collect(value: &Value, found: &mut Vec<String>) {
@@ -1380,7 +1492,7 @@ fn decide(
                 if request.role == "research" {
                     check_research(root, request, &packet, &known, reply)
                 } else {
-                    check_answer(executor, request, reply)
+                    check_answer(executor, request, &plan.prompt, reply)
                 }
             });
         match checked {
@@ -1481,4 +1593,61 @@ fn report(outcome: &Outcome, workspace: Option<&Workspace>) -> u8 {
     let mut stdout = std::io::stdout().lock();
     let written = writeln!(stdout, "{}", shown(&outcome.receipt)).and_then(|()| stdout.flush());
     u8::from(!outcome.complete || written.is_err())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const CALL: &str = r#"{"type":"response_item","payload":{"type":"function_call"}}"#;
+    const RESULT: &str = r#"{"type":"response_item","payload":{"type":"function_call_output"}}"#;
+    const REPLY: &str =
+        r#"{"type":"response_item","payload":{"type":"message","role":"assistant"}}"#;
+    const FIRST: &str = r#"{"type":"token_usage_record","payload":{"response_id":"r1"}}"#;
+    const SECOND: &str = r#"{"type":"token_usage_record","payload":{"response_id":"r2"}}"#;
+
+    fn covered(rows: &[&str]) -> bool {
+        let mut found = Coverage::default();
+        found.add(&rows.join("\n")).unwrap();
+        !found.open && !found.gap
+    }
+
+    #[test]
+    fn every_codex_request_needs_a_usage_record_of_its_own() {
+        assert!(covered(&[CALL, FIRST, RESULT, REPLY, SECOND]));
+        assert!(covered(&[
+            CALL, FIRST, FIRST, RESULT, REPLY, SECOND, SECOND
+        ]));
+        assert!(!covered(&[CALL, FIRST, RESULT, REPLY]));
+        assert!(!covered(&[CALL, RESULT, REPLY, SECOND]));
+        assert!(!covered(&[CALL, FIRST, RESULT, REPLY, FIRST]));
+    }
+
+    #[test]
+    fn a_codex_session_stops_at_its_limit_or_when_its_spend_goes_unread() {
+        let mut spending = Monitor::new(1.0);
+        assert_eq!(spending.check(1, Ok(None)), None);
+        assert_eq!(spending.check(2, Ok(Some(0.9))), None);
+        assert!(spending.check(3, Ok(Some(1.0))).unwrap().contains("limit"));
+
+        let mut unreadable = Monitor::new(1.0);
+        for second in 1..u64::from(UNREADABLE_SECONDS) {
+            assert_eq!(unreadable.check(second, Err(String::new())), None);
+        }
+        assert!(unreadable.check(9, Err(String::new())).is_some());
+
+        for spent in [None, Some(0.5)] {
+            let mut silent = Monitor::new(1.0);
+            assert_eq!(silent.check(100, Ok(spent)), None);
+            assert_eq!(silent.check(SILENT_SECONDS - 1, Ok(spent)), None);
+            assert!(silent.check(SILENT_SECONDS + 100, Ok(spent)).is_some());
+        }
+    }
+
+    #[test]
+    fn a_cited_ruling_must_be_named_whole() {
+        assert!(names_whole("See R1, and R10.", "R1"));
+        assert!(!names_whole("See R10.", "R1"));
+        assert!(!names_whole("See AR1.", "R1"));
+    }
 }

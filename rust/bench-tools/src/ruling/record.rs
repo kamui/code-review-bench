@@ -675,6 +675,14 @@ pub(crate) fn unfiled_answer_faults(
             return Ok(vec![format!("the answer: `{field}` must list names")]);
         }
     }
+    for (field, _) in STATED {
+        let stated = item(&answer, field)?;
+        if !matches!(stated, Value::Null) && !written_text(stated) {
+            return Ok(vec![format!(
+                "the answer: `{field}` must be null or say what it is"
+            )]);
+        }
+    }
     let named = one_of(item(&answer, "outcome")?, &NAMES_A_PROBLEM);
     if !written_text(item(&answer, "reason")?)
         || (named && !written_text(get(&answer, "same_fault_as")?))
