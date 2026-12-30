@@ -1030,7 +1030,17 @@ fn sandboxed_codex_uses_the_private_tmp_mount() {
         return;
     }
     // The private mount hides host fixtures under /tmp.
-    let temp = Temp::under(Path::new(env!("CARGO_TARGET_TMPDIR")), "codex-sandbox");
+    let scratch = fs::canonicalize(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let temp = if scratch.starts_with("/tmp") {
+        let made = Command::new("mktemp")
+            .args(["-d", "/var/tmp/bench-tools-codex-sandbox.XXXXXXXX"])
+            .output()
+            .unwrap();
+        assert!(made.status.success(), "{}", both(&made));
+        Temp(PathBuf::from(stdout(&made).trim_end()))
+    } else {
+        Temp::under(&scratch, "codex-sandbox")
+    };
     run_offline_codex_adapter(&temp.0, Some("bwrap-v1"));
 }
 
