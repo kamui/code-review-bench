@@ -762,12 +762,12 @@ impl Grader {
     }
 }
 
-/// Copy the installed client `source` into the queue's `bin` under the client's name. Pi runs from its package, so
+/// Copy the installed client `source` into `bin` under the client's name. Pi runs from its package, so
 /// the copy is the package's runtime files beside a `pi` link to their launcher.
-fn copy_client(kind: Kind, source: &Path, bin: &Path) -> R<()> {
+pub(crate) fn copy_client(kind: Kind, source: &Path, bin: &Path) -> R<()> {
     use std::os::unix::fs::PermissionsExt;
     let name = kind.name();
-    let failed = |error: String| format!("cannot copy {} into the queue: {error}", shown(source));
+    let failed = |error: String| format!("cannot copy {}: {error}", shown(source));
     if kind == Kind::Pi {
         let package = client::pi::package_of(source).map_err(failed)?;
         let staged = bin.join("pi-package.copying");

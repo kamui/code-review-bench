@@ -8,6 +8,7 @@ mod review;
 use crate::delegation::live;
 use crate::grade::client::{NEON, OPUS_56, PRODUCTION_EFFORT};
 use crate::grade::dispatch::deciding;
+pub(crate) use review::known_problem;
 
 use crate::pyjson::{Object, Value};
 use crate::regrade::{

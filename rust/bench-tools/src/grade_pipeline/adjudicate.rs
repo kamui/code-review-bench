@@ -160,6 +160,7 @@ impl Pipeline {
         }
         let context = obj([
             ("decision_type", s(case.kind)),
+            ("target", s(case.target)),
             ("rule", pin(&rule)?),
             ("precedents", pin(&sheet)?),
             ("rulings", pin(&index)?),

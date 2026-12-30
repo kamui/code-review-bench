@@ -21,9 +21,9 @@ const TARGET: &str = "t-task";
 const HOST: &str = "fixture-workstation";
 
 /// The `claude` stand-in. Files beside it choose what it does, since the executor clears its environment.
-const CLAUDE: &str = r#"here=$(dirname "$0")
+const CLAUDE: &str = r#"here=@CLIENTS@
 case "$1" in
---version) echo '9.9.9 (Claude Code)'; exit;;
+--version) . "$here/claude.version"; exit;;
 --help) echo '  --effort <level>  Effort (low, medium, high)'; exit;;
 esac
 mode=$(cat "$here/mode")
@@ -51,14 +51,19 @@ budget) ended=error_max_budget_usd;;
 wrong-model) model=claude-sonnet-5-5;;
 wrong-effort) effort=low;;
 esac
+echo 'client scratch' > "$TMPDIR/scratch"
 tool=
 if test "$mode" = tool; then tool='{"type":"tool_use","id":"t","name":"Bash","input":{}},'; fi
 logs="$HOME/.claude/projects/work"
 mkdir -p "$logs"
 {
+echo '{"type":"assistant","requestId":"r1","effort":"'"$effort"'","message":{"model":"'"$model"'","content":[{"type":"thinking"}]}}'
 echo '{"type":"assistant","requestId":"r1","effort":"'"$effort"'",@ORGANIZATION@,"message":{"model":"'"$model"'","stop_reason":"'"$stop"'","content":['"$tool"'{"type":"text","text":"@HOST@"}],"usage":{"input_tokens":10,"cache_creation_input_tokens":100,"cache_read_input_tokens":1000,"output_tokens":50,"cache_creation":{"ephemeral_5m_input_tokens":100,"ephemeral_1h_input_tokens":0}}}}'
 if test "$mode" != incomplete; then
  echo '{"type":"cost-state","sessionId":"s","modelUsage":{"'"$model"'":{"inputTokens":10,"cacheCreationInputTokens":100,"cacheReadInputTokens":1000,"outputTokens":50}}}'
+fi
+if test "$mode" = unpriced; then
+ echo '{"type":"assistant","requestId":"r2","effort":"'"$effort"'","message":{"model":"'"$model"'","stop_reason":"end_turn","content":[]}}'
 fi
 } > "$logs/session.jsonl"
 if test "$mode" = hang; then echo $$ > "$here/pid"; exec sleep 60; fi
@@ -69,10 +74,11 @@ cat "$here/$reply.string"
 echo '}'
 "#;
 
-const CODEX: &str = r#"here=$(dirname "$0")
+const CODEX: &str = r#"here=@CLIENTS@
 case "$1" in
---version) echo 'codex-cli 0.160.0'; exit;;
+--version) . "$here/codex.version"; exit;;
 app-server)
+ if test "$(cat "$here/mode")" = update; then mv "$here/update" "$here/codex"; fi
  while read -r line; do case "$line" in
  *'"id": 1'*) echo '{"id":1,"result":{}}';;
  *'"id": 2'*) echo '{"id":2,"result":'"$(cat "$here/meters")"'}';;
@@ -86,6 +92,7 @@ pwd > "$here/codex.cwd"
 cat > "$here/codex.prompt"
 grep -q codex-secret "$CODEX_HOME/auth.json"
 test ! -e "$HOME/.claude"
+echo 'client scratch' > "$TMPDIR/scratch"
 model=; out=; effort=
 while [ $# -gt 0 ]; do
  case "$1" in --model) model=$2;; --output-last-message) out=$2;; model_reasoning_effort=*) effort=$(echo "$1" | cut -d'"' -f2);; esac
@@ -133,13 +140,14 @@ echo '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"run","argu
 echo '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"inspect","arguments":{"path":"evidence/forge/issues.json"}}}'
 echo '{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"inspect","arguments":{"path":"packet.md"}}}'
 echo '{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"inspect","arguments":{"path":"evidence/known-problems.json"}}}'
+echo '{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"inspect","arguments":{"path":"'"${TMPDIR#"$1"/}"'/scratch"}}}'
 } | @TOOLS@ grading tools --work "$1" --policy "$1/command-policy.json" --bench-tools @TOOLS@
 "#;
 
 const STEPS: &str = r#"case "$1 $2" in
 "ruling precedents") echo 'Ruling: R1. Decision: x.' > "$8";;
 "ruling dossier") exec @TOOLS@ "$@";;
-"ruling route") printf 'ASK\n%s\n' "$3";;
+"ruling route") exec @TOOLS@ "$@";;
 "ruling summary") echo summary;;
 "calibration queue") echo '{}';;
 "methodology --out") echo '{"reviews":[],"batches":[{"target":"t-task","run":"runs/x","state":"missing"}]}' > "$3";;
@@ -188,6 +196,13 @@ fn script(path: impl AsRef<Path>, body: &str) {
     let body = body
         .replace("@TOOLS@", TOOLS)
         .replace("@HOST@", HOST)
+        .replace(
+            "@CLIENTS@",
+            &std::env::current_dir()
+                .unwrap()
+                .with_file_name("clients")
+                .to_string_lossy(),
+        )
         .replace(
             "@BWRAP@",
             &std::env::current_dir()
@@ -259,6 +274,8 @@ struct Case<'a> {
     model: Option<&'a str>,
     /// The approved cache root that holds the target's mirror, when it is not the default.
     cache_root: Option<&'a str>,
+    /// Another candidate's row, after the one a candidate case decides.
+    other: &'a str,
 }
 
 impl Default for Case<'_> {
@@ -271,6 +288,7 @@ impl Default for Case<'_> {
             quota: 90,
             model: None,
             cache_root: None,
+            other: "",
         }
     }
 }
@@ -352,6 +370,8 @@ impl Fixture {
             "bench/rubric/scoring.md",
             "docs/ruling-dossier-brief.md",
             "docs/decision-evidence.md",
+            "bench/grading/delegation.v3.json",
+            "bench/grading/rulings/delegation.v3.md",
         ] {
             save(file, &read(repository.join(file)));
         }
@@ -362,12 +382,18 @@ impl Fixture {
         }
         fixture.meters(10);
         fixture.mode("ok");
+        fixture.version("claude", "echo '9.9.9 (Claude Code)'");
+        fixture.version("codex", "echo 'codex-cli 0.160.0'");
         script("steps", STEPS);
         script("bin/bun", "echo card");
         std::os::unix::fs::symlink("/usr/bin/bwrap", "bwrap").unwrap();
+        let machine = nix::unistd::gethostname().unwrap().into_string().unwrap();
         save(
             fixture.root.join("values.json"),
-            &format!(r#"{{"schema_version":1,"hosts":{{"{HOST}":"machine-stand-in-01"}}}}"#),
+            &format!(
+                r#"{{"schema_version":1,"hosts":{{"{HOST}":"machine-stand-in-01","{machine}":"{}"}}}}"#,
+                "#".repeat(machine.len())
+            ),
         );
         for client in ["claude", "codex"] {
             fixture.install(client, "0");
@@ -375,16 +401,26 @@ impl Fixture {
         fixture
     }
 
-    /// Write the executor file of `client`, which keeps `reserve` GiB of disk free.
-    fn install(&self, client: &str, reserve: &str) {
+    /// The command that writes the executor file of `client`.
+    fn installer(&self, client: &str) -> Command {
         let out = format!(".local/{client}");
         let _ = fs::remove_file(&out);
-        let done = Command::new(TOOLS)
+        let mut command = Command::new(TOOLS);
+        command
             .args(["grade-pipeline", "executor", "--client", client])
             .arg("--executable")
             .arg(self.client(client))
             .args(["--out", &out])
             .env("HOME", self.root.join("account"))
+            .env_remove("BENCH_REDACTION_VALUES");
+        command
+    }
+
+    /// Write the executor file of `client`, which keeps `reserve` GiB of disk free.
+    fn install(&self, client: &str, reserve: &str) {
+        let out = format!(".local/{client}");
+        let done = self
+            .installer(client)
             .env("BENCH_REDACTION_VALUES", self.root.join("values.json"))
             .env(
                 "BENCH_BWRAP",
@@ -399,6 +435,11 @@ impl Fixture {
 
     fn client(&self, name: &str) -> PathBuf {
         self.root.join("clients").join(name)
+    }
+
+    /// What `client` runs for `--version`.
+    fn version(&self, client: &str, body: &str) {
+        save(self.client(&format!("{client}.version")), body);
     }
 
     fn mode(&self, mode: &str) {
@@ -496,7 +537,7 @@ impl Fixture {
         save(format!("{current}/claims.json"), r#"{"claims":[]}"#);
         save(
             format!("{current}/references.json"),
-            r#"{"targets":[{"target":"t-task","families":[{"id":"GT-1","obligation":"Keep the value.","trigger":"Seen by private-arm.","impact":{"band":"serious"}}]},{"target":"t-other","families":[{"id":"GT-9"}]}]}"#,
+            r#"{"targets":[{"target":"t-task","families":[{"id":"GT-1","obligation":"Keep the value.","trigger":"Seen by private-arm.","impact":{"band":"serious"},"eligibility":{"state":"approved"}}]},{"target":"t-other","families":[{"id":"GT-9","eligibility":{"state":"approved"}}]}]}"#,
         );
         save(
             "bench/arms/private.json",
@@ -516,7 +557,6 @@ impl Fixture {
         );
         save("config", r#"{"round":"seed"}"#);
         self.graders("unsupported");
-        save("bench/grading/delegation.v3.json", r#"{"receipt":{}}"#);
     }
 
     /// The audit's one disagreement, over a claim whose first grade is `first`.
@@ -581,24 +621,30 @@ impl Fixture {
         save(
             format!("{round}/opening.json"),
             &format!(
-                r#"{{"round":"{name}","policy":{}}}"#,
+                r#"{{"round":"{name}","closed_rounds":[],"policy":{}}}"#,
                 pin("bench/grading/delegation.v3.json")
             ),
         );
         save(
             format!("{round}/rulings/round.json"),
-            r#"{"opened":"2026-12-23"}"#,
+            &format!(
+                r#"{{"round":"{name}","opened":"2026-12-23","closed":false,"no_record":{{}},"opening":{}}}"#,
+                pin(&format!("{round}/opening.json"))
+            ),
         );
         let (candidates, impact) = match kind {
             "candidate" => (
-                r#"[{"id":"one","target":"t-task","decision":null,"revision":"r","claim":"drops","evidence":"line","limits":"none"}]"#,
+                format!(
+                    r#"[{{"id":"one","target":"t-task","decision":null,"revision":{{"head":"r"}},"claim":"drops","evidence":"line","limits":"none"}}{}]"#,
+                    case.other
+                ),
                 "",
             ),
             "band" => (
-                "[]",
+                "[]".to_string(),
                 r#"{"dimension":"impact","subject":"GT-1","status":"proposed","target":"t-task","revision":"r","boundary":"b"}"#,
             ),
-            _ => ("[]", ""),
+            _ => ("[]".to_string(), ""),
         };
         let current = "bench/grading/current";
         save(
@@ -798,7 +844,7 @@ fn both_clients_decide_a_candidate_a_reconciliation_and_a_first_label() {
                 assert_eq!(get(answer, "by").as_str(), Some(*role));
                 assert_eq!(get(answer, "outcome").as_str(), Some(outcome));
                 assert_eq!(get(answer, "exposure").as_str(), Some("none"));
-                assert!(matches!(get(answer, "facts"), Value::Null));
+                assert!(answer.as_object().unwrap().get("facts").is_none());
                 let client = clients[usize::from(*role != "recommender")];
                 assert_eq!(get(answer, "model").as_str(), Some(model(client)));
                 let (receipt, log) = fixture.session(&round, role);
@@ -812,6 +858,9 @@ fn both_clients_decide_a_candidate_a_reconciliation_and_a_first_label() {
                 .unwrap();
             let printed = String::from_utf8_lossy(&checked.stdout).into_owned();
             assert!(printed.starts_with("Stays with the user"), "{printed}");
+            let routed = read(format!(".local/{round}/owner-inbox.md"));
+            assert!(routed.starts_with("ASK"), "{routed}");
+            assert!(!routed.contains("did not give the agreement"), "{routed}");
             if kind == "band" {
                 continue;
             }
@@ -914,7 +963,101 @@ fn a_session_that_a_limit_refuses_never_starts() {
         save(fixture.client(client), &format!("{script}\n# updated"));
         refused(&label(&name("client"), client), "the client changed");
         save(fixture.client(client), &script);
+
+        let (known, marker) = if client == "claude" {
+            ("9.9.9", "(Claude Code)")
+        } else {
+            ("0.160.0", "codex-cli")
+        };
+        fixture.version(client, &format!("echo '{marker} 9.9.10'"));
+        refused(
+            &label(&name("version"), client),
+            "reports version 9.9.10, not the approved",
+        );
+        fixture.version(client, &format!("echo '{marker} {known}'"));
     }
+}
+
+#[test]
+fn a_client_whose_version_command_fails_gets_no_executor() {
+    if !alone("a_client_whose_version_command_fails_gets_no_executor") {
+        return;
+    }
+    let fixture = Fixture::new();
+    fixture.version("claude", "echo '9.9.9 (Claude Code)'; exit 1");
+    assert!(!fixture.installer("claude").status().unwrap().success());
+    assert!(!Path::new(".local/claude").exists());
+}
+
+/// The clients leave a file in their temporary directory, and then ask the research tools for it.
+#[cfg(target_os = "linux")]
+#[test]
+fn research_cannot_read_the_clients_temporary_files() {
+    if !alone("research_cannot_read_the_clients_temporary_files") {
+        return;
+    }
+    let fixture = Fixture::new();
+    for clients in [["claude", "codex"], ["codex", "claude"]] {
+        let name = format!("scratch-{}", clients[0]);
+        let case = Case {
+            name: &name,
+            clients,
+            ..Case::default()
+        };
+        let _ = fixture.run(&case, "first-correct");
+        let tools = read(fixture.client(&format!("{}.tools", clients[0])));
+        assert!(tools.contains("Keep the value."), "{tools}");
+        assert!(!tools.contains("client scratch"), "{tools}");
+    }
+}
+
+/// The installed client is replaced while the executor reads the meters.
+#[test]
+fn an_update_after_the_client_was_checked_does_not_reach_the_session() {
+    if !alone("an_update_after_the_client_was_checked_does_not_reach_the_session") {
+        return;
+    }
+    let fixture = Fixture::new();
+    script(
+        fixture.client("update"),
+        "touch @CLIENTS@/replaced\nexit 1\n",
+    );
+    fixture.mode("update");
+    fixture.run(&label("updated", "codex"), "serious").unwrap();
+    assert!(!fixture.client("update").exists());
+    assert!(!fixture.client("replaced").exists());
+    let (receipt, _) = fixture.session("updated", "recommender");
+    assert!(matches!(get(&receipt, "complete"), Value::Bool(true)));
+}
+
+/// Without `BENCH_REDACTION_VALUES`, the values come from the sign-in home, and must cover this machine's name.
+#[test]
+fn a_session_needs_redaction_values_that_cover_this_machine() {
+    if !alone("a_session_needs_redaction_values_that_cover_this_machine") {
+        return;
+    }
+    let fixture = Fixture::new();
+    assert!(fixture.installer("claude").status().unwrap().success());
+    let values = fixture
+        .root
+        .join("account/.config/code-review-bench/redaction.json");
+    let refused = |name: &str, problem: &str| {
+        fixture.run(&label(name, "claude"), "serious").unwrap_err();
+        let path = format!(".local/{name}/sessions/label-GT-1/recommender");
+        let log = read(format!("{path}/stderr.log"));
+        assert!(log.contains("refused before spending"), "{log}");
+        assert!(log.contains(problem), "{log}");
+        assert!(!fixture.client("claude.argv").exists());
+    };
+    refused("no-values", "the redaction values file is missing");
+    save(
+        &values,
+        &format!(r#"{{"schema_version":1,"hosts":{{"{HOST}":"machine-stand-in-01"}}}}"#),
+    );
+    refused("no-host", "no stand-in for this machine's name");
+    save(&values, &read(fixture.root.join("values.json")));
+    fixture.run(&label("covered", "claude"), "serious").unwrap();
+    fixture.session("covered", "recommender");
 }
 
 /// Sessions that ran and may not count: each leaves an upper charge and no credential.
@@ -938,13 +1081,13 @@ fn a_session_that_did_not_run_as_approved_is_never_complete() {
                 },
             ),
             ("fail", "the client exited 3"),
-            if client == "claude" {
-                ("cut-off", "the last reply was cut off")
-            } else {
-                ("unpriced", "a request has no usage record")
-            },
+            ("unpriced", "a request has no usage record"),
+            ("cut-off", "the last reply was cut off"),
             ("bad-reply", "a band outcome must be one of"),
         ] {
+            if (client, mode) == ("codex", "cut-off") {
+                continue;
+            }
             fixture.mode(mode);
             let name = format!("{client}-{mode}");
             let case = label(&name, client);
@@ -1104,6 +1247,12 @@ fn an_answer_the_round_could_not_file_is_refused() {
             "must name `no-precedent`",
         ),
         (
+            "private-name",
+            "The changed line",
+            "As private-arm said, the line",
+            "private identities",
+        ),
+        (
             "exposed",
             r#""exposure":"none""#,
             r#""exposure":"The case gives the recommendation.""#,
@@ -1120,6 +1269,15 @@ fn an_answer_the_round_could_not_file_is_refused() {
         assert!(show(&log).contains(problem), "{}", show(&log));
         assert_eq!(get(&receipt, "rejected").as_str(), Some(&*reply));
     }
+    let stray = good.replace(
+        r#""same_fault_as":null"#,
+        r#""same_fault_as":{"id":"GT-1"}"#,
+    );
+    assert_ne!(stray, good);
+    fixture.reply("answer", &stray);
+    fixture.run(&label("stray", "claude"), "").unwrap();
+    let (receipt, _) = fixture.session("stray", "recommender");
+    assert!(matches!(get(&receipt, "result.same_fault_as"), Value::Null));
 }
 
 #[test]
@@ -1244,6 +1402,8 @@ fn research_that_breaks_its_contract_is_kept_out_of_the_round() {
     fixture.run(&case, "first-correct").unwrap();
 
     fs::remove_file(copy).unwrap();
+    // The next dispute replaces the comparison this round pins, which routing would refuse.
+    fs::remove_dir_all("docs/research/control").unwrap();
     fixture.dispute(
         "family-review",
         r#""GT-1""#,
@@ -1322,4 +1482,44 @@ fn research_that_breaks_its_contract_is_kept_out_of_the_round() {
         "{}",
         show(&log)
     );
+
+    for (name, id, known) in [
+        ("absent", "GT-404", false),
+        ("elsewhere", "GT-9", false),
+        ("itself", "one", false),
+        ("settled", "three", false),
+        ("pre-existing", "four", false),
+        ("approved", "GT-1", true),
+        ("same-round", "two", true),
+    ] {
+        let reply = answer("duplicate").replace(
+            r#""same_fault_as":null"#,
+            &format!(r#""same_fault_as":"{id}""#),
+        );
+        fixture.reply("answer", &reply);
+        let case = Case {
+            name,
+            kind: "candidate",
+            other: r#",{"id":"two","target":"t-task","decision":null},{"id":"three","target":"t-task","decision":"AD-three"},{"id":"four","target":"t-task","kind":"pre-existing-problem","decision":null}"#,
+            ..Case::default()
+        };
+        // Research compared nothing, so the round asks for the comparison that a known problem still lacks.
+        let error = fixture.run(&case, "").unwrap_err();
+        let (receipt, log) = fixture.session(name, "recommender");
+        assert_eq!(
+            error.contains(&format!("missing comparison with {id}")),
+            known,
+            "{error}"
+        );
+        assert_eq!(
+            matches!(get(&receipt, "complete"), Value::Bool(true)),
+            known
+        );
+        assert_eq!(
+            show(&log).contains("is no approved problem or open candidate"),
+            !known,
+            "{}",
+            show(&log)
+        );
+    }
 }
