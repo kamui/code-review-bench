@@ -28,7 +28,7 @@ impl Pipeline {
             .identities(list(&doc, "claims")?)
             .map_err(|e| e.0)
     }
-    fn session(&mut self, name: &str, role: &str, input: &str) -> R<Value> {
+    fn session(&mut self, name: &str, kind: &str, role: &str, input: &str) -> R<Value> {
         let party = field(field(&self.auth, "parties")?, role)?;
         let path = self.dir.join("sessions").join(name).join(role);
         let key = format!("{name}/{role}");
@@ -69,6 +69,7 @@ impl Pipeline {
                     text(party, "effort")?,
                     &limit.to_string(),
                     &field(&self.auth, "quotaStopPercent")?.py_str(),
+                    kind,
                 ])
                 .stdin(io(fs::File::open(&request))?)
                 .stdout(log(&response)?)
@@ -187,7 +188,7 @@ impl Pipeline {
             }
             research
         } else {
-            self.session(name, "research", &packet)?
+            self.session(name, case.kind, "research", &packet)?
         };
         let mut neutral = text(&research, "case")?.to_owned();
         let evidence = if needs_evidence {
@@ -244,7 +245,7 @@ impl Pipeline {
         }
         let mut answers = Vec::new();
         for role in roles {
-            let mut answer = self.session(name, role, &prompt)?;
+            let mut answer = self.session(name, case.kind, role, &prompt)?;
             let party = field(field(&self.auth, "parties")?, role)?;
             for k in ["model", "family", "effort"] {
                 put(&mut answer, k, s(text(party, k)?))?

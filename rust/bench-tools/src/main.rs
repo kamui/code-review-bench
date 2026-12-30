@@ -110,6 +110,8 @@ enum Cli {
     /// Grade an approved cohort and route adjudications under the adopted policy.
     #[command(subcommand)]
     GradePipeline(bench_tools::grade_pipeline::Command),
+    /// Run one deciding agent of a grading round, as the first line of an executor file starts it.
+    DecidingAgent(bench_tools::grade::dispatch::deciding::Request),
     /// Plan the current grading queue without altering saved reviews or grades, as methodology.py does.
     #[command(infer_long_args = true)]
     Methodology(MethodologyArgs),
@@ -6592,6 +6594,9 @@ fn main() -> ExitCode {
                 eprintln!("bench-tools grade-pipeline: {message}");
                 ExitCode::from(2)
             }),
+        Cli::DecidingAgent(request) => Ok(ExitCode::from(
+            bench_tools::grade::dispatch::deciding::run(&request),
+        )),
         Cli::Methodology(arguments) => run_methodology(&arguments),
         Cli::Grade(command) => run_grade(command),
         Cli::Calibration(arguments) => run_calibration(&arguments),

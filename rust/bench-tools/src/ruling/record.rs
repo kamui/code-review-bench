@@ -633,6 +633,69 @@ fn answer_faults(repo: &Repo, record: &Value, answer: &Value) -> Py<Vec<String>>
     Ok(found)
 }
 
+fn missing_fields(answer: &Value) -> Py<Vec<&'static str>> {
+    let mut missing = Vec::new();
+    for field in ANSWER.iter().chain(&ANSWER_2_EXTRA) {
+        if !has(answer, field)? {
+            missing.push(*field);
+        }
+    }
+    Ok(missing)
+}
+
+/// What an answer to a `kind` decision lacks before a record holds it. The record's own files, such as the ruling
+/// index and the clause table, are not read, so a name in `nearest` or `clauses` stays unchecked.
+pub(crate) fn unfiled_answer_faults(kind: &str, answer: &Object) -> Py<Vec<String>> {
+    let null = || Value::Null;
+    let mut answer = answer.clone();
+    for (field, value) in [
+        ("by", pyvalue::text("the answer")),
+        ("model", null()),
+        ("family", null()),
+        ("effort", pyvalue::text("set")),
+        ("blind", Value::Bool(false)),
+        ("brief", null()),
+        ("precedents", null()),
+        ("written", pyvalue::text("before-question")),
+    ] {
+        answer.insert(field.into(), value);
+    }
+    let answer = Value::Object(answer);
+    let missing = missing_fields(&answer)?;
+    if !missing.is_empty() {
+        return Ok(vec![format!("the answer needs {}", missing.join(", "))]);
+    }
+    let mut rulings = Object::default();
+    for field in ["nearest", "clauses"] {
+        let Value::Array(names) = item(&answer, field)? else {
+            return Ok(vec![format!("the answer: `{field}` must be a list")]);
+        };
+        for name in names {
+            let Some(name) = name.as_str() else {
+                return Ok(vec![format!("the answer: `{field}` must list names")]);
+            };
+            if field == "nearest" {
+                let ruling = [("reading".to_string(), pyvalue::text("current"))];
+                rulings.insert(name.into(), Value::Object(ruling.into_iter().collect()));
+            }
+        }
+    }
+    if !written_text(item(&answer, "reason")?) {
+        return Ok(vec!["the answer needs a `reason`".into()]);
+    }
+    let record: Object = [
+        ("decision_type".to_string(), pyvalue::text(kind)),
+        ("reconstructed".to_string(), Value::Bool(false)),
+        ("case".to_string(), Value::Object(Object::default())),
+    ]
+    .into_iter()
+    .collect();
+    let repo = Repo::new(b".");
+    let mut found = answer_faults(&repo, &Value::Object(record), &answer)?;
+    found.extend(confidence_faults(&answer, &Value::Object(rulings))?);
+    Ok(found)
+}
+
 fn second_faults(repo: &Repo, record: &Value) -> Py<Vec<String>> {
     let mut found = Vec::new();
     for field in BEFORE.iter().chain(&BEFORE_2_EXTRA) {
@@ -703,12 +766,7 @@ fn second_faults(repo: &Repo, record: &Value) -> Py<Vec<String>> {
         }
     }
     for answer in answers(record)? {
-        let mut missing = Vec::new();
-        for field in ANSWER.iter().chain(&ANSWER_2_EXTRA) {
-            if !has(&answer, field)? {
-                missing.push(*field);
-            }
-        }
+        let missing = missing_fields(&answer)?;
         if !missing.is_empty() {
             let by = pyvalue::get_or(&answer, "by", &pyvalue::text("an answer"))?.py_str();
             found.push(format!("{by}: needs {}", missing.join(", ")));
