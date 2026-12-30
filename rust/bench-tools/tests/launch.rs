@@ -1638,12 +1638,20 @@ fn an_antigravity_review_code_attempt_normalizes_its_composition() {
     git(&template, &["init", "-q", "-b", "main"]);
     write(&template.join("app.py"), "x = 1\n");
     git(&template, &["add", "."]);
-    git_at(&template, &["commit", "-q", "-m", "base"], Some("2026-01-01T00:00:00Z"));
+    git_at(
+        &template,
+        &["commit", "-q", "-m", "base"],
+        Some("2026-01-01T00:00:00Z"),
+    );
     let base = git(&template, &["rev-parse", "HEAD"]);
     git(&template, &["checkout", "-q", "-b", "review-head"]);
     write(&template.join("app.py"), "x = 2\n");
     git(&template, &["add", "."]);
-    git_at(&template, &["commit", "-q", "-m", "head"], Some("2026-01-01T00:01:00Z"));
+    git_at(
+        &template,
+        &["commit", "-q", "-m", "head"],
+        Some("2026-01-01T00:01:00Z"),
+    );
     let head = git(&template, &["rev-parse", "HEAD"]);
 
     let target_dir = root.join("bench/targets/t-1");
@@ -1705,7 +1713,10 @@ echo '{"event":"result","result":{"conversation_id":"root-1","status":"SUCCESS",
         sha256::hex_digest(&fs::read(&client).unwrap())
     );
     let pinned = [
-        ("invocation.md", "Run review-code on {CLONE_PATH} -> {REPORT_ROOT}.\n".to_string()),
+        (
+            "invocation.md",
+            "Run review-code on {CLONE_PATH} -> {REPORT_ROOT}.\n".to_string(),
+        ),
         ("runner.json", runner),
         ("shared-policy.md", "Shared policy.\n".to_string()),
     ];
@@ -1748,7 +1759,10 @@ echo '{"event":"result","result":{"conversation_id":"root-1","status":"SUCCESS",
         r#"{"rates": [{"model": "gemini-4-neon", "as_of": "2026-12-02", "input": 3.0, "output": 15.0, "cache_read": 0.15, "cache_write_5m": 0.0, "cache_write_1h": 0.0}]}"#,
     );
     let source_home = root.join("source-home");
-    write(&source_home.join(".gemini/antigravity-cli/antigravity-oauth-token"), "tok");
+    write(
+        &source_home.join(".gemini/antigravity-cli/antigravity-oauth-token"),
+        "tok",
+    );
 
     let launch_one = |id: &str, with_report: bool| {
         let attempt = root.join(id);
