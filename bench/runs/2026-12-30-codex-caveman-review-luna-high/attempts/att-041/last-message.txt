@@ -1,0 +1,1 @@
+FAQ.md:L135: 🟡 risk: if `compinit` has not run, `compdef` is unavailable and sourcing calls `_rg` outside a completion context, so `_arguments` still errors. Document that `compinit` must run first or make this path safe before initialization.

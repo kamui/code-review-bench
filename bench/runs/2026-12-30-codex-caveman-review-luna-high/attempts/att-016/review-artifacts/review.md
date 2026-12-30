@@ -1,0 +1,1 @@
+docs/ref/databases.txt:L271: 🔴 bug: Setting `pool` with psycopg2 raises `ImproperlyConfigured` in `get_connection_params()`, so it isn't ignored. Document the error or change the backend to ignore it.

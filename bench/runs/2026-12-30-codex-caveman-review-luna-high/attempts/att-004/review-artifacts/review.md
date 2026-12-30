@@ -1,0 +1,1 @@
+src/error/__tests__/GraphQLError-test.js:L58: 🔵 nit: `new Error('original')` normally has a stack, so this no longer tests the missing-stack fallback. Set `original.stack = undefined` to keep the case covered.

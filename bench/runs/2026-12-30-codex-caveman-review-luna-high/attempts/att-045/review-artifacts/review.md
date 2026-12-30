@@ -1,0 +1,2 @@
+L144-145: 🔴 bug: controlled changes return before checking `details.isCanceled`, so a canceled event that updates the prop still reaches `validation.change` through `useValueChanged`. Carry cancellation through to the prop echo or skip internal handling for that event.
+L119-123: 🔴 bug: focused state stays latched when a focused control is disabled or unmounted because this effect only sets it true and has no cleanup. Clear focus on disable and in the effect cleanup.
