@@ -174,23 +174,29 @@ pub fn configure_codex(
     Ok(config)
 }
 
-pub const ANTIGRAVITY_BUILTIN_SKILLS: [&str; 17] = [
+pub const ANTIGRAVITY_BUILTIN_SKILLS: [&str; 23] = [
     "agy-customizations",
     "antigravity-guide",
     "antigravity_guide",
     "automation",
     "conversations",
+    "document_deliverables",
     "generative_ui",
     "mcp-app-development",
+    "memory",
     "migrate-agent-settings",
     "migrate-workflows",
     "native_swarm",
+    "native_swarm_coordination",
+    "native_swarm_sizing",
     "permissioned-github",
     "plugin",
     "run-workflow",
+    "swarm",
     "swarm_monitor",
     "swarm_narrator",
     "swarm_pane",
+    "theme",
     "ui-plugin-navigation",
 ];
 
