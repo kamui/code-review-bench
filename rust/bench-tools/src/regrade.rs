@@ -452,14 +452,20 @@ impl Effects for Host {
     fn meters(&self, clients: &[Pinned], path: &OsStr) -> Result<Value, Unreadable> {
         let mut env: Vec<(String, String)> = crate::run_cell::environment()
             .into_iter()
-            .filter(|(name, _)| name != "PATH")
+            .filter(|(name, _)| name != "PATH" && name != "CODEX_HOME")
             .collect();
+        let sign_in = client::user_home();
+        // Sessions copy the sign-in stored here, so the meters must read the same account.
+        env.push((
+            "CODEX_HOME".into(),
+            sign_in.join(".codex").to_string_lossy().into_owned(),
+        ));
         env.push(("PATH".into(), path.to_string_lossy().into_owned()));
         let mut usage = subscription_meters::read(clients, &env)?;
         if clients.iter().any(|client| client.name == "codex")
             && let Value::Object(usage) = &mut usage
         {
-            let expiry = client::codex_sign_in_expiry(&client::user_home());
+            let expiry = client::codex_sign_in_expiry(&sign_in);
             usage.insert(
                 CODEX_EXPIRY.into(),
                 expiry.map_or(Value::Null, Value::Float),
@@ -1136,10 +1142,9 @@ impl<'e> Controller<'e> {
                 ));
             }
             // Only a pipeline's authorization has a separate adjudication budget.
-            let most = if optional(value, "adjudicationBudgetCapUsd").is_some() {
-                PIPELINE_WORKERS
-            } else {
-                1
+            let most = match optional(value, "adjudicationBudgetCapUsd") {
+                Some(budget) if Usd::of(budget)? > Usd::default() => PIPELINE_WORKERS,
+                _ => 1,
             };
             if !(1..=most).contains(&run.workers) {
                 return Err(format!(
@@ -2513,6 +2518,10 @@ impl<'e> Controller<'e> {
                     self.queue.pop_front();
                     self.prepared.remove(&index);
                     jobs.extend(job);
+                    // Start this session before the reading that precedes the next one.
+                    if self.grader.model == client::ASTRA_63 {
+                        break;
+                    }
                 }
                 None => {
                     self.queue.pop_front();

@@ -1569,6 +1569,9 @@ fn astra_calibration_never_retries_a_transient_failure_even_on_resume() {
 #[test]
 fn an_astra_round_grades_four_batches_at_once_and_reads_the_meters_for_each() {
     let targets = ["t1", "t2", "t3", "t4", "t5"];
+    let unfunded = Bench::new(&targets, &astra_round().replace("Usd\": 5", "Usd\": 0"));
+    unfunded.script().version = "0.180.0";
+    assert!(unfunded.run_with(None, 4, None).is_err());
     let mut bench = Bench::new(&targets, &astra_round());
     bench.script().version = "0.180.0";
     assert!(bench.run_with(None, 5, None).is_err());
@@ -1629,6 +1632,63 @@ fn astra_starts_no_session_that_could_outlast_the_chatgpt_sign_in() {
     }
     bench.script().codex_expires = Some(bench.fake.now() + needed + 1.0);
     assert_eq!(bench.run_with(None, 4, None), Ok(0));
+}
+
+#[test]
+fn the_host_reads_the_chatgpt_sign_in_beside_the_meters() {
+    use std::os::unix::fs::PermissionsExt;
+    const CHILD: &str = "REGRADE_SIGN_IN_TEST_CHILD";
+    if let Some(root) = std::env::var_os(CHILD).map(PathBuf::from) {
+        let server = root.join("codex");
+        write(
+            &server,
+            r#"#!/bin/sh
+test "$CODEX_HOME" = "$HOME/.codex" || exit 1
+read line
+echo '{"id": 1, "result": {}}'
+read line
+read line
+echo '{"id": 2, "result": {"ordinaryUsageAllowed": true, "rateLimits": {"primary": {"usedPercent": 7}}}}'
+"#,
+        );
+        std::fs::set_permissions(&server, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let host = Host {
+            #[cfg(target_os = "linux")]
+            bases: Default::default(),
+            root: root.clone(),
+            executable: root.join("unused"),
+            started: Instant::now(),
+        };
+        let clients = [Pinned {
+            name: "codex".into(),
+            path: server,
+            version: "0.180.0".into(),
+        }];
+        let usage = host.meters(&clients, OsStr::new("/usr/bin:/bin")).unwrap();
+        assert_eq!(dumps(field(&usage, CODEX_EXPIRY).unwrap()), "1800000000.0");
+        return;
+    }
+    let root = std::env::temp_dir().join(format!("regrade-{}", hex_id().unwrap()));
+    write(
+        &root.join(".codex/auth.json"),
+        r#"{"tokens":{"access_token":"e30.eyJleHAiOjE4MDAwMDAwMDB9.sig"}}"#,
+    );
+    let child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "regrade::tests::the_host_reads_the_chatgpt_sign_in_beside_the_meters",
+        ])
+        .env(CHILD, &root)
+        .env("HOME", &root)
+        .env("CODEX_HOME", root.join("another-account"))
+        .output()
+        .unwrap();
+    std::fs::remove_dir_all(&root).unwrap();
+    assert!(
+        child.status.success(),
+        "{}",
+        String::from_utf8_lossy(&child.stdout)
+    );
 }
 
 #[test]
