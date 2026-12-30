@@ -1663,7 +1663,6 @@ mod codex {
                 "CODEX_HOME".into(),
                 codex_home.to_string_lossy().into_owned(),
             ),
-            ("TMPDIR".into(), temporary.to_string_lossy().into_owned()),
             ("LANG".into(), "C.UTF-8".into()),
             ("LC_ALL".into(), "C.UTF-8".into()),
         ];
@@ -1718,7 +1717,7 @@ mod codex {
         let network = !offline
             && (get(&prepared.runner, "network_allowed").truthy()
                 || std::env::var("BENCH_NETWORK_ALLOWED").as_deref() == Ok("1"));
-        if let Some(profile) = sandbox_profile(&prepared.runner) {
+        let client_tmp = if let Some(profile) = sandbox_profile(&prepared.runner) {
             let client_dir = executable
                 .parent()
                 .and_then(Path::parent)
@@ -1730,14 +1729,20 @@ mod codex {
             command.splice(0..0, prefix);
             sandbox = receipt;
             gate = started;
-        }
+            // Codex otherwise creates writable-root protections twice on the same private bind mount.
+            Path::new("/tmp")
+        } else {
+            &temporary
+        };
         let timeout = timeout_seconds(&prepared.runner)?;
         let auth = codex_home.join("auth.json");
         copy(&credentials, &auth)?;
         chmod(&auth, 0o600)?;
         let mut started = Instant::now();
         let launched = (|| -> R<(String, i32)> {
-            let version = run(&[path(&executable), "--version".into()], Some(&env))?;
+            let mut host_env = env.clone();
+            host_env.push(("TMPDIR".into(), path(&temporary)));
+            let version = run(&[path(&executable), "--version".into()], Some(&host_env))?;
             if version.code != 0 {
                 return Err(format!(
                     "codex --version failed: {}",
@@ -1775,6 +1780,7 @@ mod codex {
                 ),
             )?;
             started = Instant::now();
+            env.push(("TMPDIR".into(), path(client_tmp)));
             let exit = review(&command, attempt, &prepared.input, clone, &env, timeout)?;
             Ok((cli_version, exit))
         })();
