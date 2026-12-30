@@ -1482,7 +1482,15 @@ fn research_that_breaks_its_contract_is_kept_out_of_the_round() {
         "{}",
         show(&log)
     );
+}
 
+#[cfg(target_os = "linux")]
+#[test]
+fn a_duplicate_names_an_approved_problem_or_an_open_candidate() {
+    if !alone("a_duplicate_names_an_approved_problem_or_an_open_candidate") {
+        return;
+    }
+    let fixture = Fixture::new();
     for (name, id, known) in [
         ("absent", "GT-404", false),
         ("elsewhere", "GT-9", false),
