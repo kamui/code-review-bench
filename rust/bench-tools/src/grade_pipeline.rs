@@ -6,14 +6,14 @@ mod filing;
 mod reconcile;
 mod review;
 use crate::delegation::live;
-use crate::grade::client::{NEON, OPUS_56, PRODUCTION_EFFORT};
+use crate::grade::client::{ASTRA_63, NEON, OPUS_56, PRODUCTION_EFFORT};
 use crate::grade::dispatch::deciding;
 pub(crate) use review::known_problem;
 
 use crate::pyjson::{Object, Value};
 use crate::regrade::{
-    Usd, checked, digest, field, indented, list, optional, quota_stop_percent, read_json, shown,
-    text,
+    PIPELINE_WORKERS, Usd, check_astra, checked, digest, field, indented, list, optional,
+    quota_stop_percent, read_json, shown, text,
 };
 use crate::{claims, clean_context, current_grading};
 use std::collections::BTreeSet;
@@ -185,6 +185,41 @@ fn standing_cap(auth: &Value) -> R<Usd> {
     }
 }
 
+/// The subscription whose list-price usage stays out of the adjudication budget.
+fn subscription(auth: &Value) -> R<Option<&'static str>> {
+    Ok(match text(field(auth, "grader")?, "model")? {
+        NEON => Some("Gemini"),
+        ASTRA_63 => Some("ChatGPT"),
+        _ => None,
+    })
+}
+
+/// A model's family: `claude` for `claude-opus-5-6`, `gpt` for `openrouter/openai/gpt-6.3-astra`.
+fn family(model: &str) -> String {
+    let name = model.rsplit('/').next().unwrap_or(model);
+    name.split('-').next().unwrap_or(name).to_ascii_lowercase()
+}
+
+/// Refuse a new round whose second grader, when its audit config names one, shares the first grader's family.
+fn check_second_grader(auth: &Value) -> R<()> {
+    let Some(reference) = optional(auth, "audit") else {
+        return Ok(());
+    };
+    let config = read_json(&checked(Path::new("."), reference)?)?;
+    let first = text(field(auth, "grader")?, "model")?;
+    match optional(&config, "grader").and_then(|grader| optional(grader, "model")) {
+        Some(second)
+            if family(second.as_str().ok_or("invalid second grader model")?) == family(first) =>
+        {
+            Err(format!(
+                "the second grader {} needs a different model family from the first grader {first}",
+                second.py_str()
+            ))
+        }
+        _ => Ok(()),
+    }
+}
+
 fn check_directory(auth: &Value, dir: &Path) -> R<()> {
     if Path::new(text(auth, "directory")?) != dir
         || !dir.starts_with(".local")
@@ -198,18 +233,22 @@ fn check_directory(auth: &Value, dir: &Path) -> R<()> {
 }
 fn validate(auth: &Value, dir: &Path) -> R<()> {
     let grader = field(auth, "grader")?;
-    if !matches!(text(grader, "model")?, OPUS_56 | NEON)
+    let model = text(grader, "model")?;
+    if !matches!(model, OPUS_56 | NEON | ASTRA_63)
         || text(grader, "effort")? != PRODUCTION_EFFORT
         || !matches!(field(auth, "approved")?, Value::Bool(true))
     {
         return Err(format!(
-            "require approved {OPUS_56} or {NEON} authorization at {PRODUCTION_EFFORT} effort"
+            "require approved {OPUS_56}, {NEON} or {ASTRA_63} authorization at {PRODUCTION_EFFORT} effort"
         ));
     }
     if standing_cap(auth)? <= Usd::default() {
         return Err("require a positive standing budget for adjudication".into());
     }
     quota_stop_percent(auth, f64::NAN)?;
+    if model == ASTRA_63 {
+        check_astra(auth)?;
+    }
     check_directory(auth, dir)?;
     local(text(auth, "round")?)?;
     field(auth, "runtimes")?;
@@ -314,7 +353,9 @@ pub fn execute(command: Command, executable: PathBuf) -> R<()> {
         .map_err(|e| format!("another grading pipeline is active: {e}"))?;
     let path = dir.join("pipeline-state.json");
     let mut state = if let Some(auth) = start {
-        validate(&read_json(auth)?, &dir)?;
+        let approved = read_json(auth)?;
+        validate(&approved, &dir)?;
+        check_second_grader(&approved)?;
         if dir.exists() && io(fs::read_dir(&dir))?.next().is_some() {
             return Err("use resume for an existing directory".into());
         }
@@ -334,8 +375,11 @@ pub fn execute(command: Command, executable: PathBuf) -> R<()> {
     check_directory(&auth, &dir)?;
     let valid = validate(&auth, &dir);
 
-    if text(field(&auth, "grader")?, "model")? == NEON && start.is_some() {
+    if let Some(name) = subscription(&auth)?
+        && start.is_some()
+    {
         put(&mut state, "gradingListPriceUsd", int(0))?;
+        put(&mut state, "gradingSubscription", s(name))?;
     }
     put(&mut state, "error", Value::Null)?;
     let mut pipeline = Pipeline {
@@ -410,7 +454,7 @@ impl Pipeline {
     }
     fn charge(&mut self, key: &str, cost: Usd, batches: usize) -> R<()> {
         if optional(&self.state, key).is_none() {
-            let ledger = if batches > 0 && text(field(&self.auth, "grader")?, "model")? == NEON {
+            let ledger = if batches > 0 && subscription(&self.auth)?.is_some() {
                 "gradingListPriceUsd"
             } else {
                 "spentUpperUsd"
@@ -547,7 +591,8 @@ impl Pipeline {
         if let Some(price) = optional(&self.state, "gradingListPriceUsd") {
             let _ = writeln!(
                 report,
-                "\nGemini subscription usage at list price ${}.",
+                "\n{} subscription usage at list price ${}.",
+                live::subscription(&self.state),
                 price.py_str()
             );
         }
@@ -757,7 +802,7 @@ impl Pipeline {
                 "--directory",
                 &shown(&queue),
                 "--workers",
-                "4",
+                &PIPELINE_WORKERS.to_string(),
             ])?;
         }
         let status = read_json(&saved)?;

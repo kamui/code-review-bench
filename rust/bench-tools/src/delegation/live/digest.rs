@@ -40,6 +40,13 @@ pub(crate) fn verify_markdown(
     Ok(())
 }
 
+/// The subscription a round graded on; rounds that name none ran on Gemini.
+pub fn subscription(activity: &Value) -> &str {
+    optional(activity, "gradingSubscription")
+        .and_then(Value::as_str)
+        .unwrap_or("Gemini")
+}
+
 pub fn render_digest(
     repo: &Repo,
     folder: &str,
@@ -63,7 +70,12 @@ pub fn render_digest(
     let quota = optional(activity, "gradingListPriceUsd")
         .map(crate::regrade::Usd::of)
         .transpose()?
-        .map(|price| format!(" Gemini subscription usage at list price ${price}."))
+        .map(|price| {
+            format!(
+                " {} subscription usage at list price ${price}.",
+                subscription(activity)
+            )
+        })
         .unwrap_or_default();
     let mut report = format!(
         "# Provisional grading digest for {}\n\n{} batches, upper spend ${}.{quota}\n\n## Circuit breaker\n",

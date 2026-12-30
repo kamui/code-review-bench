@@ -25,6 +25,10 @@ use std::time::Duration;
 pub const QUOTA_STOPPED: &str = "quota-stopped";
 const BLOCKED_CHECK: &str = "blocked-check";
 const QUOTA_STOP_PERCENT: f64 = 95.0;
+/// Where a reading holds when the stored ChatGPT sign-in expires, in Unix seconds.
+const CODEX_EXPIRY: &str = "codex_sign_in_expires_at";
+/// The sessions `grade-pipeline` runs at once in each of its queues.
+pub(crate) const PIPELINE_WORKERS: usize = 4;
 const QUOTA_MAX_AGE_SECONDS: f64 = 300.0;
 const DEFAULT_TIMEOUT_SECONDS: u64 = 900;
 const BACKGROUND_STEPS: usize = 2;
@@ -451,7 +455,17 @@ impl Effects for Host {
             .filter(|(name, _)| name != "PATH")
             .collect();
         env.push(("PATH".into(), path.to_string_lossy().into_owned()));
-        subscription_meters::read(clients, &env)
+        let mut usage = subscription_meters::read(clients, &env)?;
+        if clients.iter().any(|client| client.name == "codex")
+            && let Value::Object(usage) = &mut usage
+        {
+            let expiry = client::codex_sign_in_expiry(&client::user_home());
+            usage.insert(
+                CODEX_EXPIRY.into(),
+                expiry.map_or(Value::Null, Value::Float),
+            );
+        }
+        Ok(usage)
     }
 
     fn installed_client(&self, name: &str) -> R<PathBuf> {
@@ -714,6 +728,35 @@ pub(crate) fn quota_stop_percent(authorization: &Value, default: f64) -> R<f64> 
     percent
         .filter(|percent| *percent > 0.0 && *percent <= 100.0)
         .ok_or_else(|| "quotaStopPercent must be a number above 0 and at most 100".into())
+}
+
+/// Refuse an Astra 6.3 authorization that leaves out a limit its unbounded sessions need.
+pub(crate) fn check_astra(authorization: &Value) -> R<()> {
+    let grader = field(authorization, "grader")?;
+    if text(grader, "effort")? != client::PRODUCTION_EFFORT
+        || optional(grader, "cliVersion").and_then(Value::as_str) != Some(client::ASTRA_63_CLI)
+    {
+        return Err(format!(
+            "{} requires effort {} and grader.cliVersion {}",
+            client::ASTRA_63,
+            client::PRODUCTION_EFFORT,
+            client::ASTRA_63_CLI
+        ));
+    }
+    if !quota_stop_percent(authorization, f64::NAN)
+        .is_ok_and(|percent| percent <= QUOTA_STOP_PERCENT)
+    {
+        return Err(format!(
+            "{} requires an explicit quotaStopPercent above 0 and at most {QUOTA_STOP_PERCENT}",
+            client::ASTRA_63
+        ));
+    }
+    for key in ["transientRetriesPerBatch", "maxTransientRetries"] {
+        if optional_count(authorization, key, 0)? != 0 {
+            return Err(format!("{} requires {key} to be zero", client::ASTRA_63));
+        }
+    }
+    Ok(())
 }
 
 /// The authorization's count `key`, `default` when it names none.
@@ -1084,29 +1127,30 @@ impl<'e> Controller<'e> {
         }
         let expected = run.expected_cli_version.as_deref();
         let (retries_per_batch, max_retries) = if grader.model == client::ASTRA_63 {
-            if grader.effort != "high"
-                || grader.cli_version.as_deref() != Some(client::ASTRA_63_CLI)
-                || expected.is_some_and(|version| version != client::ASTRA_63_CLI)
-            {
+            check_astra(value)?;
+            if expected.is_some_and(|version| version != client::ASTRA_63_CLI) {
                 return Err(format!(
-                    "{} requires effort high and grader.cliVersion {}",
+                    "{} requires Codex CLI {}",
                     grader.model,
                     client::ASTRA_63_CLI
                 ));
             }
-            if optional(value, "quotaStopPercent").is_none() || stop_percent > QUOTA_STOP_PERCENT {
+            // Only a pipeline's authorization has a separate adjudication budget.
+            let most = if optional(value, "adjudicationBudgetCapUsd").is_some() {
+                PIPELINE_WORKERS
+            } else {
+                1
+            };
+            if !(1..=most).contains(&run.workers) {
                 return Err(format!(
-                    "{} requires an explicit quotaStopPercent at most {QUOTA_STOP_PERCENT}",
-                    grader.model
+                    "{} requires --workers {}",
+                    grader.model,
+                    if most == 1 {
+                        "1".into()
+                    } else {
+                        format!("1 to {most}")
+                    }
                 ));
-            }
-            if run.workers != 1 {
-                return Err(format!("{} requires --workers 1", grader.model));
-            }
-            for key in ["transientRetriesPerBatch", "maxTransientRetries"] {
-                if optional_count(value, key, 0)? != 0 {
-                    return Err(format!("{} requires {key} to be zero", grader.model));
-                }
             }
             (0, 0)
         } else {
@@ -1511,7 +1555,35 @@ impl<'e> Controller<'e> {
         if let Some(usage) = &self.gate.reading {
             self.invocation.insert("meters".into(), usage.clone());
         }
-        stop
+        stop.or_else(|| self.codex_sign_in_stop())
+    }
+
+    /// The reason the stored ChatGPT sign-in stops an Astra 6.3 launch. Every session copies that sign-in, and Codex
+    /// renews a copy in the last five minutes before it expires, which uses up the refresh token the stored sign-in
+    /// and the other copies share. A sign-in that outlasts the session keeps every copy from renewing.
+    fn codex_sign_in_stop(&self) -> Option<String> {
+        if self.grader.model != client::ASTRA_63 {
+            return None;
+        }
+        let expires = match self
+            .gate
+            .reading
+            .as_ref()
+            .and_then(|usage| optional(usage, CODEX_EXPIRY))
+        {
+            Some(Value::Float(expires)) => *expires,
+            _ => {
+                return Some("cannot read when the stored ChatGPT sign-in expires".into());
+            }
+        };
+        let needed = self.grader.timeout as f64 + subscription_meters::SIGN_IN_MARGIN_SECONDS;
+        (expires - self.effects.now() <= needed).then(|| {
+            format!(
+                "the stored ChatGPT sign-in expires within {:.0} minutes; renew it with `codex login` while no \
+                 grading session runs",
+                needed / 60.0
+            )
+        })
     }
 
     /// Whether the last reading stops launches only because the stored Claude sign-in is about to expire.

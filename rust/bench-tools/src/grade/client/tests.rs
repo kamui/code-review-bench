@@ -96,6 +96,47 @@ fn astra_requires_the_pinned_catalog() {
 }
 
 #[test]
+fn both_astra_catalogs_keep_their_pinned_bytes() {
+    let harness = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../bench/harness");
+    for (name, pinned) in [
+        (
+            "codex-grading-models.astra-6.3.v1.json",
+            "914aa91476195264b0e02afd00560259821dc97bf87bf94f82b8d83e24878c76",
+        ),
+        ("codex-grading-models.astra-6.3.v2.json", ASTRA_63_SHA256),
+    ] {
+        assert_eq!(
+            sha256::hex_digest(&std::fs::read(harness.join(name)).unwrap()),
+            pinned
+        );
+    }
+}
+
+#[test]
+fn the_chatgpt_sign_in_expiry_comes_from_the_access_token() {
+    let scratch = Scratch::new("client-test-").expect("scratch");
+    let auth = scratch.0.join(".codex/auth.json");
+    std::fs::create_dir_all(auth.parent().unwrap()).unwrap();
+    assert_eq!(codex_sign_in_expiry(&scratch.0), None);
+    for (token, expiry) in [
+        (
+            "e30.eyJuIjoiPz8_Pj4-IiwiZXhwIjoxODAwMDAwMDAwfQ.sig",
+            Some(1_800_000_000.0),
+        ),
+        ("e30.e30.sig", None),
+        ("e30.not+base64url.sig", None),
+        ("opaque", None),
+    ] {
+        std::fs::write(
+            &auth,
+            format!(r#"{{"tokens":{{"access_token":"{token}"}}}}"#),
+        )
+        .unwrap();
+        assert_eq!(codex_sign_in_expiry(&scratch.0), expiry, "{token}");
+    }
+}
+
+#[test]
 fn astra_checks_the_observed_effort_and_prices_both_context_tiers() {
     let scratch = Scratch::new("client-test-").expect("scratch");
     let path = scratch.0.join("home/.codex/sessions/rollout-root.jsonl");
