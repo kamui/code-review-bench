@@ -26,7 +26,7 @@ Codex uses ChatGPT subscription quota and has no dollar cap. The digest reports 
 
 - **Client**: set `grader.cliVersion` to `0.180.0`, the version the [profile](#prepare-the-queue) is pinned to. The runner refuses any other.
 - **Quota**: the queue reads the ChatGPT meters before preflight and before each reservation. It stops new launches at `quotaStopPercent` or if the reading fails. Up to four sessions run at once, and those in progress can cross the threshold.
-- **Sign-in**: every session copies the stored ChatGPT sign-in. Codex renews a copy in the last five minutes before it expires, and one renewal uses up the refresh token that all copies share. The queue therefore launches only when the sign-in lasts at least 30 minutes longer than `grader.timeoutSeconds`. When it stops for this, let the running sessions finish, run `codex login` and resume.
+- **Sign-in**: every session copies the stored ChatGPT sign-in. Codex renews a copy in the last five minutes before it expires, and one renewal uses up the refresh token that all copies share. The queue therefore launches only when the sign-in lasts at least 30 minutes longer than `grader.timeoutSeconds`. When it stops for this, let the running sessions finish, run `CODEX_HOME="$HOME/.codex" codex login` and resume.
 - **Failures**: no session is retried, so `transientRetriesPerBatch` and `maxTransientRetries` must be absent or zero. A failed session stops its queue once the sessions already running are mapped. A session that exits with an error leaves its usage unpriced, and the pipeline does not finish a queue that holds an unpriced attempt. Grade the batches left under a new authorization and work directory.
 
 ## Prepare the queue

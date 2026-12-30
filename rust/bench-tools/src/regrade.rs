@@ -1584,7 +1584,7 @@ impl<'e> Controller<'e> {
         let needed = self.grader.timeout as f64 + subscription_meters::SIGN_IN_MARGIN_SECONDS;
         (expires - self.effects.now() <= needed).then(|| {
             format!(
-                "the stored ChatGPT sign-in expires within {:.0} minutes; renew it with `codex login` while no \
+                "the stored ChatGPT sign-in expires within {:.0} minutes; renew it with `CODEX_HOME=\"$HOME/.codex\" codex login` while no \
                  grading session runs",
                 needed / 60.0
             )
