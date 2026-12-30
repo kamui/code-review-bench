@@ -28,7 +28,7 @@ impl Pipeline {
             .identities(list(&doc, "claims")?)
             .map_err(|e| e.0)
     }
-    fn session(&mut self, name: &str, kind: &str, role: &str, input: &str) -> R<Value> {
+    fn session(&mut self, name: &str, decision: &Value, role: &str, input: &str) -> R<Value> {
         let party = field(field(&self.auth, "parties")?, role)?;
         let path = self.dir.join("sessions").join(name).join(role);
         let key = format!("{name}/{role}");
@@ -58,19 +58,12 @@ impl Pipeline {
                 }
                 Ok(stream.into())
             };
-            // An answer's input names neither its decision type nor the tables its names must come from.
-            let mut approved = Vec::new();
+            // An answer's input names neither its decision type nor the records its citations must come from.
+            let mut approved = None;
             if deciding::is_executor(&adapter) {
-                let settings = field(field(&self.auth, "rules")?, kind)?;
-                let path = |pin| checked(Path::new("."), pin).map(|path| shown(&path));
-                approved = vec![
-                    kind.to_owned(),
-                    path(field(settings, "rulings")?)?,
-                    optional(settings, "clauses")
-                        .map(path)
-                        .transpose()?
-                        .unwrap_or_default(),
-                ];
+                let path = path.join("context.json");
+                once(&path, &indented(decision))?;
+                approved = Some(io(path.canonicalize())?);
             }
             let mut cmd = Process::new(adapter);
             cmd.current_dir(&neutral)
@@ -165,6 +158,20 @@ impl Pipeline {
                 &shown(&sheet),
             ])?;
         }
+        let context = obj([
+            ("decision_type", s(case.kind)),
+            ("rule", pin(&rule)?),
+            ("precedents", pin(&sheet)?),
+            ("rulings", pin(&index)?),
+            ("clauses", clauses.clone()),
+            ("filing", case.filing.clone()),
+            (
+                "cache_root",
+                optional(&self.auth, "cacheRoot")
+                    .cloned()
+                    .unwrap_or(Value::Null),
+            ),
+        ]);
         let repo = crate::ruling::Repo::new(b".");
         let needs_evidence =
             crate::ruling::record::requires_decision_evidence(&repo, &repo.join(&shown(&path)));
@@ -202,7 +209,7 @@ impl Pipeline {
             }
             research
         } else {
-            self.session(name, case.kind, "research", &packet)?
+            self.session(name, &context, "research", &packet)?
         };
         let mut neutral = text(&research, "case")?.to_owned();
         let evidence = if needs_evidence {
@@ -259,7 +266,7 @@ impl Pipeline {
         }
         let mut answers = Vec::new();
         for role in roles {
-            let mut answer = self.session(name, case.kind, role, &prompt)?;
+            let mut answer = self.session(name, &context, role, &prompt)?;
             let party = field(field(&self.auth, "parties")?, role)?;
             for k in ["model", "family", "effort"] {
                 put(&mut answer, k, s(text(party, k)?))?
