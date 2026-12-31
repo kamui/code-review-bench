@@ -2170,6 +2170,7 @@ mod claude {
     static SCRIPT_START: LazyLock<regex::Regex> = LazyLock::new(|| {
         regex::Regex::new(r#"\s-\w*c\s+\$?['"]|\beval\s+(?:\$?['"])?"#).expect("pattern")
     });
+    const ESCAPED_BACKTICK: &str = r"\`";
 
     fn strip_heredocs(command: &str) -> String {
         let opener = fancy_regex::Regex::new(r#"<<-?\s*(['"]?)([A-Za-z_]\w*)\1"#)
@@ -2253,7 +2254,8 @@ mod claude {
             match c {
                 '\\' => {
                     piece.extend(chars.next());
-                    if searches(&segment) {
+                    // An escaped backtick is a substitution inside another one.
+                    if piece != ESCAPED_BACKTICK && searches(&segment) {
                         piece.clear();
                     }
                 }
@@ -2287,7 +2289,7 @@ mod claude {
                 _ => {}
             }
             kept.push_str(&piece);
-            if matches!(c, '\n' | ';' | '&' | '|' | '(' | ')' | '`') {
+            if matches!(c, '\n' | ';' | '&' | '|' | '(' | ')' | '`') || piece == ESCAPED_BACKTICK {
                 segment.clear();
             } else {
                 segment.push_str(&piece);
@@ -3298,6 +3300,8 @@ mod claude {
                 r"grep it\'s x; claude -p 'hi'",
                 r#"grep "$(cd /x; claude -p hi)" x"#,
                 r#"grep "$(echo '"'; claude -p '"')" x"#,
+                r"n=`grep -c x \`claude -p hi\``",
+                r"n=`grep -c x \`bash -c 'cd /x; claude -p hi'\``",
                 "grep 'a' x 'b | claude -p hi",
                 "find . -exec grep -q a {} + -exec sh -c 'cd /x; claude -p hi' +",
                 "xargs sh -c 'grep a x; claude -p hi'",
