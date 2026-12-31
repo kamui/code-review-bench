@@ -81,14 +81,13 @@ fn field_rules_reach_escaped_quotes() {
         text(escaped("plan_type", "pro").as_bytes(), &rules),
         escaped("plan_type", "[redacted-plan]")
     );
-    let quoted = format!("The user\\u0027s email {} {ADDRESS}\\n", "address is");
-    assert_eq!(
-        text(quoted.as_bytes(), &rules),
-        format!(
-            "The user\\u0027s email {} [redacted-email]\\n",
-            "address is"
-        )
-    );
+    for apostrophe in ["\\u0027", "\\u2019", "\\\\\\u2019"] {
+        let quoted = |value: &str| format!("The user{apostrophe}s email address is {value}\\n");
+        assert_eq!(
+            text(quoted(ADDRESS).as_bytes(), &rules),
+            quoted("[redacted-email]")
+        );
+    }
 }
 
 #[test]

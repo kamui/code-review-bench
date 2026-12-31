@@ -96,7 +96,7 @@ static FIELDS: LazyLock<[Field; 6]> = LazyLock::new(|| {
         ),
         field(
             b"The user",
-            r#"(The user(?:'|\\*\\u0027|’)s email address is )([A-Za-z0-9._%+-]{1,128}@[A-Za-z0-9.-]{0,253}[A-Za-z0-9])"#,
+            r#"(The user(?:'|’|\\*\\u(?:0027|2019))s email address is )([A-Za-z0-9._%+-]{1,128}@[A-Za-z0-9.-]{0,253}[A-Za-z0-9])"#,
             EMAIL,
         ),
         field(
