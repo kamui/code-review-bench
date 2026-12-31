@@ -1,0 +1,1 @@
+internal/backup.go:L101: 🔵 nit: With complete API credentials, `||` skips `bitbucketOAuthDefined()`, so a missing `BITBUCKET_SECRET_FILE` now logs once per backup instead of twice. Note the reduced warning count in the PR description.

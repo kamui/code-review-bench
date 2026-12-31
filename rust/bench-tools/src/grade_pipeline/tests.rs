@@ -72,7 +72,8 @@ esac"#
     );
     script(
         "adapter",
-        r#"test "$HOME" = "$PWD/home"
+        r#"test $# -eq 5
+test "$HOME" = "$PWD/home"
 test -f clean-context.json
 test ! -e .git
 input=$(cat)
@@ -227,7 +228,190 @@ fn neon_queue_preserves_quota_authorization_and_adjudication_budget() -> R<()> {
         Usd::ONE.times(2)
     );
     assert_eq!(pipeline.remaining()?, Usd::ONE);
+    assert_eq!(live::subscription(&pipeline.state), "Gemini");
     Ok(())
+}
+
+fn astra_auth() -> R<Value> {
+    let mut auth = fixture()?;
+    for (name, value) in [
+        (
+            "grader",
+            json(r#"{"model":"gpt-6.3-astra","effort":"high","cliVersion":"0.180.0"}"#),
+        ),
+        ("budgetCapUsd", Value::Null),
+        ("budgetPolicy", s("codex-unbounded")),
+        ("adjudicationBudgetCapUsd", int(1)),
+    ] {
+        put(&mut auth, name, value)?;
+    }
+    Ok(auth)
+}
+
+#[test]
+fn astra_round_reports_chatgpt_usage_outside_the_adjudication_budget() -> R<()> {
+    if !isolated("astra_round_reports_chatgpt_usage_outside_the_adjudication_budget")? {
+        return Ok(());
+    }
+    let auth = astra_auth()?;
+    let dir = PathBuf::from(".local/test");
+    validate(&auth, &dir)?;
+    for (name, value) in [
+        ("budgetCapUsd", int(10)),
+        ("budgetPolicy", Value::Null),
+        ("budgetPolicy", s("antigravity-unbounded")),
+        ("adjudicationBudgetCapUsd", int(0)),
+        ("adjudicationBudgetCapUsd", Value::Null),
+        ("quotaStopPercent", Value::Null),
+        ("quotaStopPercent", int(96)),
+        ("transientRetriesPerBatch", int(1)),
+        ("maxTransientRetries", int(1)),
+        (
+            "grader",
+            json(r#"{"model":"gpt-6.3-astra","effort":"medium","cliVersion":"0.180.0"}"#),
+        ),
+        (
+            "grader",
+            json(r#"{"model":"gpt-6.3-astra","effort":"high","cliVersion":"0.177.4"}"#),
+        ),
+        (
+            "grader",
+            json(r#"{"model":"gpt-6.3-astra","effort":"high"}"#),
+        ),
+        (
+            "grader",
+            json(r#"{"model":"gpt-6.1-sol","effort":"high","cliVersion":"0.180.0"}"#),
+        ),
+    ] {
+        let mut bad = auth.clone();
+        put(&mut bad, name, value.clone())?;
+        assert!(validate(&bad, &dir).is_err(), "{name} {}", value.py_str());
+    }
+    let authorization = PathBuf::from("approved.json");
+    save(&authorization, &indented(&auth))?;
+    let tool = io(Path::new("tools").canonicalize())?;
+    let error = execute(
+        Command::Run {
+            dir: dir.clone(),
+            authorization,
+        },
+        tool.clone(),
+    )
+    .unwrap_err();
+    assert!(error.contains("exit status: 4"), "{error}");
+    let queue = dir.join("initial");
+    let written =
+        crate::regrade::authorize(Path::new("."), &queue.join("authorization.pipeline.json"))?;
+    assert!(crate::regrade::pipeline_queue(
+        Path::new("."),
+        &io(queue.join("queue").canonicalize())?,
+        &written
+    )?);
+    let state = read_json(&dir.join("pipeline-state.json"))?;
+    assert_eq!(
+        Usd::of(field(&state, "gradingListPriceUsd")?)?,
+        Usd::default()
+    );
+    assert_eq!(Usd::of(field(&state, "spentUpperUsd")?)?, Usd::default());
+    let mut pipeline = Pipeline {
+        state,
+        dir: dir.clone(),
+        auth,
+        executable: tool,
+    };
+    pipeline.queue("initial", false)?;
+    pipeline.queue("initial", false)?;
+    assert_eq!(pipeline.remaining()?, Usd::ONE);
+    pipeline.charge("answer", Usd::ONE, 0)?;
+    assert_eq!(pipeline.remaining()?, Usd::default());
+    save(&dir.join("after.md"), "")?;
+    pipeline.report()?;
+    let report = read(&dir.join("digest.md"))?;
+    assert!(report.contains("1 batches, upper spend $1"), "{report}");
+    assert!(
+        report.contains("ChatGPT subscription usage at list price $2."),
+        "{report}"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_new_round_needs_graders_of_two_families() -> R<()> {
+    if !isolated("a_new_round_needs_graders_of_two_families")? {
+        return Ok(());
+    }
+    let dir = PathBuf::from(".local/test");
+    let astra = astra_auth()?;
+    let claude = fixture()?;
+    let tool = io(Path::new("tools").canonicalize())?;
+    let audited = |auth: &Value, second: &str| -> R<Value> {
+        save(
+            Path::new("second"),
+            &format!(r#"{{"round":"seed","grader":{{"client":"x","model":"{second}"}}}}"#),
+        )?;
+        let mut auth = auth.clone();
+        put(&mut auth, "audit", pin(Path::new("second"))?)?;
+        Ok(auth)
+    };
+    for (first, second, allowed) in [
+        (&astra, "claude-opus-5-6", true),
+        (&astra, "gpt-6.3-astra", false),
+        (&astra, "gpt-6.1-sol", false),
+        (&astra, "openrouter/openai/GPT-6.3", false),
+        (&claude, "claude-opus-5-6", false),
+        (&claude, "claude-sonnet-5-5", false),
+        (&claude, "gpt-6.3-astra", true),
+        (&claude, "openrouter/z-ai/glm-5.3-flash", true),
+    ] {
+        let auth = audited(first, second)?;
+        assert_eq!(check_audit_graders(&auth).is_ok(), allowed, "{second}");
+        validate(&auth, &dir)?;
+    }
+    for (named, extra, allowed) in [
+        ("gpt-6.3-astra", "", true),
+        ("claude-opus-5-5", "", false),
+        (
+            "claude-opus-5-5",
+            r#","historicalCostBaseline":false"#,
+            false,
+        ),
+        ("claude-opus-5-5", r#","historicalCostBaseline":true"#, true),
+    ] {
+        save(
+            Path::new("baseline"),
+            &format!(
+                r#"{{"round":"seed","firstGrader":"{named}","grader":{{"model":"claude-opus-5-6"}}{extra}}}"#
+            ),
+        )?;
+        let mut auth = astra.clone();
+        put(&mut auth, "audit", pin(Path::new("baseline"))?)?;
+        let checked = check_audit_graders(&auth);
+        assert_eq!(checked.is_ok(), allowed, "{named}{extra}: {checked:?}");
+        validate(&auth, &dir)?;
+    }
+    let same = audited(&claude, "claude-sonnet-5-5")?;
+    let authorization = PathBuf::from("approved.json");
+    save(&authorization, &indented(&same))?;
+    let start = Command::Run {
+        dir: dir.clone(),
+        authorization: authorization.clone(),
+    };
+    let error = execute(start, tool.clone()).unwrap_err();
+    assert!(error.contains("different model family"), "{error}");
+    assert!(!dir.exists());
+
+    let state = obj([
+        ("authorization", pin(&authorization)?),
+        ("stage", s("complete")),
+        (
+            "completed",
+            Value::Array(STAGES.into_iter().map(s).collect()),
+        ),
+        ("spentUpperUsd", int(0)),
+    ]);
+    save(&dir.join("pipeline-state.json"), &indented(&state))?;
+    execute(Command::Status { dir: dir.clone() }, tool.clone())?;
+    execute(Command::Resume { dir }, tool)
 }
 
 #[test]
@@ -553,7 +737,16 @@ fn v4_empty_roster_distinguishes_grading_from_adjudication() -> R<()> {
         "unregistered",
         json(r#"["candidate-late"]"#),
     )?;
-    pipeline.digest_v4()?;
+    for (subscription, name) in [(None, "Gemini"), (Some("ChatGPT"), "ChatGPT")] {
+        put(&mut pipeline.state, "gradingListPriceUsd", int(2))?;
+        if let Some(subscription) = subscription {
+            put(&mut pipeline.state, "gradingSubscription", s(subscription))?;
+        }
+        pipeline.digest_v4()?;
+        let report = read(&root.join("digest.md"))?;
+        let usage = format!("{name} subscription usage at list price $2.");
+        assert!(report.contains(&usage), "{report}");
+    }
     let report = read(&root.join("digest.md"))?;
     assert!(report.contains("candidate-late needs a new round"));
     assert!(report.contains("| Candidates outside the roster | 1 |"));

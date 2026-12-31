@@ -633,6 +633,80 @@ fn answer_faults(repo: &Repo, record: &Value, answer: &Value) -> Py<Vec<String>>
     Ok(found)
 }
 
+fn missing_fields(answer: &Value) -> Py<Vec<&'static str>> {
+    let mut missing = Vec::new();
+    for field in ANSWER.iter().chain(&ANSWER_2_EXTRA) {
+        if !has(answer, field)? {
+            missing.push(*field);
+        }
+    }
+    Ok(missing)
+}
+
+/// What an answer to a `kind` decision lacks before a record holds it, against the round's clause table, or null, and
+/// ruling index.
+pub(crate) fn unfiled_answer_faults(
+    kind: &str,
+    answer: &Object,
+    clauses: &Value,
+    rulings: &Value,
+) -> Py<Vec<String>> {
+    let mut answer = answer.clone();
+    for (field, value) in [
+        ("by", pyvalue::text("the answer")),
+        ("model", Value::Null),
+        ("family", Value::Null),
+        ("effort", pyvalue::text("set")),
+        ("blind", Value::Bool(false)),
+        ("brief", Value::Null),
+        ("precedents", Value::Null),
+        ("written", pyvalue::text("before-question")),
+    ] {
+        answer.insert(field.into(), value);
+    }
+    let answer = Value::Object(answer);
+    let missing = missing_fields(&answer)?;
+    if !missing.is_empty() {
+        return Ok(vec![format!("the answer needs {}", missing.join(", "))]);
+    }
+    for field in ["nearest", "clauses"] {
+        let names = item(&answer, field)?.as_array();
+        if !names.is_some_and(|names| names.iter().all(written_text)) {
+            return Ok(vec![format!("the answer: `{field}` must list names")]);
+        }
+    }
+    for (field, _) in STATED {
+        let stated = item(&answer, field)?;
+        if !matches!(stated, Value::Null) && !written_text(stated) {
+            return Ok(vec![format!(
+                "the answer: `{field}` must be null or say what it is"
+            )]);
+        }
+    }
+    let named = one_of(item(&answer, "outcome")?, &NAMES_A_PROBLEM);
+    if !written_text(item(&answer, "reason")?)
+        || (named && !written_text(get(&answer, "same_fault_as")?))
+    {
+        return Ok(vec![
+            "the answer needs a `reason`, and `same_fault_as` when it names a problem, as text"
+                .into(),
+        ]);
+    }
+    let record: Object = [
+        ("decision_type".to_string(), pyvalue::text(kind)),
+        ("reconstructed".to_string(), Value::Bool(false)),
+        ("case".to_string(), Value::Object(Object::default())),
+    ]
+    .into_iter()
+    .collect();
+    let mut found = answer_faults(&Repo::new(b"."), &Value::Object(record), &answer)?;
+    found.extend(name_faults(&answer, clauses, rulings)?);
+    if found.is_empty() {
+        found.extend(confidence_faults(&answer, rulings)?);
+    }
+    Ok(found)
+}
+
 fn second_faults(repo: &Repo, record: &Value) -> Py<Vec<String>> {
     let mut found = Vec::new();
     for field in BEFORE.iter().chain(&BEFORE_2_EXTRA) {
@@ -703,12 +777,7 @@ fn second_faults(repo: &Repo, record: &Value) -> Py<Vec<String>> {
         }
     }
     for answer in answers(record)? {
-        let mut missing = Vec::new();
-        for field in ANSWER.iter().chain(&ANSWER_2_EXTRA) {
-            if !has(&answer, field)? {
-                missing.push(*field);
-            }
-        }
+        let missing = missing_fields(&answer)?;
         if !missing.is_empty() {
             let by = pyvalue::get_or(&answer, "by", &pyvalue::text("an answer"))?.py_str();
             found.push(format!("{by}: needs {}", missing.join(", ")));

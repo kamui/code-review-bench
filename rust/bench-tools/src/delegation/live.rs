@@ -1,7 +1,7 @@
 mod breaker;
 mod digest;
-pub use digest::render_digest;
 pub(crate) use digest::verify_markdown;
+pub use digest::{render_digest, subscription};
 
 use super::*;
 use crate::sha256::hex_digest;

@@ -1,0 +1,1 @@
+L250: 🟡 risk: ignored `ZAddNX` errors can leave a concurrently recreated value permanently absent from directory listings after the preceding `ZRem` succeeds. Return and propagate the re-add error so callers can detect the index repair failure.

@@ -322,7 +322,7 @@ impl Pipeline {
             "duplicate" => {
                 let before = read_json(&rulings.join(format!("{name}.before.json")))?;
                 let target = text(&before, "target")?;
-                known_problem(target, text(&after, "same_fault_as")?)
+                known_problem(Path::new("."), target, text(&after, "same_fault_as")?)
             }
             _ => Ok(true),
         }
@@ -508,7 +508,9 @@ impl Pipeline {
             }
         }
         for (name, target, problem) in duplicates {
-            if !admitted.contains(&(target, problem)) && !known_problem(target, problem)? {
+            if !admitted.contains(&(target, problem))
+                && !known_problem(Path::new("."), target, problem)?
+            {
                 return Err(format!(
                     "{name} is a duplicate of {problem}, which is no approved problem of {target}"
                 ));
@@ -588,8 +590,9 @@ fn answer_pin<'a>(receipt: &'a Value, answer: &Path) -> R<Option<&'a Value>> {
         .find(|pin| text(pin, "path") == Ok(&path)))
 }
 
-fn known_problem(target: &str, id: &str) -> R<bool> {
-    let references = read_json(&Path::new(CURRENT).join("references.json"))?;
+/// Whether `id` is an approved problem of `target` in the checkout at `root`.
+pub(crate) fn known_problem(root: &Path, target: &str, id: &str) -> R<bool> {
+    let references = read_json(&root.join(CURRENT).join("references.json"))?;
     for task in list(&references, "targets")? {
         if text(task, "target")? == target {
             return Ok(list(task, "families")?.iter().any(|family| {

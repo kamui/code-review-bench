@@ -1,0 +1,7 @@
+packages/react/src/field/control/FieldControl.tsx:L105-115: 🔴 bug: With `<Combobox.Input render={<Input />}>` or `<NumberField.Input render={<Input />}>`, this new sync also runs on the owner's programmatic input-text updates and validates the display string after the real value: `validate` gets `{value:"b",label:"Banana"}` then `"Banana"`, or `2000` then `"2,000"`, and the string result wins (on the base, only the real value). Skip this sync when a composite owns the field value (e.g. opt out via context), and test both compositions.
+
+packages/react/src/field/control/FieldControl.tsx:L99-103: 🟡 risk: The mount effect no longer calls `setFilled(false)` for `value=""`, and `useValueChanged` skips the first render, so a keyed remount or swap from `"foo"` to `""` under the same `Field.Root` keeps `data-filled` (the base clears it). Restore the `else if (valueProp === '') setFilled(false)` branch.
+
+packages/react/src/field/control/FieldControl.tsx:L93: ❓ q: Registering `serializedValue` also changes what `validate` receives on form submit: controlled `value={5}` now passes `"5"` (was `5`), and array values are joined. Intended? If intended, note it in the changelog.
+
+packages/react/src/field/control/FieldControl.tsx:L142-146: ❓ q: The PR body describes a `processedValueRef` guard and a fix for `data-focused` latching on unmount or disable; neither is in this diff. It also says `clearErrors` is not called, but L110 calls it. Stale description, or a missing commit? Update the body, or push the missing change.

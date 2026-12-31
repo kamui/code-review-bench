@@ -1,0 +1,1 @@
+L1231: 🔵 nit: doc says `resetTransportAndUnlock` "unconditionally connects", but it returns without connecting when `ac.ctx.Err() != nil`. Reword: "connects without checking `ac.state`; only unlocks if `ac.ctx` is canceled".

@@ -24,7 +24,12 @@ use std::time::Duration;
 
 pub const QUOTA_STOPPED: &str = "quota-stopped";
 const BLOCKED_CHECK: &str = "blocked-check";
+const DISPATCH_PANICKED: &str = "dispatch-panicked";
 const QUOTA_STOP_PERCENT: f64 = 95.0;
+/// Where a reading holds when the stored ChatGPT sign-in expires, in Unix seconds.
+const CODEX_EXPIRY: &str = "codex_sign_in_expires_at";
+/// The sessions `grade-pipeline` runs at once in each of its queues.
+pub(crate) const PIPELINE_WORKERS: usize = 4;
 const QUOTA_MAX_AGE_SECONDS: f64 = 300.0;
 const DEFAULT_TIMEOUT_SECONDS: u64 = 900;
 const BACKGROUND_STEPS: usize = 2;
@@ -448,10 +453,26 @@ impl Effects for Host {
     fn meters(&self, clients: &[Pinned], path: &OsStr) -> Result<Value, Unreadable> {
         let mut env: Vec<(String, String)> = crate::run_cell::environment()
             .into_iter()
-            .filter(|(name, _)| name != "PATH")
+            .filter(|(name, _)| name != "PATH" && name != "CODEX_HOME")
             .collect();
+        let sign_in = client::user_home();
+        // Sessions copy the sign-in stored here, so the meters must read the same account.
+        env.push((
+            "CODEX_HOME".into(),
+            sign_in.join(".codex").to_string_lossy().into_owned(),
+        ));
         env.push(("PATH".into(), path.to_string_lossy().into_owned()));
-        subscription_meters::read(clients, &env)
+        let mut usage = subscription_meters::read(clients, &env)?;
+        if clients.iter().any(|client| client.name == "codex")
+            && let Value::Object(usage) = &mut usage
+        {
+            let expiry = client::codex_sign_in_expiry(&sign_in);
+            usage.insert(
+                CODEX_EXPIRY.into(),
+                expiry.map_or(Value::Null, Value::Float),
+            );
+        }
+        Ok(usage)
     }
 
     fn installed_client(&self, name: &str) -> R<PathBuf> {
@@ -716,6 +737,66 @@ pub(crate) fn quota_stop_percent(authorization: &Value, default: f64) -> R<f64> 
         .ok_or_else(|| "quotaStopPercent must be a number above 0 and at most 100".into())
 }
 
+/// Refuse an Astra 6.3 authorization that leaves out a limit its unbounded sessions need.
+pub(crate) fn check_astra(authorization: &Value) -> R<()> {
+    let grader = field(authorization, "grader")?;
+    if text(grader, "effort")? != client::PRODUCTION_EFFORT
+        || optional(grader, "cliVersion").and_then(Value::as_str) != Some(client::ASTRA_63_CLI)
+    {
+        return Err(format!(
+            "{} requires effort {} and grader.cliVersion {}",
+            client::ASTRA_63,
+            client::PRODUCTION_EFFORT,
+            client::ASTRA_63_CLI
+        ));
+    }
+    if !quota_stop_percent(authorization, f64::NAN)
+        .is_ok_and(|percent| percent <= QUOTA_STOP_PERCENT)
+    {
+        return Err(format!(
+            "{} requires an explicit quotaStopPercent above 0 and at most {QUOTA_STOP_PERCENT}",
+            client::ASTRA_63
+        ));
+    }
+    for key in ["transientRetriesPerBatch", "maxTransientRetries"] {
+        if optional_count(authorization, key, 0)? != 0 {
+            return Err(format!("{} requires {key} to be zero", client::ASTRA_63));
+        }
+    }
+    Ok(())
+}
+
+/// Whether `grade-pipeline` wrote this authorization for the queue in `directory`: the state its round saves pins the
+/// file. Nothing inside an authorization shows this, because any authorization can hold the same fields.
+pub(crate) fn pipeline_queue(
+    root: &Path,
+    directory: &Path,
+    authorization: &Authorization,
+) -> R<bool> {
+    let Some(folder) = directory.parent() else {
+        return Ok(false);
+    };
+    let (Some(round), Some(name)) = (folder.parent(), folder.file_name().and_then(OsStr::to_str))
+    else {
+        return Ok(false);
+    };
+    let state = round.join("pipeline-state.json");
+    if !exists(&state)? {
+        return Ok(false);
+    }
+    let state = read_json(&state)?;
+    let Some(written) = optional(&state, &format!("{name}-authorization")) else {
+        return Ok(false);
+    };
+    checked(root, field(&state, "authorization")?)?;
+    let resolve = |path: &Path| {
+        path.canonicalize()
+            .map_err(|error| format!("cannot resolve {}: {error}", shown(path)))
+    };
+    Ok(directory.file_name() == Some(OsStr::new("queue"))
+        && resolve(&checked(root, written)?)? == resolve(&authorization.path)?)
+}
+
 /// The authorization's count `key`, `default` when it names none.
 fn optional_count(authorization: &Value, key: &str, default: usize) -> R<usize> {
     match authorization.as_object().and_then(|object| object.get(key)) {
@@ -762,12 +843,12 @@ impl Grader {
     }
 }
 
-/// Copy the installed client `source` into the queue's `bin` under the client's name. Pi runs from its package, so
+/// Copy the installed client `source` into `bin` under the client's name. Pi runs from its package, so
 /// the copy is the package's runtime files beside a `pi` link to their launcher.
-fn copy_client(kind: Kind, source: &Path, bin: &Path) -> R<()> {
+pub(crate) fn copy_client(kind: Kind, source: &Path, bin: &Path) -> R<()> {
     use std::os::unix::fs::PermissionsExt;
     let name = kind.name();
-    let failed = |error: String| format!("cannot copy {} into the queue: {error}", shown(source));
+    let failed = |error: String| format!("cannot copy {}: {error}", shown(source));
     if kind == Kind::Pi {
         let package = client::pi::package_of(source).map_err(failed)?;
         let staged = bin.join("pi-package.copying");
@@ -967,11 +1048,23 @@ impl QuotaGate {
     }
 }
 
-/// A background step that finished.
+/// Catch only the effect. The worker must send a completion even if it unwinds, since the
+/// controller holds the channel open and waits for every step it started.
+fn background<T>(effect: impl FnOnce() -> T) -> Option<T> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(effect)).ok()
+}
+
+/// A background step that finished. None means the effect panicked.
 enum Event {
-    Prepared(usize, std::io::Result<i32>),
-    Dispatched(PathBuf, std::io::Result<i32>),
-    Archived(usize, PathBuf, R<Value>),
+    Prepared(usize, Option<std::io::Result<i32>>),
+    Dispatched(PathBuf, Option<std::io::Result<i32>>),
+    Archived(usize, PathBuf, Option<R<Value>>),
+}
+
+enum Quota {
+    Ready,
+    Renewed,
+    Blocked,
 }
 
 /// What `launch` did with the row at the head of the queue.
@@ -980,6 +1073,8 @@ enum Launched {
     Left(Option<Job>),
     /// The row stays for an active reservation to settle or for the plan's quota.
     Waits,
+    /// Sign-in was renewed or a worker finished. Drain completions and recheck the row.
+    Recheck(Option<Event>),
 }
 
 struct Job {
@@ -1084,29 +1179,28 @@ impl<'e> Controller<'e> {
         }
         let expected = run.expected_cli_version.as_deref();
         let (retries_per_batch, max_retries) = if grader.model == client::ASTRA_63 {
-            if grader.effort != "high"
-                || grader.cli_version.as_deref() != Some(client::ASTRA_63_CLI)
-                || expected.is_some_and(|version| version != client::ASTRA_63_CLI)
-            {
+            check_astra(value)?;
+            if expected.is_some_and(|version| version != client::ASTRA_63_CLI) {
                 return Err(format!(
-                    "{} requires effort high and grader.cliVersion {}",
+                    "{} requires Codex CLI {}",
                     grader.model,
                     client::ASTRA_63_CLI
                 ));
             }
-            if optional(value, "quotaStopPercent").is_none() || stop_percent > QUOTA_STOP_PERCENT {
-                return Err(format!(
-                    "{} requires an explicit quotaStopPercent at most {QUOTA_STOP_PERCENT}",
-                    grader.model
-                ));
-            }
-            if run.workers != 1 {
-                return Err(format!("{} requires --workers 1", grader.model));
-            }
-            for key in ["transientRetriesPerBatch", "maxTransientRetries"] {
-                if optional_count(value, key, 0)? != 0 {
-                    return Err(format!("{} requires {key} to be zero", grader.model));
-                }
+            let most = if pipeline_queue(&root, &run.directory, authorization)? {
+                PIPELINE_WORKERS
+            } else {
+                1
+            };
+            if !(1..=most).contains(&run.workers) {
+                return Err(if most == 1 {
+                    format!(
+                        "{} requires --workers 1 outside a grade-pipeline queue",
+                        grader.model
+                    )
+                } else {
+                    format!("{} requires --workers 1 to {most}", grader.model)
+                });
             }
             (0, 0)
         } else {
@@ -1331,13 +1425,16 @@ impl<'e> Controller<'e> {
         })
     }
 
-    fn latest_attempt(&self, index: usize) -> R<PathBuf> {
+    fn batch_directory(&self, index: usize) -> PathBuf {
         let (run, target) = self.batch(index);
-        let batch = self
-            .directory
+        self.directory
             .join("batches")
             .join(run_name(&run))
-            .join(target);
+            .join(target)
+    }
+
+    fn latest_attempt(&self, index: usize) -> R<PathBuf> {
+        let batch = self.batch_directory(index);
         let mut attempts = Vec::new();
         for path in entries(&batch)?.into_iter().filter(|path| is_attempt(path)) {
             let number = attempt_number(&path)
@@ -1358,12 +1455,24 @@ impl<'e> Controller<'e> {
     fn ledger(&self) -> R<(Usd, Vec<Option<Usd>>)> {
         let mut settled = Usd::default();
         let mut outstanding = Vec::new();
+        // A panicked worker may have left a session writing its receipt. Keep its
+        // reservation just as for an active dispatch until the attempt is investigated.
+        let panicked: HashSet<_> = self
+            .rows
+            .iter()
+            .enumerate()
+            .filter(|(_, row)| row.get("state").and_then(Value::as_str) == Some(DISPATCH_PANICKED))
+            .filter_map(|(index, row)| {
+                let name = Path::new(row.get("workspace")?.as_str()?).file_name()?;
+                Some(self.batch_directory(index).join(name))
+            })
+            .collect();
         for reservation in reservations(&self.directory)? {
             let attempt = reservation
                 .parent()
                 .unwrap_or(&self.directory)
                 .to_path_buf();
-            let active = self.active.contains_key(&attempt);
+            let active = self.active.contains_key(&attempt) || panicked.contains(&attempt);
             let receipt = attempt.join("work/dispatch.json");
             let record = if !active && exists(&receipt)? {
                 Some(read_json(&receipt)?)
@@ -1511,7 +1620,35 @@ impl<'e> Controller<'e> {
         if let Some(usage) = &self.gate.reading {
             self.invocation.insert("meters".into(), usage.clone());
         }
-        stop
+        stop.or_else(|| self.codex_sign_in_stop())
+    }
+
+    /// The reason the stored ChatGPT sign-in stops an Astra 6.3 launch. Every session copies that sign-in, and Codex
+    /// renews a copy in the last five minutes before it expires, which uses up the refresh token the stored sign-in
+    /// and the other copies share. A sign-in that outlasts the session keeps every copy from renewing.
+    fn codex_sign_in_stop(&self) -> Option<String> {
+        if self.grader.model != client::ASTRA_63 {
+            return None;
+        }
+        let expires = match self
+            .gate
+            .reading
+            .as_ref()
+            .and_then(|usage| optional(usage, CODEX_EXPIRY))
+        {
+            Some(Value::Float(expires)) => *expires,
+            _ => {
+                return Some("cannot read when the stored ChatGPT sign-in expires".into());
+            }
+        };
+        let needed = self.grader.timeout as f64 + subscription_meters::SIGN_IN_MARGIN_SECONDS;
+        (expires - self.effects.now() <= needed).then(|| {
+            format!(
+                "the stored ChatGPT sign-in expires within {:.0} minutes; renew it with `CODEX_HOME=\"$HOME/.codex\" codex login` while no \
+                 grading session runs",
+                needed / 60.0
+            )
+        })
     }
 
     /// Whether the last reading stops launches only because the stored Claude sign-in is about to expire.
@@ -1528,12 +1665,11 @@ impl<'e> Controller<'e> {
             && matches!(self.gate.verdict(&renewed, moment), Ok((None, _)))
     }
 
-    /// False when the plan's meters stop launches. With `signInWaitSeconds`, an expiring sign-in that is the only
-    /// stop holds launches without stopping the queue: once no session runs, the coordinator reads the meters every
-    /// five minutes until a person renews the sign-in or the wait runs out.
-    fn within_quota(&mut self) -> R<bool> {
+    /// With `signInWaitSeconds`, an expiring sign-in alone holds launches without stopping the queue.
+    /// Once no session runs, check every five minutes until someone renews it or the wait runs out.
+    fn within_quota(&mut self) -> R<Quota> {
         let Some(mut reason) = self.quota() else {
-            return Ok(true);
+            return Ok(Quota::Ready);
         };
         let deadline = self.effects.elapsed() + self.sign_in_wait.unwrap_or_default();
         let mut announced = false;
@@ -1543,7 +1679,7 @@ impl<'e> Controller<'e> {
                 break;
             }
             if !self.active.is_empty() || !self.unmapped.is_empty() {
-                return Ok(false);
+                return Ok(Quota::Blocked);
             }
             if !announced {
                 say(&format!(
@@ -1557,13 +1693,13 @@ impl<'e> Controller<'e> {
             }
             match self.quota() {
                 Some(stop) => reason = stop,
-                None if self.effects.elapsed() < deadline => return Ok(true),
+                None if self.effects.elapsed() < deadline => return Ok(Quota::Renewed),
                 None => break,
             }
         }
         say(&format!("Stopped at the plan's quota: {reason}"));
         self.block(QUOTA_STOPPED, reason, 4)?;
-        Ok(false)
+        Ok(Quota::Blocked)
     }
 
     fn reviews(&self, index: usize) -> &[Value] {
@@ -2139,8 +2275,8 @@ impl<'e> Controller<'e> {
         Ok(())
     }
 
-    /// Reserve and start the dispatch of a row whose latest attempt is prepared.
-    fn launch(&mut self, index: usize) -> R<Launched> {
+    /// Reserve the dispatch of a row whose latest attempt is prepared.
+    fn launch(&mut self, index: usize, events: &mpsc::Receiver<Event>) -> R<Launched> {
         let Quote {
             budget,
             settled,
@@ -2156,8 +2292,10 @@ impl<'e> Controller<'e> {
         if !self.fundable(budget, settled)? {
             return Ok(Launched::Left(None));
         }
-        if !self.within_quota()? {
-            return Ok(Launched::Waits);
+        match self.within_quota()? {
+            Quota::Ready => {}
+            Quota::Blocked => return Ok(Launched::Waits),
+            Quota::Renewed => return Ok(Launched::Recheck(None)),
         }
         let (run, target) = self.batch(index);
         self.check_inputs(index)?;
@@ -2209,6 +2347,14 @@ impl<'e> Controller<'e> {
         ]
         .into_iter()
         .collect();
+        // A worker may have finished during the meter or input checks. A successful
+        // preparation only readies another row, so it needn't cost another meter read.
+        for event in events.try_iter() {
+            if !matches!(event, Event::Prepared(_, Some(Ok(0)))) {
+                return Ok(Launched::Recheck(Some(event)));
+            }
+            self.finish(event)?;
+        }
         create_new(
             &attempt.join("reservation.json"),
             &dumps(&Value::Object(reservation)),
@@ -2330,6 +2476,27 @@ impl<'e> Controller<'e> {
                 continue;
             }
             let attempt = self.latest_attempt(index)?;
+            if self.row_text(index, "state") == DISPATCH_PANICKED {
+                let previous = attempt_number(Path::new(&self.row_text(index, "workspace")))
+                    .ok_or_else(|| {
+                        format!("{}: missing panicked attempt number", self.label(index))
+                    })?;
+                if attempt_number(&attempt).is_none_or(|latest| latest <= previous) {
+                    self.block(
+                        "failed",
+                        format!(
+                            "{}: dispatch panicked, investigate {}",
+                            self.label(index),
+                            shown(&attempt)
+                        ),
+                        1,
+                    )?;
+                    continue;
+                }
+                // An operator opened the next attempt. Account for the previous
+                // reservation normally before quoting a budget for its replacement.
+                self.set(index, "state", string("pending"));
+            }
             if !exists(&attempt.join("reservation.json"))? {
                 self.queue.push_back(index);
             } else if !self.limited(limit, 0) {
@@ -2359,7 +2526,9 @@ impl<'e> Controller<'e> {
             Ok(quote) => self.fundable(quote.budget, quote.settled),
             Err(error) => Err(error),
         };
-        if self.guarded("Queue budget", funded)? == Some(true) && self.within_quota()? {
+        if self.guarded("Queue budget", funded)? == Some(true)
+            && !matches!(self.within_quota()?, Quota::Blocked)
+        {
             let started = self.effects.elapsed();
             let outcome = self.preflight(workers);
             let seconds = self.effects.elapsed() - started;
@@ -2411,11 +2580,14 @@ impl<'e> Controller<'e> {
         Ok(jobs)
     }
 
-    /// The dispatches to start for prepared rows at the head of the queue. They start before finished sessions are
-    /// mapped, so a slot does not stand idle through a `grade map`. One worker maps each batch before the next
-    /// launch.
-    fn launches(&mut self, limit: Option<usize>, workers: usize) -> R<Vec<Job>> {
-        let mut jobs = Vec::new();
+    /// Return each reserved dispatch immediately so the coordinator starts it before
+    /// checking the next row, which may surface a worker failure.
+    fn next_dispatch(
+        &mut self,
+        limit: Option<usize>,
+        workers: usize,
+        events: &mpsc::Receiver<Event>,
+    ) -> R<Option<Job>> {
         while let Some(&index) = self.queue.front() {
             if self.stopped.is_some()
                 || self.limited(limit, self.unfinished())
@@ -2433,26 +2605,38 @@ impl<'e> Controller<'e> {
             if self.active.len() >= workers || workers == 1 && !self.unmapped.is_empty() {
                 break;
             }
-            let outcome = self.launch(index);
+            let outcome = self.launch(index, events);
             let label = self.label(index);
             match self.guarded(&label, outcome)? {
                 Some(Launched::Waits) => break,
+                Some(Launched::Recheck(first)) => self.finish_ready(first, events)?,
                 Some(Launched::Left(job)) => {
                     self.queue.pop_front();
                     self.prepared.remove(&index);
-                    jobs.extend(job);
+                    return Ok(job);
                 }
                 None => {
                     self.queue.pop_front();
                 }
             }
         }
-        Ok(jobs)
+        Ok(None)
+    }
+
+    fn panicked(&mut self, index: usize, step: &str) -> R<()> {
+        let reason = format!("{}: {step} panicked", self.label(index));
+        let _ = writeln!(std::io::stderr(), "regrading stopped: {reason}");
+        self.block("failed", reason, 2)
     }
 
     fn finish(&mut self, event: Event) -> R<()> {
         match event {
             Event::Prepared(index, code) => {
+                let Some(code) = code else {
+                    self.preparing.remove(&index);
+                    self.set(index, "state", string("prepare-failed"));
+                    return self.panicked(index, "prepare");
+                };
                 let outcome = self.prepared_with(index, code);
                 let label = self.label(index);
                 self.guarded(&label, outcome)?;
@@ -2460,6 +2644,10 @@ impl<'e> Controller<'e> {
             Event::Dispatched(attempt, code) => {
                 let Some(index) = self.active.remove(&attempt) else {
                     return Ok(());
+                };
+                let Some(code) = code else {
+                    self.set(index, "state", string(DISPATCH_PANICKED));
+                    return self.panicked(index, "dispatch");
                 };
                 let outcome = code
                     .map_err(|error| format!("dispatch did not run: {error}"))
@@ -2469,6 +2657,9 @@ impl<'e> Controller<'e> {
             }
             Event::Archived(index, attempt, evidence) => {
                 self.archiving -= 1;
+                let Some(evidence) = evidence else {
+                    return self.panicked(index, "archive");
+                };
                 let outcome = self.archived(index, &attempt, evidence);
                 let label = self.label(index);
                 self.guarded(&label, outcome)?;
@@ -2499,21 +2690,18 @@ impl<'e> Controller<'e> {
                     for (index, job) in self.prefetch(limit, workers)? {
                         let (sender, path) = (sender.clone(), self.client_path.clone());
                         scope.spawn(move || {
-                            let code = effects.step(&job.args, &job.log, &path);
+                            let code = background(|| effects.step(&job.args, &job.log, &path));
                             let _ = sender.send(Event::Prepared(index, code));
                         });
                     }
-                    let launched = self.launches(limit, workers)?;
-                    if launched.is_empty() {
+                    let Some(job) = self.next_dispatch(limit, workers, &events)? else {
                         break;
-                    }
-                    for job in launched {
-                        let (sender, path) = (sender.clone(), self.client_path.clone());
-                        scope.spawn(move || {
-                            let code = effects.step(&job.args, &job.log, &path);
-                            let _ = sender.send(Event::Dispatched(job.attempt, code));
-                        });
-                    }
+                    };
+                    let (sender, path) = (sender.clone(), self.client_path.clone());
+                    scope.spawn(move || {
+                        let code = background(|| effects.step(&job.args, &job.log, &path));
+                        let _ = sender.send(Event::Dispatched(job.attempt, code));
+                    });
                 }
                 while self.archiving < BACKGROUND_STEPS
                     && let Some((index, attempt)) = self.unarchived.pop_front()
@@ -2522,7 +2710,7 @@ impl<'e> Controller<'e> {
                     let sender = sender.clone();
                     let (root, archives) = (self.root.clone(), self.archives.clone());
                     scope.spawn(move || {
-                        let evidence = effects.archive(&root, &attempt, &archives);
+                        let evidence = background(|| effects.archive(&root, &attempt, &archives));
                         let _ = sender.send(Event::Archived(index, attempt, evidence));
                     });
                 }

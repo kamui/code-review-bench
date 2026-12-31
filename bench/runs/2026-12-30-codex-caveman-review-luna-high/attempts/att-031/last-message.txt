@@ -1,0 +1,1 @@
+xds/internal/xdsclient/transport/loadreport.go:L175: 🟡 risk: this formats the earlier successful `Recv` error, so invalid intervals are reported as "<nil>". Capture `CheckValid()`'s error and format it.

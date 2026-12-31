@@ -1,0 +1,2 @@
+src/error/__tests__/GraphQLError-test.js:L58: 🟡 risk: `new Error('original')` already has a stack in Node, so this test duplicates the stack-copy case and misses the fallback. Call `Object.defineProperty(original, 'stack', { value: undefined })` before constructing `GraphQLError`.
+src/jsutils/__tests__/inspect-test.js:L31: 🔵 nit: `$FlowFixMe` skips type checking for the whole assertion. Replace the `String.raw` template with `JSON.stringify('"')` and remove the suppression.

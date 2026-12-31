@@ -1,0 +1,2 @@
+FAQ.md:L128: A fresh zsh needs `compinit` to discover `_rg` on `fpath` and define `compdef`. Sourcing before initialization falls through to `_rg "$@"` and triggers the original `_arguments` error. Show `autoload -Uz compinit` and `compinit` after the `fpath` assignment and before dynamic sourcing.
+FAQ.md:L135: Pasting this into `.zshrc` makes zsh try to run `$` as a command. Remove the leading `$ ` from the `source` line.
