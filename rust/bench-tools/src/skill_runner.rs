@@ -119,6 +119,7 @@ const PEER_PROGRAMS: [&str; 4] = [
     "cross-model-adversarial-review.sh",
     "peer-job-runner.py",
 ];
+const SEARCH_PROGRAMS: [&str; 4] = ["grep", "egrep", "fgrep", "rg"];
 // CE reads `cross_model_review_mode` from this file at the repository root before its own `config.yaml`.
 const CE_LOCAL_CONFIG: &str = ".compound-engineering/config.local.yaml";
 const COMMAND_PREFIXES: [&str; 11] = [
@@ -2159,6 +2160,16 @@ mod codex {
 
 mod claude {
     use super::*;
+    use std::sync::LazyLock;
+
+    static ASSIGNMENT: LazyLock<regex::Regex> =
+        LazyLock::new(|| regex::Regex::new(r"^[A-Za-z_]\w*=").expect("pattern"));
+    static SEPARATOR: LazyLock<regex::Regex> =
+        LazyLock::new(|| regex::Regex::new(r"\n|;|&&|\|\||\||&|\$\(|`").expect("pattern"));
+    // Where a script handed to another program starts: `bash -lc '...'`, `flock lock -c "..."`, `eval '...'`.
+    static SCRIPT_START: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r#"\s-\w*c\s+\$?['"]|\beval\s+(?:\$?['"])?"#).expect("pattern")
+    });
 
     fn strip_heredocs(command: &str) -> String {
         let opener = fancy_regex::Regex::new(r#"<<-?\s*(['"]?)([A-Za-z_]\w*)\1"#)
@@ -2180,176 +2191,125 @@ mod claude {
         kept.join("\n")
     }
 
-    /// The commands `command` runs, split where the shell splits it. A separator inside quotes is data, as in
-    /// `grep -E 'agents|claude'`, but `$(...)` and backticks run inside double quotes too. A command substitution
-    /// is a segment of its own. `None` when the quoting does not balance.
-    fn quoted_segments(command: &str) -> Option<Vec<String>> {
-        #[derive(PartialEq)]
-        enum Within {
-            Single,
-            Escaped,
-            Double,
-            Substitution(usize),
-            Backticks,
-        }
-        let mut done = Vec::new();
-        let mut current = String::new();
-        let mut outer: Vec<String> = Vec::new();
-        let mut within: Vec<Within> = Vec::new();
-        let mut chars = command.chars().peekable();
-        while let Some(c) = chars.next() {
-            match within.last_mut() {
-                Some(Within::Single) => {
-                    current.push(c);
-                    if c == '\'' {
-                        within.pop();
-                    }
-                    continue;
-                }
-                Some(Within::Escaped) => {
-                    // `$'...'`, whose escapes shlex does not read: keep its place, not its text.
-                    if c == '\\' {
-                        chars.next();
-                    } else if c == '\'' {
-                        current.push('\'');
-                        within.pop();
-                    }
-                    continue;
-                }
-                Some(Within::Backticks) if c == '`' => {
-                    within.pop();
-                    done.push(std::mem::replace(&mut current, outer.pop()?));
-                    continue;
-                }
-                Some(Within::Substitution(depth)) if c == ')' => {
-                    if *depth > 0 {
-                        *depth -= 1;
-                        current.push(c);
-                    } else {
-                        within.pop();
-                        done.push(std::mem::replace(&mut current, outer.pop()?));
-                    }
-                    continue;
-                }
-                Some(Within::Substitution(depth)) if c == '(' => *depth += 1,
-                _ => {}
-            }
-            let double = within.last() == Some(&Within::Double);
-            match c {
-                '\\' => {
-                    current.push(c);
-                    current.extend(chars.next());
-                }
-                '$' if chars.peek() == Some(&'(') => {
-                    chars.next();
-                    outer.push(std::mem::take(&mut current));
-                    within.push(Within::Substitution(0));
-                }
-                '`' => {
-                    outer.push(std::mem::take(&mut current));
-                    within.push(Within::Backticks);
-                }
-                '"' => {
-                    current.push(c);
-                    if double {
-                        within.pop();
-                    } else {
-                        within.push(Within::Double);
-                    }
-                }
-                _ if double => current.push(c),
-                '$' if chars.peek() == Some(&'\'') => {
-                    chars.next();
-                    current.push('\'');
-                    within.push(Within::Escaped);
-                }
-                '\'' => {
-                    current.push(c);
-                    within.push(Within::Single);
-                }
-                '#' if current.chars().last().is_none_or(char::is_whitespace) => {
-                    while chars.peek().is_some_and(|next| *next != '\n') {
-                        chars.next();
-                    }
-                }
-                '\n' | ';' | '&' | '|' => done.push(std::mem::take(&mut current)),
-                _ => current.push(c),
-            }
-        }
-        done.push(current);
-        within.is_empty().then_some(done)
-    }
-
-    /// The scripts a segment hands to a shell, as `bash -c '...'` and `eval '...'` do.
-    fn shell_scripts(words: &[String]) -> Vec<String> {
-        let mut scripts = Vec::new();
-        for (index, word) in words.iter().enumerate() {
-            let rest = &words[index + 1..];
-            match word.rsplit('/').next().unwrap_or(word) {
-                "bash" | "sh" | "zsh" | "dash" => {
-                    let flags = rest.iter().take_while(|word| word.starts_with('-')).count();
-                    if rest[..flags]
-                        .iter()
-                        .any(|flag| !flag.starts_with("--") && flag.contains('c'))
-                    {
-                        scripts.extend(rest.get(flags).cloned());
-                    }
-                }
-                "eval" if index == 0 => scripts.push(rest.join(" ")),
-                _ => {}
-            }
-        }
-        scripts
-    }
-
-    /// The command segments that execute the skill's cross-model peer.
-    pub(super) fn peer_invocations(command: &str) -> Vec<String> {
-        let assignment = regex::Regex::new(r"^[A-Za-z_]\w*=")
-            .unwrap_or_else(|_| unreachable!("the assignment pattern is valid"));
-        let stripped = strip_heredocs(command);
-        let segments = quoted_segments(&stripped).unwrap_or_else(|| {
-            regex::Regex::new(r"\n|;|&&|\|\||\||&|\$\(|`")
-                .unwrap_or_else(|_| unreachable!("the separator pattern is valid"))
-                .split(&stripped)
+    fn words(segment: &str) -> Vec<String> {
+        crate::shlex::split_commented(segment).unwrap_or_else(|_| {
+            segment
+                .split_whitespace()
                 .map(ToString::to_string)
                 .collect()
-        });
-        let mut found = Vec::new();
-        for segment in &segments {
-            let mut words = crate::shlex::split_commented(segment).unwrap_or_else(|_| {
-                segment
-                    .split_whitespace()
-                    .map(ToString::to_string)
-                    .collect()
-            });
-            for script in shell_scripts(&words) {
-                found.extend(peer_invocations(&script));
-            }
-            while words.first().is_some_and(|word| {
-                assignment.is_match(word)
-                    || COMMAND_PREFIXES.contains(&word.as_str())
-                    || word.starts_with('-')
-                    || word == "("
-                    || word == "{"
-            }) {
-                words.remove(0);
-            }
-            if words.first().is_some_and(|word| word == "timeout") {
-                words = words
-                    .into_iter()
-                    .skip(1)
-                    .filter(|word| !word.starts_with('-'))
-                    .skip(1)
-                    .collect();
-            }
-            if let Some(program) = words.first() {
-                let name = program.rsplit('/').next().unwrap_or(program);
-                if PEER_PROGRAMS.contains(&name) {
-                    found.push(pytext::strip(segment).to_string());
+        })
+    }
+
+    /// The program `segment` runs and its arguments, past assignments and wrappers such as `env` and `timeout 60`.
+    fn invocation(segment: &str) -> Vec<String> {
+        let mut words = words(segment);
+        while words.first().is_some_and(|word| {
+            ASSIGNMENT.is_match(word)
+                || COMMAND_PREFIXES.contains(&word.as_str())
+                || word.starts_with('-')
+                || word == "("
+                || word == "{"
+        }) {
+            words.remove(0);
+        }
+        if words.first().is_some_and(|word| word == "timeout") {
+            words = words
+                .into_iter()
+                .skip(1)
+                .filter(|word| !word.starts_with('-'))
+                .skip(1)
+                .collect();
+        }
+        words
+    }
+
+    fn base_name(program: &str) -> &str {
+        program.rsplit('/').next().unwrap_or(program)
+    }
+
+    /// Whether the quoted arguments that follow `segment` are search patterns, which nothing runs.
+    fn searches(segment: &str) -> bool {
+        let invocation = invocation(segment);
+        let mut words = invocation.iter().map(|word| base_name(word));
+        match words.next() {
+            Some("git") => words.next() == Some("grep"),
+            Some("xargs") => words
+                .find(|word| !word.starts_with('-') && word.parse::<u32>().is_err())
+                .is_some_and(|word| SEARCH_PROGRAMS.contains(&word)),
+            program => program.is_some_and(|program| SEARCH_PROGRAMS.contains(&program)),
+        }
+    }
+
+    /// `command` without the quoted and escaped text in its searches, so `grep -E 'agents|claude'` does not read as
+    /// a call to `claude`. All other text stays, because any other program may run its quoted text. After a
+    /// double-quoted substitution the quotes may nest, so the rest of the command stays too.
+    fn strip_search_patterns(command: &str) -> String {
+        let mut kept = String::new();
+        // The text since the last separator outside quotes.
+        let mut segment = String::new();
+        let mut chars = command.chars().peekable();
+        while let Some(c) = chars.next() {
+            let mut piece = String::from(c);
+            match c {
+                '\\' => {
+                    piece.extend(chars.next());
+                    if searches(&segment) {
+                        piece.clear();
+                    }
                 }
+                '#' if segment.chars().last().is_none_or(char::is_whitespace) => {
+                    while let Some(next) = chars.next_if(|next| *next != '\n') {
+                        piece.push(next);
+                    }
+                }
+                '\'' | '"' => {
+                    let escapes = c == '"' || segment.ends_with('$');
+                    let mut closed = false;
+                    while let Some(next) = chars.next() {
+                        piece.push(next);
+                        if next == c {
+                            closed = true;
+                            break;
+                        }
+                        if escapes && next == '\\' {
+                            piece.extend(chars.next());
+                        }
+                    }
+                    if !closed || (c == '"' && (piece.contains("$(") || piece.contains('`'))) {
+                        kept.push_str(&piece);
+                        kept.extend(chars);
+                        return kept;
+                    }
+                    if searches(&segment) {
+                        piece = "''".to_string();
+                    }
+                }
+                _ => {}
+            }
+            kept.push_str(&piece);
+            if matches!(c, '\n' | ';' | '&' | '|' | '(' | ')' | '`') {
+                segment.clear();
+            } else {
+                segment.push_str(&piece);
             }
         }
-        found
+        kept
+    }
+
+    /// The command segments that execute the skill's cross-model peer. Separators split quoted text too, so a script
+    /// in any program's quotes is checked. A script is also checked from its start, as in `bash -c '...'`.
+    pub(super) fn peer_invocations(command: &str) -> Vec<String> {
+        let stripped = strip_search_patterns(&strip_heredocs(command));
+        SEPARATOR
+            .split(&stripped)
+            .flat_map(|segment| std::iter::once(segment).chain(SCRIPT_START.split(segment).skip(1)))
+            .filter(|segment| {
+                invocation(segment)
+                    .first()
+                    .is_some_and(|program| PEER_PROGRAMS.contains(&base_name(program)))
+            })
+            .map(|segment| pytext::strip(segment).to_string())
+            .collect()
     }
 
     fn jsonl(path: &Path) -> R<Vec<Value>> {
@@ -3315,6 +3275,32 @@ mod claude {
                 "ls # don't\nclaude -p hi",
                 "echo \\'; claude -p hi",
                 "echo it's | claude -p hi",
+                "cd /x && \\\nclaude -p hi",
+                "timeout 60 \\\nclaude -p hi",
+                "bash -euo pipefail -c 'cd /x && claude -p hi'",
+                "bash -euo pipefail -c 'claude -p hi'",
+                r#"bash -c "out=\$(claude -p hi); echo \$out""#,
+                r#"bash -c "grep -c x \`claude -p hi\`""#,
+                "bash -c $'cd /x && claude -p hi'",
+                "bash -c $'claude -p hi'",
+                "script -qc 'cd /x && claude -p hi' /dev/null",
+                "script -qc 'claude -p hi' /dev/null",
+                "su -c 'claude -p hi' user",
+                "flock /tmp/lock -c 'claude -p hi'",
+                "HOME=/x eval 'cd /x; claude -p hi'",
+                "HOME=/x eval 'claude -p hi'",
+                "eval codex exec -",
+                // A search beside the call must not hide it.
+                "grep -q 'a|b' x && claude -p 'hi'",
+                "n=$(grep -c 'a|b' x) bash -c 'cd /x; claude -p hi'",
+                "grep a x # don't\ncd /x && claude -p 'hi'",
+                r"grep $'it\'s' x; claude -p 'hi'",
+                r"grep it\'s x; claude -p 'hi'",
+                r#"grep "$(cd /x; claude -p hi)" x"#,
+                r#"grep "$(echo '"'; claude -p '"')" x"#,
+                "grep 'a' x 'b | claude -p hi",
+                "find . -exec grep -q a {} + -exec sh -c 'cd /x; claude -p hi' +",
+                "xargs sh -c 'grep a x; claude -p hi'",
             ] {
                 assert!(!peer_invocations(command).is_empty(), "{command}");
             }
@@ -3341,7 +3327,11 @@ mod claude {
                 r"grep -E $'it\'s|claude|x' notes",
                 "echo $(date) claude",
                 "grep -n 'a;claude&codex' \"$(git rev-parse --show-toplevel)/x\"",
-                "bash -c \"grep -E 'agents|claude' x\"",
+                "git grep -nE 'agents|claude|codex' -- docs",
+                "git ls-files | xargs -0 -n 1 grep -lE 'agents|claude|codex'",
+                "git ls-files | \\\n/usr/bin/grep -iE \\\n'agents|claude|codex'",
+                "rg -n '`claude`|$(codex)' docs",
+                "bash -c 'cd repo && ls docs/claude'",
             ] {
                 assert_eq!(peer_invocations(search), [] as [String; 0], "{search}");
             }
