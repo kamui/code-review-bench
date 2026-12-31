@@ -525,11 +525,11 @@ struct Workspace {
     closed: bool,
 }
 
-/// The forms a log may hold of the sign-in home and of this account's own: as given, and with its links resolved.
-fn home_paths(sign_in: &Path) -> Vec<String> {
-    let mut homes: Vec<String> = [sign_in.to_path_buf(), grading_tools::account_home()]
+/// The forms a log may hold of each home: as given, and with its links resolved. The root is no home.
+fn home_paths(homes: [&Path; 2]) -> Vec<String> {
+    let mut homes: Vec<String> = homes
         .into_iter()
-        .flat_map(|home| [home.canonicalize().ok(), Some(home)])
+        .flat_map(|home| [home.canonicalize().ok(), Some(home.to_path_buf())])
         .flatten()
         .map(|home| home.to_string_lossy().into_owned())
         .filter(|home| home.len() > 1)
@@ -557,12 +557,24 @@ impl Workspace {
             .redaction_values
             .clone()
             .unwrap_or_else(|| executor.home.join(crate::redaction::DEFAULT_VALUES));
-        if !values.is_file() {
-            return Err("the redaction values file is missing");
-        }
-        let rules = Rules::from_path(&values).map_err(
+        let values = fs::read(&values)
+            .map_err(|_| "the redaction values file is missing or cannot be read")?;
+        let rules = Rules::from_values(&values).map_err(
             |_| "the redaction values file cannot be used; `bench-tools redaction check` says why",
         )?;
+        // A log can hold an escaped value at any depth, as `\u00f6` in JSON within JSON, where no rule would find it.
+        if values.iter().any(|byte| !byte.is_ascii() || *byte == b'\\') {
+            return Err(
+                "the redaction values file holds a backslash or a character outside ASCII, which redaction can miss in a log",
+            );
+        }
+        let homes = home_paths([&executor.home, &grading_tools::account_home()]);
+        let plain = |byte: u8| byte.is_ascii_alphanumeric() || b"/._-".contains(&byte);
+        if !homes.iter().all(|home| home.bytes().all(plain)) {
+            return Err(
+                "a home path holds a character other than ASCII letters, digits, `/`, `.`, `_` and `-`, which redaction can miss in a log",
+            );
+        }
         let host = nix::unistd::gethostname().map_err(|_| "this machine's name cannot be read")?;
         if !would_change(host.as_encoded_bytes(), &rules) {
             return Err(
@@ -572,7 +584,7 @@ impl Workspace {
         Ok(Self {
             root,
             rules,
-            homes: home_paths(&executor.home),
+            homes,
             closed: false,
         })
     }
@@ -585,17 +597,6 @@ impl Workspace {
             .fold(text.to_string(), |text, home| text.replace(home, "~"));
         let redacted = redact(text.as_bytes(), &self.rules);
         String::from_utf8_lossy(redacted.bytes(text.as_bytes())).into_owned()
-    }
-
-    /// `value` as one clean line. Its characters stay unescaped, or a private value outside ASCII would not match.
-    fn line(&self, value: &Value) -> String {
-        self.clean(&pyjson::dumps(
-            value,
-            &Dumps {
-                ensure_ascii: false,
-                ..Dumps::default()
-            },
-        ))
     }
 
     /// Redact the session's logs where they are, then move them to `transcripts`. Returns the logs that could not
@@ -1894,7 +1895,7 @@ pub fn run(request: &Request) -> u8 {
     })();
     let (input, held) = match ready {
         Ok(ready) => ready,
-        Err(problem) => return report(&refused(&problem), |value| workspace.line(value)),
+        Err(problem) => return report(&refused(&problem), |value| workspace.clean(&json(value))),
     };
     let mut outcome = executor
         .stage_client(&held, &workspace.root)
@@ -1910,7 +1911,7 @@ pub fn run(request: &Request) -> u8 {
     {
         log.insert("cleanup".into(), strings(left.iter().map(String::as_str)));
     }
-    let code = report(&outcome, |value| workspace.line(value));
+    let code = report(&outcome, |value| workspace.clean(&json(value)));
     drop(held);
     code
 }
@@ -2001,23 +2002,23 @@ mod tests {
     }
 
     #[test]
-    fn a_log_line_holds_no_form_of_a_home_path() {
+    fn a_log_holds_no_form_of_a_home_path() {
         let root = std::env::temp_dir().join(crate::evidence::random_name("home-paths-"));
-        let (real, link) = (root.join("kontö"), root.join("link"));
+        let (real, link) = (root.join("real"), root.join("link"));
         fs::create_dir_all(&real).unwrap();
         std::os::unix::fs::symlink(&real, &link).unwrap();
         let workspace = Workspace {
             root: root.clone(),
             rules: Rules::fields(),
-            homes: home_paths(&link),
+            homes: home_paths([&link, Path::new("/")]),
             closed: true,
         };
         let real = real.canonicalize().unwrap();
-        let account = grading_tools::account_home();
-        for home in [&real, &link, &account] {
-            let line = workspace.line(&text(&home.join("file").to_string_lossy()));
-            assert_eq!(line, r#""~/file""#);
+        for home in [&real, &link] {
+            let file = home.join("file");
+            assert_eq!(workspace.clean(&file.to_string_lossy()), "~/file");
         }
+        assert_eq!(workspace.clean("/file"), "/file");
         fs::remove_dir_all(root).unwrap();
     }
 

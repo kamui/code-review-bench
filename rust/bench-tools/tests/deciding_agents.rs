@@ -805,6 +805,19 @@ impl Fixture {
         }
     }
 
+    /// Run a label that must be refused for `problem` before its client starts, and return what it saved.
+    fn refused(&self, name: &str, problem: &str) -> String {
+        self.run(&label(name, "claude"), "serious").unwrap_err();
+        let path = format!(".local/{name}/sessions/label-GT-1/recommender");
+        let log = read(format!("{path}/stderr.log"));
+        assert!(log.contains("refused before spending"), "{log}");
+        assert!(log.contains(problem), "{log}");
+        let saved = log + &read(format!("{path}/response.json"));
+        self.clean(&saved);
+        assert!(!self.client("claude.argv").exists());
+        saved
+    }
+
     /// Run a case whose research session must fail for `problem`, and return its receipt.
     fn failing(&self, case: &Case, problem: &str) -> Value {
         let error = self.run(case, "first-correct").unwrap_err();
@@ -1093,31 +1106,49 @@ fn a_session_needs_redaction_values_that_cover_this_machine() {
     let values = fixture
         .root
         .join("account/.config/code-review-bench/redaction.json");
-    let refused = |name: &str, problem: &str| {
-        fixture.run(&label(name, "claude"), "serious").unwrap_err();
-        let path = format!(".local/{name}/sessions/label-GT-1/recommender");
-        let log = read(format!("{path}/stderr.log"));
-        assert!(log.contains("refused before spending"), "{log}");
-        assert!(log.contains(problem), "{log}");
-        fixture.clean(&log);
-        fixture.clean(&read(format!("{path}/response.json")));
-        assert!(!fixture.client("claude.argv").exists());
-    };
-    refused("no-values", "the redaction values file is missing");
+    fixture.refused("no-values", "the redaction values file is missing");
     save(
         &values,
         &format!(r#"{{"schema_version":1,"hosts":{{"{HOST}":"machine-stand-in-01"}}}}"#),
     );
-    refused("no-host", "no stand-in for this machine's name");
+    fixture.refused("no-host", "no stand-in for this machine's name");
     let host = format!(r#""{HOST}":"machine-stand-in-01""#);
     save(
         &values,
         &format!(r#"{{"schema_version":1,"hosts":{{{host},{host}}}}}"#),
     );
-    refused("repeated-host", "the redaction values file cannot be used");
+    fixture.refused("repeated-host", "the redaction values file cannot be used");
     save(&values, &read(fixture.root.join("values.json")));
     fixture.run(&label("covered", "claude"), "serious").unwrap();
     fixture.session("covered", "recommender");
+}
+
+/// A log can escape such a value, as JSON does, and redaction would then leave it there.
+#[test]
+fn a_private_value_that_a_log_can_escape_is_refused() {
+    if !alone("a_private_value_that_a_log_can_escape_is_refused") {
+        return;
+    }
+    let fixture = Fixture::new();
+    let values = fixture.root.join("values.json");
+    let good = read(&values);
+    for (name, private) in [("raw", "kontö-host"), ("escaped", "kont\\u00f6-host")] {
+        let host = format!(r#""hosts":{{"{private}":"{}","#, "#".repeat(11));
+        save(&values, &good.replacen(r#""hosts":{"#, &host, 1));
+        let saved = fixture.refused(name, "the redaction values file holds");
+        assert!(!saved.contains("kont"), "{saved}");
+    }
+    save(&values, &good);
+    let account = fixture.root.join("account");
+    let names = ["kontö", "kon\"to", "kon\\to", "kon to"];
+    for (index, name) in names.into_iter().enumerate() {
+        let real = fixture.root.join(name);
+        fs::rename(account.canonicalize().unwrap(), &real).unwrap();
+        let _ = fs::remove_file(&account);
+        std::os::unix::fs::symlink(&real, &account).unwrap();
+        let saved = fixture.refused(&format!("home-{index}"), "a home path holds");
+        assert!(!saved.contains("kon"), "{saved}");
+    }
 }
 
 /// Sessions that ran and may not count: each leaves an upper charge and no credential.
