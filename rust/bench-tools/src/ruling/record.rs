@@ -1305,20 +1305,23 @@ fn sheet(repo: &Repo, record: &Value) -> Py<Option<Vec<(String, String, String)>
     Ok(Some(sheet_entries(&text)))
 }
 
-/// Each ruling on a sheet of earlier rulings, by name, with its decision and outcome as the sheet states them.
+/// Each ruling on a sheet of earlier rulings, by name, with its decision and outcome as the sheet states them. An
+/// owner's ground can quote those lines, so an entry needs the title and blank line `ruling precedents` writes above.
 pub fn sheet_entries(text: &str) -> Vec<(String, String, String)> {
     let lines = pytext::splitlines(text);
     let mut entries = Vec::new();
-    for (at, line) in lines.iter().enumerate() {
-        let Some((name, group)) = line
+    for entry in lines.windows(4) {
+        if !entry[0].starts_with("## ") || !entry[1].is_empty() {
+            continue;
+        }
+        let Some((name, group)) = entry[2]
             .strip_prefix("Ruling: ")
             .and_then(|rest| rest.split_once(". Decision: "))
         else {
             continue;
         };
-        let outcome = lines
-            .get(at + 1)
-            .and_then(|next| next.strip_prefix("Outcome: "))
+        let outcome = entry[3]
+            .strip_prefix("Outcome: ")
             .map(|outcome| outcome.strip_suffix('.').unwrap_or(outcome));
         if let Some(outcome) = outcome {
             entries.push((

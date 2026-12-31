@@ -2107,7 +2107,7 @@ mod tests {
                          ## Two\n\nRuling: regrade-v3-8. Decision: C1na.\nOutcome: serious.\n\n\
                          ## Three\n\nRuling: regrade-v3-8. Decision: comment D.\nOutcome: serious.\n\n\
                          ## Four\n\nRuling: regrade-6. Decision: M1.\nOutcome: serious.\n\n\
-                         The comment repeats this line:\nRuling: regrade-6. Decision: M2.\n";
+                         Unlike this one:\n\nRuling: regrade-6. Decision: M2.\nOutcome: serious.\n";
 
     /// The `nearest` that is saved for an answer citing `cited`.
     fn saved(cited: &[&str]) -> S<Value> {

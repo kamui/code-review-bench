@@ -145,7 +145,7 @@ echo '{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"inspect","
 "#;
 
 const STEPS: &str = r#"case "$1 $2" in
-"ruling precedents") printf 'Ruling: R1. Decision: x.\nOutcome: serious.\n' > "$8";;
+"ruling precedents") printf '## One\n\nRuling: R1. Decision: x.\nOutcome: serious.\n' > "$8";;
 "ruling dossier") exec @TOOLS@ "$@";;
 "ruling route") if test -f settle; then cat settle; else exec @TOOLS@ "$@"; fi;;
 "ruling summary") echo summary;;
