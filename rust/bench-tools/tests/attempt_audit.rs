@@ -2093,7 +2093,7 @@ fn codex_stored_report_text_requires_a_verified_empty_shell_group() {
     let result = report(&done);
     assert_eq!(code(&done), 0, "{result:?}");
     assert_eq!(mentions(&result), [mention(&["go"], stored)]);
-    assert!(list(&result, "diff_commands").is_empty());
+    assert_eq!(list(&result, "diff_commands"), Vec::<String>::new());
     assert!(network(
         &a.run_audit("codex-skill", records.clone(), None).1
     ));
