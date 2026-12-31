@@ -1534,11 +1534,12 @@ fn buffered_failures_stop_a_prepared_replacement_before_reservation() {
         };
         prepare(&mut controller);
         let (sender, events) = mpsc::channel();
-        let jobs = controller.launches(None, 2, &events).unwrap();
-        assert_eq!(jobs.len(), 2);
+        let first = controller.next_dispatch(None, 2, &events).unwrap().unwrap();
+        assert!(!bench.attempt("t2", 1).join("reservation.json").exists());
+        let second = controller.next_dispatch(None, 2, &events).unwrap().unwrap();
         prepare(&mut controller);
         assert!(controller.prepared.contains(&2));
-        for job in jobs {
+        for job in [first, second] {
             let code = bench
                 .fake
                 .step(&job.args, &job.log, &controller.client_path);
@@ -1549,7 +1550,12 @@ fn buffered_failures_stop_a_prepared_replacement_before_reservation() {
         let first = events.recv().unwrap();
         controller.finish_ready(Some(first), &events).unwrap();
         assert!(controller.stopped.is_some());
-        assert!(controller.launches(None, 2, &events).unwrap().is_empty());
+        assert!(
+            controller
+                .next_dispatch(None, 2, &events)
+                .unwrap()
+                .is_none()
+        );
         assert!(!bench.attempt("t3", 1).join("reservation.json").exists());
         assert!(controller.map_next().unwrap());
         assert!(!controller.map_next().unwrap());
@@ -2728,7 +2734,12 @@ fn check_panic_before_reservation(inject: impl FnOnce(&mut Script, mpsc::Sender<
         .step(&job.args, &job.log, &controller.client_path);
     controller.prepared_with(*index, code).unwrap();
     inject(&mut bench.script(), sender, bench.fake.now());
-    assert!(controller.launches(None, 2, &events).unwrap().is_empty());
+    assert!(
+        controller
+            .next_dispatch(None, 2, &events)
+            .unwrap()
+            .is_none()
+    );
     assert!(bench.script().panic_during_wait.is_none());
     assert!(bench.script().panic_during_read.is_none());
     assert!(reason(&bench).contains(&format!("{RUN}/t2: prepare panicked")));

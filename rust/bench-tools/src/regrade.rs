@@ -2275,7 +2275,7 @@ impl<'e> Controller<'e> {
         Ok(())
     }
 
-    /// Reserve and start the dispatch of a row whose latest attempt is prepared.
+    /// Reserve the dispatch of a row whose latest attempt is prepared.
     fn launch(&mut self, index: usize, events: &mpsc::Receiver<Event>) -> R<Launched> {
         let Quote {
             budget,
@@ -2580,16 +2580,14 @@ impl<'e> Controller<'e> {
         Ok(jobs)
     }
 
-    /// The dispatches to start for prepared rows at the head of the queue. They start before finished sessions are
-    /// mapped, so a slot does not stand idle through a `grade map`. One worker maps each batch before the next
-    /// launch.
-    fn launches(
+    /// Return each reserved dispatch immediately so the coordinator starts it before
+    /// checking the next row, which may surface a worker failure.
+    fn next_dispatch(
         &mut self,
         limit: Option<usize>,
         workers: usize,
         events: &mpsc::Receiver<Event>,
-    ) -> R<Vec<Job>> {
-        let mut jobs = Vec::new();
+    ) -> R<Option<Job>> {
         while let Some(&index) = self.queue.front() {
             if self.stopped.is_some()
                 || self.limited(limit, self.unfinished())
@@ -2615,18 +2613,14 @@ impl<'e> Controller<'e> {
                 Some(Launched::Left(job)) => {
                     self.queue.pop_front();
                     self.prepared.remove(&index);
-                    jobs.extend(job);
-                    // Start this session before the reading that precedes the next one.
-                    if self.grader.model == client::ASTRA_63 {
-                        break;
-                    }
+                    return Ok(job);
                 }
                 None => {
                     self.queue.pop_front();
                 }
             }
         }
-        Ok(jobs)
+        Ok(None)
     }
 
     fn panicked(&mut self, index: usize, step: &str) -> R<()> {
@@ -2700,17 +2694,14 @@ impl<'e> Controller<'e> {
                             let _ = sender.send(Event::Prepared(index, code));
                         });
                     }
-                    let launched = self.launches(limit, workers, &events)?;
-                    if launched.is_empty() {
+                    let Some(job) = self.next_dispatch(limit, workers, &events)? else {
                         break;
-                    }
-                    for job in launched {
-                        let (sender, path) = (sender.clone(), self.client_path.clone());
-                        scope.spawn(move || {
-                            let code = background(|| effects.step(&job.args, &job.log, &path));
-                            let _ = sender.send(Event::Dispatched(job.attempt, code));
-                        });
-                    }
+                    };
+                    let (sender, path) = (sender.clone(), self.client_path.clone());
+                    scope.spawn(move || {
+                        let code = background(|| effects.step(&job.args, &job.log, &path));
+                        let _ = sender.send(Event::Dispatched(job.attempt, code));
+                    });
                 }
                 while self.archiving < BACKGROUND_STEPS
                     && let Some((index, attempt)) = self.unarchived.pop_front()
