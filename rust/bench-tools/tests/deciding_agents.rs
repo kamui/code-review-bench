@@ -1125,8 +1125,8 @@ fn a_session_needs_redaction_values_that_cover_this_machine() {
 
 /// A log can escape such a value, as JSON does, and redaction would then leave it there.
 #[test]
-fn a_private_value_that_a_log_can_escape_is_refused() {
-    if !alone("a_private_value_that_a_log_can_escape_is_refused") {
+fn a_name_that_a_log_can_escape_is_refused() {
+    if !alone("a_name_that_a_log_can_escape_is_refused") {
         return;
     }
     let fixture = Fixture::new();
