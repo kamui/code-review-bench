@@ -327,6 +327,24 @@ fn nearest_rulings_show_how_the_pinned_sheet_says_each_was_decided() {
 }
 
 #[test]
+fn a_record_that_cites_one_decision_of_a_ruling_is_refused() {
+    let root = root();
+    assert!(root.check().status.success());
+    root.edit(|object| {
+        for answer in answers(object) {
+            answer.insert("nearest".into(), json(r#"["prior-1.C1"]"#));
+        }
+    });
+    let check = root.check();
+    assert!(!check.status.success());
+    let said = String::from_utf8(check.stdout).unwrap();
+    assert!(
+        said.contains("prior-1.C1 is not a ruling in the index"),
+        "{said}"
+    );
+}
+
+#[test]
 fn the_top_block_aligns_the_picks_and_names_who_differs_on_each_part() {
     let root = root();
     root.edit(|object| {

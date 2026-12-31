@@ -1414,6 +1414,12 @@ fn an_answer_the_round_could_not_file_is_refused() {
             r#"["R2"]"#,
             "R2 is not a ruling",
         ),
+        (
+            "unknown-decision",
+            r#"["R1"]"#,
+            r#"["R1.y"]"#,
+            "R1.y is not a ruling",
+        ),
         ("unseen-ruling", r#"["R1"]"#, r#"["R3"]"#, "was not shown"),
         (
             "clause-as-ruling",
@@ -1471,6 +1477,11 @@ fn an_answer_the_round_could_not_file_is_refused() {
     fixture.run(&label("stray", "claude"), "").unwrap();
     let (receipt, _) = fixture.session("stray", "recommender");
     assert!(matches!(get(&receipt, "result.same_fault_as"), Value::Null));
+
+    fixture.reply("answer", &good.replace(r#"["R1"]"#, r#"["R1.x","R1"]"#));
+    fixture.run(&label("one-decision", "claude"), "").unwrap();
+    let (receipt, _) = fixture.session("one-decision", "recommender");
+    assert_eq!(show(get(&receipt, "result.nearest")), r#"["R1"]"#);
 }
 
 #[test]
