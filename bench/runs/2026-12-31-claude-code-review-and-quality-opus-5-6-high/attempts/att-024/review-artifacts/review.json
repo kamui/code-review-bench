@@ -1,0 +1,46 @@
+{
+  "status": "complete",
+  "verdict": "Request changes",
+  "findings": [
+    {
+      "title": "`src/utils/body.ts:126-131`: **Regression: `c.req.parseBody()` returns corrupted data or throws if `c.req.formData()` ran first.**\n\n`parseFormData` now always goes through `request.arrayBuffer()`. If only `bodyCache.formData` is populated, `#cachedBody` (`src/request.ts:228-235`) rebuilds the bytes with `new Response(formData).arrayBuffer()`. That produces a multipart body with a new boundary. Line 127 then parses those bytes using the request's original `Content-Type`, which no longer describes them.\n\nI ran the same probe on both refs, calling `await c.req.formData()` and then `await c.req.parseBody()`:\n\n| Request body | Base `97287029` | Head `5226d416` |\n|---|---|---|\n| urlencoded `a=1&b=x+y` | `{\"a\":\"1\",\"b\":\"x y\"}` | `{\"------formdata-undici-…\\r\\nContent-Disposition: form-data; name\":\"\\\"a\\\"\\r\\n\\r\\n1…\"}` with no error |\n| multipart | `{\"a\":\"1\",\"f\":File}` | `TypeError: Failed to parse body as FormData.` (500) |\n\nThe same failure occurs when middleware reads `c.req.formData()`, `validator('form')` follows, and the handler calls `parseBody()`. Line 130 also overwrites the good cache entry, so a later `c.req.formData()` is broken too: field `a` is missing for urlencoded, and the call rejects for multipart.\n\n**Fix:** reuse the cached form data before touching the bytes, as `validator.ts:115-116` already does:\n\n```ts\nif (request instanceof HonoRequest && request.bodyCache.formData) {\n  return convertFormDataToBodyData<T>(await request.bodyCache.formData, options)\n}\n```\n\nThis also avoids parsing the form again on a second `parseBody()` or after `validator('form')`. Please add `formData()` then `parseBody()` tests for both media types in `src/request.test.ts`. The 8 related test files I ran all pass with this bug present.",
+      "file": "src/utils/body.ts",
+      "line": 126,
+      "severity": "Required",
+      "why_it_matters": "A call order that worked on the base now silently gives handlers wrong form data (urlencoded) or returns a 500 (multipart), and it also corrupts the cached FormData.",
+      "suggested_fix": "Return convertFormDataToBodyData(await request.bodyCache.formData, options) when bodyCache.formData is already set, before calling arrayBuffer(). Add formData() then parseBody() tests for urlencoded and multipart."
+    },
+    {
+      "title": "**Consider:** `src/utils/body.ts:125-132`: **Is the switch from `formData()` to `arrayBuffer()` needed for this fix?**\n\nThe issue is in the guard, and lines 104-106 fix that. On Node 24.21.0 the platform's own `Request.formData()` already parses `Multipart/Form-Data; boundary=SampleB`, and the issue reports the same for urlencoded. The rewrite caused the regression above and has a memory cost: `bodyCache` now holds the raw bytes as well as the parsed `FormData` for the life of the request. With a 64 MiB upload, `parseBody()` left a 64 MiB `arrayBuffer` cached on head and none on base.\n\nIt does have benefits. `text()` then `parseBody()` and `parseBody()` then `cloneRawRequest()` both failed on base and work on head. If those, or a runtime that rejects mixed-case types, are the reason, please say so in the PR description and add tests for them. Otherwise, going back to `request.formData()` is the smaller change and also removes the regression.",
+      "file": "src/utils/body.ts",
+      "line": 125,
+      "severity": "Consider",
+      "why_it_matters": "The rewrite is not explained, is not needed for the reported bug on Node 24, and keeps a second copy of every uploaded form body in memory.",
+      "suggested_fix": "Either keep request.formData() and change only the guard, or document the reason for the rewrite and add tests for the behaviour it enables."
+    },
+    {
+      "title": "**Optional (pre-existing, not a regression):** `src/middleware/method-override/index.ts:74` and `:92`: **`methodOverride` has the same case-sensitive check that this PR fixes elsewhere.**\n\nA POST with `Content-Type: Application/X-WWW-Form-Urlencoded` and body `_method=DELETE` reaches the `POST` handler on both base and head. The lower-case version reaches `DELETE`. Issue #5060 only names `parseBody` and `validator`, so this can be a follow-up. A small shared helper that returns the normalized media type would cover this file and `body.ts:104`.",
+      "file": "src/middleware/method-override/index.ts",
+      "line": 74,
+      "severity": "Optional",
+      "why_it_matters": "Mixed-case form requests silently skip the method override and run the POST handler.",
+      "suggested_fix": "Compare a normalized media type in method-override, ideally through a small helper shared with body.ts."
+    },
+    {
+      "title": "**Nit:** `src/utils/buffer.test.ts:120-132`: **On Node 24 this test does not depend on the normalization added at `buffer.ts:113`.**\n\n`new Response(body, { headers: { 'Content-Type': 'Multipart/Form-Data; boundary=SampleB' } }).formData()` already succeeds there without any lower-casing, so the test should stay green if the `.replace()` is removed. If another runtime needs the `.replace()`, name it in the code comment. If none does, the `.replace()` can go.",
+      "file": "src/utils/buffer.test.ts",
+      "line": 120,
+      "severity": "Nit",
+      "why_it_matters": "The test does not protect the line it was added for, and the reason for that line is not recorded.",
+      "suggested_fix": "Name the runtime that needs the normalization in the comment, or remove the replace()."
+    },
+    {
+      "title": "**FYI** `src/utils/body.ts:106`: **Exact matching also changes how malformed headers are handled.**\n\nA duplicated header that is joined into `application/x-www-form-urlencoded, application/x-www-form-urlencoded` parsed to `{\"a\":\"1\"}` on base and now returns `{}`. A type that only shares the prefix, such as `application/x-www-form-urlencodedx`, used to throw and now returns `{}`. Exact matching is the better rule, and `validator('form')` already rejects the joined form, so no action is needed.",
+      "file": "src/utils/body.ts",
+      "line": 106,
+      "severity": "FYI",
+      "why_it_matters": "Some malformed Content-Type values that used to parse or throw now silently return an empty object.",
+      "suggested_fix": null
+    }
+  ]
+}
