@@ -1,6 +1,6 @@
 //! Run amendments: owner-approved deviations that move a frozen run to a newer `bench-tools` build or raise its
-//! spend cap. `runtimes.frozen.json` and `manifest.json` stay as frozen; every check that asks which build may
-//! operate a run, which builds produced its attempts, or what its spend cap is reads them through [`read`].
+//! spend or replacement cap. `runtimes.frozen.json` and `manifest.json` stay as frozen. Checks on the build that
+//! may operate a run, the builds that produced its attempts, and its caps read them through [`read`].
 //!
 //! An amendment is the run's `deviations/run-amendment.v<N>.json`, numbered from 1 without a gap:
 //!
@@ -22,9 +22,9 @@
 //! ```
 //!
 //! `runtime` and `caps` are each optional; an amendment holds at least one. Each `from` is the value in force before
-//! it: the frozen pin or manifest cap for v1, else the last earlier amendment that changed it. Only `spend_usd` may
-//! change, and only upward. The queue compares the checkout's `rust` and the new build's crate tree with `commit`
-//! instead of the freeze commit; every other runner file stays at the freeze commit.
+//! it: the frozen pin or manifest cap for v1, else the last earlier amendment that changed it. Raising
+//! `replacements` increases `max_attempts` by the same number. The queue compares the checkout's `rust` and the
+//! new build's crate tree with `commit`. Other runner files stay at the freeze commit.
 
 use crate::grade::runtime::NAME;
 use crate::pyjson::{self, Duplicates, Object, Value};
@@ -58,8 +58,8 @@ pub struct Amended {
     pub builds: Vec<String>,
     /// The commit the `bench-tools` build in force was built from, once an amendment moved it.
     pub commit: Option<String>,
-    /// The spend cap in force, once an amendment raised it.
-    pub spend_usd: Option<f64>,
+    /// The effective manifest caps once an amendment raises one.
+    pub caps: Option<Object>,
 }
 
 impl Amended {
@@ -103,7 +103,7 @@ pub fn read(run: &Path) -> Result<Amended, String> {
         runtimes,
         pinned_by: FROZEN.to_string(),
         commit: None,
-        spend_usd: None,
+        caps: None,
     };
     let names = amendments(run)?;
     if names.is_empty() {
@@ -117,13 +117,11 @@ pub fn read(run: &Path) -> Result<Amended, String> {
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_default(),
     };
-    let mut cap = field(&manifest, "caps")
-        .and_then(|caps| field(caps, "spend_usd"))
-        .and_then(number);
+    let frozen_caps = field(&manifest, "caps").and_then(Value::as_object);
     for (index, name) in names.iter().enumerate() {
         let path = run.join("deviations").join(name);
         let record = load(&path, Duplicates::Refuse)?;
-        apply(&mut amended, &record, index + 1, &id, &mut cap)
+        apply(&mut amended, &record, index + 1, &id, frozen_caps)
             .map_err(|problem| format!("{}: {problem}", path.display()))?;
         if record
             .as_object()
@@ -246,7 +244,7 @@ fn apply(
     record: &Value,
     version: usize,
     run: &str,
-    cap: &mut Option<f64>,
+    frozen_caps: Option<&Object>,
 ) -> Result<(), String> {
     let object = record.as_object().ok_or("is not a JSON object")?;
     if let Some((key, _)) = object.iter().find(|(key, _)| !KEYS.contains(&key.as_str())) {
@@ -275,9 +273,10 @@ fn apply(
         move_build(amended, runtime)?;
     }
     if let Some(caps) = caps {
-        let raised = raise(caps, *cap)?;
-        *cap = Some(raised);
-        amended.spend_usd = Some(raised);
+        let effective = amended
+            .caps
+            .get_or_insert_with(|| frozen_caps.cloned().unwrap_or_default());
+        raise(caps, effective)?;
     }
     Ok(())
 }
@@ -346,13 +345,26 @@ fn move_build(amended: &mut Amended, runtime: &Value) -> Result<(), String> {
     Ok(())
 }
 
-fn raise(caps: &Value, current: Option<f64>) -> Result<f64, String> {
+fn raise(caps: &Value, effective: &mut Object) -> Result<(), String> {
     let caps = caps.as_object().ok_or("caps is not an object")?;
-    if let Some((key, _)) = caps.iter().find(|(key, _)| key.as_str() != "spend_usd") {
-        return Err(format!("caps.{key} cannot change; only caps.spend_usd can"));
+    if caps.is_empty() {
+        return Err("caps changes nothing".to_string());
     }
-    let spend = caps.get("spend_usd").ok_or("caps changes nothing")?;
-    let spend = exactly(spend, &["from", "to"], "caps.spend_usd")?;
+    for (key, change) in caps.iter() {
+        match key.as_str() {
+            "spend_usd" => {
+                let to = raise_spend(change, effective.get("spend_usd").and_then(number))?;
+                effective.insert(key.clone(), Value::Float(to));
+            }
+            "replacements" => raise_replacements(change, effective)?,
+            other => return Err(format!("caps.{other} cannot change directly")),
+        }
+    }
+    Ok(())
+}
+
+fn raise_spend(change: &Value, current: Option<f64>) -> Result<f64, String> {
+    let spend = exactly(change, &["from", "to"], "caps.spend_usd")?;
     let (Some(from), Some(to)) = (number(member(spend, "from")), number(member(spend, "to")))
     else {
         return Err("caps.spend_usd.from and .to are not both numbers".to_string());
@@ -369,6 +381,42 @@ fn raise(caps: &Value, current: Option<f64>) -> Result<f64, String> {
         ));
     }
     Ok(to)
+}
+
+fn count(value: &Value) -> Option<i64> {
+    match value {
+        Value::Int(digits) => digits.parse::<i64>().ok().filter(|n| *n >= 0),
+        _ => None,
+    }
+}
+
+fn raise_replacements(change: &Value, effective: &mut Object) -> Result<(), String> {
+    let change = exactly(change, &["from", "to"], "caps.replacements")?;
+    let (Some(from), Some(to)) = (count(member(change, "from")), count(member(change, "to")))
+    else {
+        return Err("caps.replacements.from and .to must be nonnegative integers in range".into());
+    };
+    let current = count(member(effective, "replacements"))
+        .ok_or("manifest.json has no nonnegative integer caps.replacements in range")?;
+    if current != from {
+        return Err(format!(
+            "caps.replacements.from {from} is not the cap in force, {current}"
+        ));
+    }
+    if to <= from {
+        return Err(format!(
+            "caps.replacements.to {to} does not raise the cap from {from}"
+        ));
+    }
+    let attempts = count(member(effective, "max_attempts"))
+        .filter(|n| *n > 0)
+        .ok_or("manifest.json has no positive integer caps.max_attempts in range")?;
+    let attempts = attempts
+        .checked_add(to - from)
+        .ok_or("the raised caps.max_attempts is out of range")?;
+    effective.insert("replacements".into(), Value::Int(to.to_string()));
+    effective.insert("max_attempts".into(), Value::Int(attempts.to_string()));
+    Ok(())
 }
 
 #[cfg(test)]
@@ -395,7 +443,7 @@ pub(crate) mod tests {
         std::fs::create_dir_all(run.join("deviations")).unwrap();
         std::fs::write(
             run.join("manifest.json"),
-            format!(r#"{{"run_id": "{RUN}", "caps": {{"spend_usd": 100, "max_attempts": 4}}}}"#),
+            format!(r#"{{"run_id": "{RUN}", "caps": {{"spend_usd": 100, "max_attempts": 4, "replacements": 1}}}}"#),
         )
         .unwrap();
         std::fs::write(
@@ -474,7 +522,7 @@ pub(crate) mod tests {
         assert_eq!(amended.pinned_by, FROZEN);
         assert_eq!(amended.builds, [digest('0')]);
         assert_eq!(amended.commit, None);
-        assert_eq!(amended.spend_usd, None);
+        assert!(amended.caps.is_none());
 
         std::fs::remove_file(run.join(FROZEN)).unwrap();
         std::fs::remove_dir(run.join("deviations")).unwrap();
@@ -496,7 +544,10 @@ pub(crate) mod tests {
         assert_eq!(amended.pinned_by, "deviations/run-amendment.v1.json");
         assert_eq!(amended.builds, [digest('0'), digest('1')]);
         assert_eq!(amended.commit.as_deref(), Some("c".repeat(40).as_str()));
-        assert_eq!(amended.spend_usd, Some(150.0));
+        assert_eq!(
+            amended.caps.unwrap().get("spend_usd").and_then(number),
+            Some(150.0)
+        );
         assert!(
             std::fs::read_to_string(run.join(FROZEN))
                 .unwrap()
@@ -518,7 +569,10 @@ pub(crate) mod tests {
         assert_eq!(amended.sha256(), Some(digest('2').as_str()));
         assert_eq!(amended.pinned_by, "deviations/run-amendment.v2.json");
         assert_eq!(amended.builds, [digest('0'), digest('1'), digest('2')]);
-        assert_eq!(amended.spend_usd, Some(200.0));
+        assert_eq!(
+            amended.caps.unwrap().get("spend_usd").and_then(number),
+            Some(200.0)
+        );
     }
 
     #[test]
@@ -543,7 +597,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_cap_may_only_rise_and_only_spend_usd_may_change() {
+    fn a_spend_cap_may_only_rise_and_max_attempts_cannot_change_directly() {
         let run = scratch("caps");
         file(&run, 1, &amendment(RUN, 1, "", &raised(100, 80)));
         assert_eq!(
@@ -560,12 +614,97 @@ pub(crate) mod tests {
             1,
             &amendment(RUN, 1, "", r#"{"max_attempts": {"from": 4, "to": 8}}"#),
         );
-        assert_eq!(
-            refusal(&run, 1),
-            "caps.max_attempts cannot change; only caps.spend_usd can"
-        );
+        assert_eq!(refusal(&run, 1), "caps.max_attempts cannot change directly");
         file(&run, 1, &amendment(RUN, 1, "", ""));
         assert_eq!(refusal(&run, 1), "changes neither runtime nor caps");
+    }
+
+    #[test]
+    fn replacement_amendments_chain_and_raise_attempts_by_the_same_delta() {
+        let run = scratch("replacement-chain");
+        file(
+            &run,
+            1,
+            &amendment(RUN, 1, "", r#"{"replacements":{"from":1,"to":3}}"#),
+        );
+        let caps = read(&run).unwrap().caps.unwrap();
+        assert_eq!(count(member(&caps, "max_attempts")), Some(6));
+        assert_eq!(number(member(&caps, "spend_usd")), Some(100.0));
+        file(
+            &run,
+            2,
+            &amendment(
+                RUN,
+                2,
+                "",
+                r#"{"replacements":{"from":3,"to":8},"spend_usd":{"from":100,"to":150}}"#,
+            ),
+        );
+        let caps = read(&run).unwrap().caps.unwrap();
+        assert_eq!(count(member(&caps, "max_attempts")), Some(11));
+        assert_eq!(count(member(&caps, "replacements")), Some(8));
+        assert_eq!(number(member(&caps, "spend_usd")), Some(150.0));
+        file(
+            &run,
+            3,
+            &amendment(RUN, 3, "", r#"{"replacements":{"from":1,"to":9}}"#),
+        );
+        assert_eq!(
+            refusal(&run, 3),
+            "caps.replacements.from 1 is not the cap in force, 8"
+        );
+    }
+
+    #[test]
+    fn replacement_amendments_refuse_invalid_counts_and_overflow() {
+        let run = scratch("replacement-counts");
+        for (from, to, problem) in [
+            ("1", "0", "does not raise"),
+            ("1", "1", "does not raise"),
+            ("1.0", "2", "nonnegative integers"),
+            ("true", "2", "nonnegative integers"),
+            ("1", r#""2""#, "nonnegative integers"),
+            ("1", "2e0", "nonnegative integers"),
+            ("1", "-1", "nonnegative integers"),
+            ("1", "9223372036854775808", "in range"),
+            (
+                "1",
+                "9223372036854775807",
+                "caps.max_attempts is out of range",
+            ),
+        ] {
+            let caps = format!(r#"{{"replacements":{{"from":{from},"to":{to}}}}}"#);
+            file(&run, 1, &amendment(RUN, 1, "", &caps));
+            assert!(refusal(&run, 1).contains(problem), "{caps}");
+        }
+        file(
+            &run,
+            1,
+            &amendment(RUN, 1, "", r#"{"replacements":{"from":0,"to":1}}"#),
+        );
+        for (caps, problem) in [
+            (r#"{"max_attempts":4}"#, "caps.replacements"),
+            (
+                r#"{"replacements":0.0,"max_attempts":4}"#,
+                "caps.replacements",
+            ),
+            (r#"{"replacements":0}"#, "caps.max_attempts"),
+            (
+                r#"{"replacements":0,"max_attempts":false}"#,
+                "caps.max_attempts",
+            ),
+            (
+                r#"{"replacements":0,"max_attempts":0}"#,
+                "caps.max_attempts",
+            ),
+        ] {
+            std::fs::write(
+                run.join("manifest.json"),
+                format!(r#"{{"run_id":"{RUN}","caps":{caps}}}"#),
+            )
+            .unwrap();
+            assert!(refusal(&run, 1).contains(problem), "{caps}");
+        }
     }
 
     #[test]
