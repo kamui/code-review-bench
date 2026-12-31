@@ -86,6 +86,9 @@ pub(super) fn matched(stream: &[Value], rollout: &[Value]) -> Option<Vec<Calls>>
             _ => {}
         }
     }
-    (active.is_none() && groups.len() == expected && completed.values().all(Vec::is_empty))
-        .then_some(groups)
+    (!completed.is_empty()
+        && active.is_none()
+        && groups.len() == expected
+        && completed.values().all(Vec::is_empty))
+    .then_some(groups)
 }
