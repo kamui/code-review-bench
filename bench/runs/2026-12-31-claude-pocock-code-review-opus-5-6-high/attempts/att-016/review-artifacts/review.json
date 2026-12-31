@@ -1,0 +1,195 @@
+{
+  "status": "complete",
+  "verdict": "not applicable",
+  "findings": [
+    {
+      "axis": "Standards",
+      "title": "1. **New `assume_role` + pool path is untested, and it breaks its own stated constraint**\n   - **Location:** `django/db/backends/postgresql/base.py:98-104`, `369-383`; missing test in `tests/backends/postgresql/tests.py`\n   - **Classification:** hard violation (missing test)\n   - **Standard:** `submitting-patches.txt`, New Features: \"Are there tests to \"exercise\" all of the new code?\"\n   - **Hunk:**\n     ```python\n     # psycopg pool itself after a connection is opened. Make sure that\n     # whatever is done here does not access anything on self aside from\n     # variables.\n     ...\n     commit_role = ensure_role(connection, self.ops, role_name)\n     ```\n   - **Why it matters:** `ensure_role()` calls `ops.compose_sql()`, which is `mogrify(sql, params, self.connection)` (`operations.py:192-193`). That `self.connection` is the Django wrapper, not the raw connection passed in, so the pool's configure callback re-enters the wrapper while the pool is still building the connection. With a mock raw connection, `_configure_connection()` did call `wrapper.cursor()`. The only `assume_role` test (`tests.py:395`) now uses `no_pool_connection()`, so nothing covers this.\n   - **Fix:** compose the SQL against the raw connection, e.g. `mogrify(sql, params, connection)`, and add a pooled `assume_role` test.",
+      "file": "django/db/backends/postgresql/base.py",
+      "line": 98,
+      "severity": "hard violation (missing test)",
+      "why_it_matters": "`ensure_role()` calls `ops.compose_sql()`, which is `mogrify(sql, params, self.connection)` (`operations.py:192-193`). That `self.connection` is the Django wrapper, not the raw connection passed in, so the pool's configure callback re-enters the wrapper while the pool is still building the connection. With a mock raw connection, `_configure_connection()` did call `wrapper.cursor()`. The only `assume_role` test (`tests.py:395`) now uses `no_pool_connection()`, so nothing covers this.",
+      "suggested_fix": "compose the SQL against the raw connection, e.g. `mogrify(sql, params, connection)`, and add a pooled `assume_role` test."
+    },
+    {
+      "axis": "Standards",
+      "title": "2. **Docs say the option is ignored with `psycopg2`, but the code raises**\n   - **Location:** `docs/ref/databases.txt:270-271`; `tests/backends/postgresql/tests.py:349`; code at `django/db/backends/postgresql/base.py:290-292`\n   - **Classification:** hard violation (the feature documentation is wrong)\n   - **Standard:** `submitting-patches.txt`, New Features: \"Is there documentation for the feature…\". A statement the code contradicts doesn't meet that.\n   - **Hunks:**\n     ```rst\n     and is ignored with ``psycopg2``.\n     ```\n     ```python\n     raise ImproperlyConfigured(\"Database pooling requires psycopg >= 3\")\n     ```\n     ```python\n     def test_connect_pool_setting_ignored_for_psycopg2(self):\n     ```\n   - **Why it matters:** a `psycopg2` user following the docs gets `ImproperlyConfigured`. The test name repeats the wrong claim while asserting the error (also a possible **Mysterious Name**).\n   - **Fix:** document that `psycopg` 3 is required and that an error is raised otherwise. Rename the test, e.g. `test_connect_pool_requires_psycopg3`.",
+      "file": "docs/ref/databases.txt",
+      "line": 270,
+      "severity": "hard violation (the feature documentation is wrong)",
+      "why_it_matters": "a `psycopg2` user following the docs gets `ImproperlyConfigured`. The test name repeats the wrong claim while asserting the error (also a possible **Mysterious Name**).",
+      "suggested_fix": "document that `psycopg` 3 is required and that an error is raised otherwise. Rename the test, e.g. `test_connect_pool_requires_psycopg3`."
+    },
+    {
+      "axis": "Standards",
+      "title": "3. **`assertRaises` used instead of `assertRaisesMessage`**\n   - **Location:** `tests/backends/postgresql/tests.py:261`\n   - **Classification:** hard violation (minor)\n   - **Standard:** `coding-style.txt`, Python style: \"In tests, use `assertRaisesMessage` … instead of `assertRaises` … so you can check the exception or warning message.\"\n   - **Hunk:** `with self.assertRaises(PoolTimeout):`\n   - **Why it matters:** `psycopg_pool` raises `PoolTimeout` for several reasons, including incomplete pool initialization, so the type alone doesn't prove exhaustion.\n   - **Fix:** use `assertRaisesMessage(PoolTimeout, \"couldn't get a connection after\")`. Not wanting to depend on third-party wording would be a defensible exception.",
+      "file": "tests/backends/postgresql/tests.py",
+      "line": 261,
+      "severity": "hard violation (minor)",
+      "why_it_matters": "`psycopg_pool` raises `PoolTimeout` for several reasons, including incomplete pool initialization, so the type alone doesn't prove exhaustion.",
+      "suggested_fix": "use `assertRaisesMessage(PoolTimeout, \"couldn't get a connection after\")`. Not wanting to depend on third-party wording would be a defensible exception."
+    },
+    {
+      "axis": "Standards",
+      "title": "4. **\"We\" used in new comments**\n   - **Location:** `django/db/backends/postgresql/base.py:225`, `236`; `tests/backends/postgresql/tests.py:27-28`\n   - **Classification:** hard violation (minor)\n   - **Standard:** `coding-style.txt`, Python style: \"Avoid use of \"we\" in comments, e.g. \"Loop over\" rather than \"We loop over\".\"\n   - **Hunks:**\n     ```python\n     # Ensure we run in autocommit, Django properly sets it later on.\n     # parallel. Since we do not open the pool during it's init above,\n     # of a hack, but we cannot easily change the pool connections.\n     ```\n   - **Fix:** reword, e.g. \"Ensure autocommit is on; Django sets the final value later.\" and \"Since the pool isn't opened during its init above\". The second also fixes the \"it's\" → \"its\" typo.",
+      "file": "django/db/backends/postgresql/base.py",
+      "line": 225,
+      "severity": "hard violation (minor)",
+      "why_it_matters": null,
+      "suggested_fix": "reword, e.g. \"Ensure autocommit is on; Django sets the final value later.\" and \"Since the pool isn't opened during its init above\". The second also fixes the \"it's\" → \"its\" typo."
+    },
+    {
+      "axis": "Standards",
+      "title": "5. **Other new branches have no tests**\n   - **Location:** `django/db/backends/postgresql/base.py:217-222` (missing `psycopg_pool`), `490-491` (`is_usable()` with no connection), `501-505` (`close_if_health_check_failed()`)\n   - **Classification:** judgement call on extent\n   - **Standard:** same test rule as item 1\n   - **Why it matters:** no new test targets these branches directly. Two existing health-check tests are also skipped when pooling is on (`features.py:97-107`).\n   - **Fix:** add tests. The first two need only a mock or an unconnected wrapper.",
+      "file": "django/db/backends/postgresql/base.py",
+      "line": 217,
+      "severity": "judgement call on extent",
+      "why_it_matters": "no new test targets these branches directly. Two existing health-check tests are also skipped when pooling is on (`features.py:97-107`).",
+      "suggested_fix": "add tests. The first two need only a mock or an unconnected wrapper."
+    },
+    {
+      "axis": "Standards",
+      "title": "6. **Incompatibility with persistent connections is undocumented**\n   - **Location:** `docs/ref/databases.txt:248-271`; code at `django/db/backends/postgresql/base.py:209-212`\n   - **Classification:** judgement call\n   - **Standard:** `submitting-patches.txt`, New Features (documentation)\n   - **Hunk:** `\"Pooling doesn't support persistent connections.\"`\n   - **Why it matters:** projects with a non-zero `CONN_MAX_AGE` get `ImproperlyConfigured` on enabling the pool. The docs also omit that `CONN_HEALTH_CHECKS` controls the pool's check.\n   - **Fix:** add a sentence linking the `CONN_MAX_AGE` and `CONN_HEALTH_CHECKS` settings.",
+      "file": "docs/ref/databases.txt",
+      "line": 248,
+      "severity": "judgement call",
+      "why_it_matters": "projects with a non-zero `CONN_MAX_AGE` get `ImproperlyConfigured` on enabling the pool. The docs also omit that `CONN_HEALTH_CHECKS` controls the pool's check.",
+      "suggested_fix": "add a sentence linking the `CONN_MAX_AGE` and `CONN_HEALTH_CHECKS` settings."
+    },
+    {
+      "axis": "Standards",
+      "title": "7. **Inconsistent return statements**\n   - **Location:** `django/db/backends/postgresql/base.py:385-399`, `501-505`\n   - **Classification:** judgement call (the repo calls PEP 8 \"only a guide\")\n   - **Standard:** `coding-style.txt`: \"Unless otherwise specified, follow PEP 8\". PEP 8 asks that either all returns in a function return an expression or none do.\n   - **Hunk:**\n     ```python\n         return\n     return super().close_if_health_check_failed()\n     ```\n   - **Fix:** drop `return` before the `super()` call; its value is always `None`. `_close()` mixes styles too, though its `return self.connection.close()` mirrors the base class.",
+      "file": "django/db/backends/postgresql/base.py",
+      "line": 385,
+      "severity": "judgement call (the repo calls PEP 8 \"only a guide\")",
+      "why_it_matters": null,
+      "suggested_fix": "drop `return` before the `super()` call; its value is always `None`. `_close()` mixes styles too, though its `return self.connection.close()` mirrors the base class."
+    },
+    {
+      "axis": "Standards",
+      "title": "8. **Possible Mysterious Name: `pool` and `ensure_timezone()` hide side effects**\n   - **Location:** `django/db/backends/postgresql/base.py:202-246`, `362-367`\n   - **Classification:** judgement call (baseline smell)\n   - **Hunk:**\n     ```python\n     def close_pool(self):\n         if self.pool:\n             self.pool.close()\n     ```\n   - **Why it matters:** `pool` reads like an attribute but validates settings, imports a package and builds a pool. So `close_pool()` constructs a pool just to close it when none exists (confirmed: one `ConnectionPool` built). `ensure_timezone()` now also closes the alias's pool, which the base docstring doesn't mention, and it shares its name with the new module-level function.\n   - **Fix:** have `close_pool()` use `self._connection_pools.pop(self.alias, None)`, and give the module helpers distinct names.",
+      "file": "django/db/backends/postgresql/base.py",
+      "line": 202,
+      "severity": "judgement call (baseline smell)",
+      "why_it_matters": "`pool` reads like an attribute but validates settings, imports a package and builds a pool. So `close_pool()` constructs a pool just to close it when none exists (confirmed: one `ConnectionPool` built). `ensure_timezone()` now also closes the alias's pool, which the base docstring doesn't mention, and it shares its name with the new module-level function.",
+      "suggested_fix": "have `close_pool()` use `self._connection_pools.pop(self.alias, None)`, and give the module helpers distinct names."
+    },
+    {
+      "axis": "Standards",
+      "title": "9. **Possible Repeated Switches: `if self.pool`**\n   - **Location:** `django/db/backends/postgresql/base.py:244`, `345`, `391`, `404`, `502`\n   - **Classification:** judgement call (baseline smell, weak)\n   - **Hunk:** `if self.connection is not None and not self.pool:`\n   - **Why it matters:** five methods each re-decide pooled versus direct, so any lifecycle change must visit all of them.\n   - **Fix:** possibly gather acquire and release into one helper pair. The branches are short.",
+      "file": "django/db/backends/postgresql/base.py",
+      "line": 244,
+      "severity": "judgement call (baseline smell, weak)",
+      "why_it_matters": "five methods each re-decide pooled versus direct, so any lifecycle change must visit all of them.",
+      "suggested_fix": "possibly gather acquire and release into one helper pair. The branches are short."
+    },
+    {
+      "axis": "Standards",
+      "title": "10. **Possible Message Chain into a private attribute**\n    - **Location:** `django/db/backends/postgresql/base.py:392-395`\n    - **Classification:** judgement call (baseline smell)\n    - **Hunk:** `self.connection._pool.putconn(self.connection)`\n    - **Why it matters:** production code relies on `psycopg_pool`'s private `_pool`, and the comment calls it \"a workaround for tests\". `tests/requirements/postgres.txt` has no upper version bound.\n    - **Fix:** store the originating pool on the wrapper at `getconn()` time.",
+      "file": "django/db/backends/postgresql/base.py",
+      "line": 392,
+      "severity": "judgement call (baseline smell)",
+      "why_it_matters": "production code relies on `psycopg_pool`'s private `_pool`, and the comment calls it \"a workaround for tests\". `tests/requirements/postgres.txt` has no upper version bound.",
+      "suggested_fix": "store the originating pool on the wrapper at `getconn()` time."
+    },
+    {
+      "axis": "Standards",
+      "title": "11. **Misleading comment on health checks**\n    - **Location:** `django/db/backends/postgresql/base.py:503`\n    - **Classification:** judgement call (closest smell: Mysterious Name)\n    - **Hunk:** `# The pool only returns healthy connections.`\n    - **Why it matters:** `check` is `None` unless `CONN_HEALTH_CHECKS` is on (line 232), and that setting defaults to `False`.\n    - **Fix:** \"The pool performs health checks itself when CONN_HEALTH_CHECKS is enabled.\"",
+      "file": "django/db/backends/postgresql/base.py",
+      "line": 503,
+      "severity": "judgement call (closest smell: Mysterious Name)",
+      "why_it_matters": "`check` is `None` unless `CONN_HEALTH_CHECKS` is on (line 232), and that setting defaults to `False`.",
+      "suggested_fix": "\"The pool performs health checks itself when CONN_HEALTH_CHECKS is enabled.\""
+    },
+    {
+      "axis": "Standards",
+      "title": "12. **Possible Mysterious Name: local `connections` shadows the import**\n    - **Location:** `tests/backends/postgresql/tests.py:248` (import at line 13)\n    - **Classification:** judgement call (baseline smell)\n    - **Hunk:** `connections = []`\n    - **Fix:** rename to `opened_connections`.",
+      "file": "tests/backends/postgresql/tests.py",
+      "line": 248,
+      "severity": "judgement call (baseline smell)",
+      "why_it_matters": null,
+      "suggested_fix": "rename to `opened_connections`."
+    },
+    {
+      "axis": "Spec",
+      "title": "1. **`assume_role` combined with `pool` never yields a usable connection**\n   - **Location:** `django/db/backends/postgresql/base.py:98-104`, `369-383`, via `django/db/backends/postgresql/operations.py:192-193`\n   - **Category:** (c) implemented but wrong\n   - **Spec:** S5, \"Role\": \"If you need to use a different role for database connections than the role use to establish the connection, set it in the OPTIONS part of your database configuration\". S2: \"or to True to use the ConnectionPool defaults\".\n   - **Scenario:** `OPTIONS = {\"pool\": True, \"assume_role\": \"app\"}`. The pool's worker thread runs `_configure_connection()`, `ensure_role()` and `ops.compose_sql()`, which opens a cursor on the Django `DatabaseWrapper` rather than on the raw connection being configured. The wrapper has no connection yet, because the main thread is waiting in `getconn()`, so the worker calls `getconn()` on the same pool. Every worker blocks and the request fails with `OperationalError: couldn't get a connection after N sec`.\n   - **Why it matters:** a documented option is completely broken with pooling. Each query hangs for the pool timeout (30s by default) and then fails.\n   - **Verified:** reproduced with `min_size` 0 and 4; a stack trace shows the workers re-entering `connect()`. `test_connect_role` uses `no_pool_connection()`, so the tests don't cover this.\n   - **Fix:** compose the SQL against the raw connection, e.g. `mogrify(\"SET ROLE %s\", [role_name], connection)`, and add a pooled role test.",
+      "file": "django/db/backends/postgresql/base.py",
+      "line": 98,
+      "severity": null,
+      "why_it_matters": "a documented option is completely broken with pooling. Each query hangs for the pool timeout (30s by default) and then fails.",
+      "suggested_fix": "compose the SQL against the raw connection, e.g. `mogrify(\"SET ROLE %s\", [role_name], connection)`, and add a pooled role test."
+    },
+    {
+      "axis": "Spec",
+      "title": "2. **A pool opened before test-database creation stays on the original database, so tests run against it**\n   - **Location:** `django/db/backends/postgresql/base.py:202-241` (pool cached by alias with fixed connection parameters), `529-540` (fallback wrapper reuses `alias=self.alias`); `django/db/backends/postgresql/creation.py:57-91` closes the pool only on clone and destroy\n   - **Category:** (c) implemented but wrong\n   - **Spec:** S1: \"Added connection pool support for PostgreSQL.\" S5, \"PostgreSQL connection settings\": \"The PostgreSQL backend passes the content of OPTIONS as keyword arguments to the connection constructor\". By extension, connections must follow the current settings, including `NAME`.\n   - **Scenario:** `create_test_db()` (`django/db/backends/base/creation.py:62-99`) closes the connection and changes `NAME` to `test_…`, but never closes the pool. `migrate`, `createcachetable` and the tests then use the old pool. There are two triggers:\n     - **No accessible `postgres` database.** `_nodb_cursor()` falls back to a wrapper with the real `NAME` and the real alias, which caches a pool for the production database.\n     - **Any query before test setup**, such as at import time or in `AppConfig.ready()`.\n   - **Why it matters:** migrations, fixtures and `TransactionTestCase` flushes would hit the real database. That is a data-loss risk.\n   - **Verified:** both triggers reproduced. `settings_dict[\"NAME\"]` was `test_prod`, but `migrate` and `createcachetable` ran on `prod`. The same early-query run without a pool used `test_prod`. Related: `setup_worker_connection()` (`base/creation.py:377-384`) also changes `NAME` without closing the pool, but that was not reproduced end to end.\n   - **Fix:** call `close_pool()` whenever `NAME` changes (create, mirror, worker setup), and never pool the `_nodb_cursor()` fallback wrapper.",
+      "file": "django/db/backends/postgresql/base.py",
+      "line": 202,
+      "severity": null,
+      "why_it_matters": "migrations, fixtures and `TransactionTestCase` flushes would hit the real database. That is a data-loss risk.",
+      "suggested_fix": "call `close_pool()` whenever `NAME` changes (create, mirror, worker setup), and never pool the `_nodb_cursor()` fallback wrapper."
+    },
+    {
+      "axis": "Spec",
+      "title": "3. **The new guard in the base wrapper permanently wedges connections when `AUTOCOMMIT` is `False`, on every backend**\n   - **Location:** `django/db/backends/base/base.py:274-277`, interacting with `django/db/transaction.py:309-313`\n   - **Category:** (c) implemented but wrong, and (b) not asked for: a shared-backend behaviour change made for a PostgreSQL-only feature\n   - **Spec:** S5, \"Persistent connections\": \"Django automatically opens a connection to the database whenever it needs one and doesn't have one already — either because this is the first connection, or because the previous connection was closed.\"\n   - **Scenario:** with `AUTOCOMMIT: False` and no pool, the connection is closed inside `atomic()`. On exit, `Atomic.__exit__` sets `connection.connection = None` but leaves `in_atomic_block` and `closed_in_transaction` as `True`, relying on the next `connect()` to reset them. The guard now raises before `connect()` runs. Every later query on that thread raises `ProgrammingError: Cannot open a new connection in an atomic block.`, even though no atomic block is active.\n   - **Why it matters:** this is a regression for users who never enabled pooling, including on SQLite, MySQL and Oracle.\n   - **Verified:** run on real SQLite against both trees. `main` recovers. `review-head` fails every time, even after `close_old_connections()`. With `AUTOCOMMIT: True` both work.\n   - **Fix:** reset `in_atomic_block` and `closed_in_transaction` in the autocommit-disabled exit branch, or move the guard into the pooled PostgreSQL path. Add a test.",
+      "file": "django/db/backends/base/base.py",
+      "line": 274,
+      "severity": null,
+      "why_it_matters": "this is a regression for users who never enabled pooling, including on SQLite, MySQL and Oracle.",
+      "suggested_fix": "reset `in_atomic_block` and `closed_in_transaction` in the autocommit-disabled exit branch, or move the guard into the pooled PostgreSQL path. Add a test."
+    },
+    {
+      "axis": "Spec",
+      "title": "4. **`pool` is not ignored with psycopg2; it raises**\n   - **Location:** `django/db/backends/postgresql/base.py:290-292`; `docs/ref/databases.txt:270-271`\n   - **Category:** (c) implemented but wrong\n   - **Spec:** S3: \"This option requires psycopg[pool] or psycopg-pool to be installed and is ignored with psycopg2.\"\n   - **Scenario:** psycopg2 with `\"pool\": True` raises `ImproperlyConfigured: Database pooling requires psycopg >= 3` on the first connection. `test_connect_pool_setting_ignored_for_psycopg2` asserts that exception.\n   - **Why it matters:** the code and docs directly contradict each other, and settings shared across both drivers break.\n   - **Verified:** by source, and by a run with `is_psycopg3` patched to `False`. psycopg2 itself was not installed.\n   - **Fix:** choose one behaviour. Either correct the docs and test name (a loud error is arguably better), or drop the option silently and have `pool` return `None` on psycopg2.",
+      "file": "django/db/backends/postgresql/base.py",
+      "line": 290,
+      "severity": null,
+      "why_it_matters": "the code and docs directly contradict each other, and settings shared across both drivers break.",
+      "suggested_fix": "choose one behaviour. Either correct the docs and test name (a loud error is arguably better), or drop the option silently and have `pool` return `None` on psycopg2."
+    },
+    {
+      "axis": "Spec",
+      "title": "5. **The `pool` dict is not faithfully passed to `ConnectionPool`**\n   - **Location:** `django/db/backends/postgresql/base.py:204-206`, `228-234`\n   - **Category:** (c) implemented but wrong\n   - **Spec:** S2: \"set \"pool\" in the OPTIONS part of your database configuration in DATABASES to be a dict to be passed to psycopg_pool.ConnectionPool\".\n   - **Scenario:** `\"pool\": {}` is falsy, so pooling is silently disabled, although an empty dict should mean \"use the defaults\". Putting `check`, `configure`, `open` or `kwargs` in the dict raises `TypeError: … got multiple values for keyword argument …`.\n   - **Why it matters:** the docs promise a pass-through and mention no reserved keys. `check` is the likeliest one for users to set.\n   - **Verified:** all five cases reproduced.\n   - **Fix:** treat only `None` and `False` as disabled. Let users override `check`. Chain or reject `configure`, `open` and `kwargs` with a clear `ImproperlyConfigured`, and document it.",
+      "file": "django/db/backends/postgresql/base.py",
+      "line": 204,
+      "severity": null,
+      "why_it_matters": "the docs promise a pass-through and mention no reserved keys. `check` is the likeliest one for users to set.",
+      "suggested_fix": "treat only `None` and `False` as disabled. Let users override `check`. Chain or reject `configure`, `open` and `kwargs` with a clear `ImproperlyConfigured`, and document it."
+    },
+    {
+      "axis": "Spec",
+      "title": "6. **With default settings, one worker can hit several dead pooled connections in a row**\n   - **Location:** `django/db/backends/postgresql/base.py:227-232`, `501-505`\n   - **Category:** (c) implemented but wrong\n   - **Spec:** S5, \"Persistent connections\": \"database errors affect at most one request per each application's worker thread; if the connection becomes unusable, the next request gets a fresh connection.\"\n   - **Scenario:** `\"pool\": True` with `CONN_HEALTH_CHECKS` at its default `False`, and the database restarts. The pool hands out each stale connection unchecked, so the next request gets another dead one. The comment \"The pool only returns healthy connections\" is only true when health checks are enabled.\n   - **Why it matters:** without a pool and with `CONN_MAX_AGE=0`, a restart is invisible to later requests. With the default pool, as many requests as the pool has connections can fail.\n   - **Verified:** a pool of 4 dead connections gave four consecutive `OperationalError`s and then recovered. There were no failures without a pool or with checks enabled.\n   - **Fix:** enable the check by default for pools, or document that `CONN_HEALTH_CHECKS` should be on, and correct the comment.",
+      "file": "django/db/backends/postgresql/base.py",
+      "line": 227,
+      "severity": null,
+      "why_it_matters": "without a pool and with `CONN_MAX_AGE=0`, a restart is invisible to later requests. With the default pool, as many requests as the pool has connections can fail.",
+      "suggested_fix": "enable the check by default for pools, or document that `CONN_HEALTH_CHECKS` should be on, and correct the comment."
+    },
+    {
+      "axis": "Spec",
+      "title": "7. **Session state leaks between requests, and the documented remedy is unavailable**\n   - **Location:** `django/db/backends/postgresql/base.py:391-397` (no reset on return), `404-408` (setup skipped when pooled); `docs/ref/databases.txt:248-271`\n   - **Category:** (a) partial\n   - **Spec:** S5, \"Persistent connections\": \"If you modify parameters such as the connection's isolation level or time zone, you should either restore Django's defaults …, or disable persistent connections.\" \"Optimizing PostgreSQL's configuration\": \"Django needs the following parameters for its database connections\".\n   - **Scenario:** with `CONN_MAX_AGE=0` and the pool on, a view runs `SET TIME ZONE 'Asia/Tokyo'` or changes the isolation level. The connection returns to the pool unchanged, and an unrelated request on any thread inherits it.\n   - **Why it matters:** the docs tie this caveat to persistent connections, which pooling rejects. Pool users get no warning, and the leak now crosses threads.\n   - **Verified:** the next pooled checkout still had `Asia/Tokyo` and the altered isolation level. Without a pool it was back to the defaults.\n   - **Fix:** at minimum, document it in the \"Connection pool\" section. Re-checking the time zone at checkout is cheap, since it reads a cached parameter status.",
+      "file": "django/db/backends/postgresql/base.py",
+      "line": 391,
+      "severity": null,
+      "why_it_matters": "the docs tie this caveat to persistent connections, which pooling rejects. Pool users get no warning, and the leak now crosses threads.",
+      "suggested_fix": "at minimum, document it in the \"Connection pool\" section. Re-checking the time zone at checkout is cheap, since it reads a cached parameter status."
+    },
+    {
+      "axis": "Spec",
+      "title": "8. **Undocumented restriction: `pool` with a non-zero `CONN_MAX_AGE` raises**\n   - **Location:** `django/db/backends/postgresql/base.py:209-212`; missing from `docs/ref/databases.txt:248-271` and `docs/ref/settings.txt:594-604`\n   - **Category:** (b) for the restriction, (a) for the missing docs\n   - **Spec:** S5, `CONN_MAX_AGE`: \"Use 0 to close database connections at the end of each request … and None for unlimited persistent database connections.\" Neither this nor S2 mentions an incompatibility.\n   - **Scenario:** a site with `CONN_MAX_AGE=60` or `None` adds `\"pool\": True`. The first database access raises `ImproperlyConfigured: Pooling doesn't support persistent connections.`\n   - **Why it matters:** the restriction is sensible, but sites already using persistent connections are likely adopters and will only discover it at runtime.\n   - **Verified:** reproduced for `60` and `None`.\n   - **Fix:** document it in the pool section and under `CONN_MAX_AGE`.",
+      "file": "django/db/backends/postgresql/base.py",
+      "line": 209,
+      "severity": null,
+      "why_it_matters": "the restriction is sensible, but sites already using persistent connections are likely adopters and will only discover it at runtime.",
+      "suggested_fix": "document it in the pool section and under `CONN_MAX_AGE`."
+    },
+    {
+      "axis": "Spec",
+      "title": "9. **Minimum `psycopg-pool` version is not stated or checked (minor)**\n   - **Location:** `django/db/backends/postgresql/base.py:228-234`; `docs/ref/databases.txt:270`; `tests/requirements/postgres.txt:3`\n   - **Category:** (a) partial\n   - **Spec:** S3: \"This option requires psycopg[pool] or psycopg-pool to be installed\".\n   - **Scenario:** the code always passes `check=`, and the test requirements ask for `psycopg-pool>=3.2.0`, but the docs give no minimum. An older installed pool would satisfy the docs and could fail with a raw `TypeError`.\n   - **Verified:** the mismatch between docs and test requirements is confirmed from source. That releases before 3.2 lack `check` is from general knowledge and was not verified offline.\n   - **Fix:** document `psycopg-pool` 3.2+.",
+      "file": "django/db/backends/postgresql/base.py",
+      "line": 228,
+      "severity": null,
+      "why_it_matters": null,
+      "suggested_fix": "document `psycopg-pool` 3.2+."
+    }
+  ]
+}

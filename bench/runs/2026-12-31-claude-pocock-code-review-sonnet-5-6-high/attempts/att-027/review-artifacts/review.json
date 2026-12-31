@@ -1,0 +1,51 @@
+{
+  "status": "complete",
+  "verdict": "not applicable",
+  "findings": [
+    {
+      "title": "**S1. Possible Duplicated Code: two removal rules** (judgement call, low). `weed/filer/redis2/universal_redis_store.go:216-217`, compared with `:237-250`\n\nThe new orphan path removes the member, re-checks the value key and restores the member. The expiry path, which predates this change, still does a bare removal:\n\n```go\nstore.Client.Del(ctx, store.getKey(string(path))).Result()\nstore.Client.ZRem(ctx, dirListKey, fileName).Result()\n```\n\nThe second commit's reasoning (a concurrent `InsertEntry` whose `ZAddNX` was a no-op) applies to the expiry removal too, and a reader can't tell why only one path guards against it. Keep the `Del` and replace the `ZRem` with `store.removeOrphanedDirectoryListMember(ctx, dirListKey, path, fileName)`, so both paths share one removal rule. This would not stop the `Del` itself from deleting a freshly written value, which is a separate, older race.",
+      "file": "weed/filer/redis2/universal_redis_store.go",
+      "line": 216,
+      "severity": "low",
+      "why_it_matters": "The second commit's reasoning (a concurrent `InsertEntry` whose `ZAddNX` was a no-op) applies to the expiry removal too, and a reader can't tell why only one path guards against it.",
+      "suggested_fix": "Keep the `Del` and replace the `ZRem` with `store.removeOrphanedDirectoryListMember(ctx, dirListKey, path, fileName)`, so both paths share one removal rule.",
+      "axis": "Standards"
+    },
+    {
+      "title": "**S2. Possible Duplicated Code: repeated test assertions** (judgement call, low). `weed/filer/redis2/universal_redis_store_test.go:95-101, 114-120, 136-142`\n\nThe same length-and-element check followed by a hand-written `t.Fatalf` repeats. It is only noise, with no behavioural risk. Use `assert.Equal(t, []string{\"alive\"}, names)` and its equivalents; `testify` is already used under `weed/filer`.",
+      "file": "weed/filer/redis2/universal_redis_store_test.go",
+      "line": 95,
+      "severity": "low",
+      "why_it_matters": "It is only noise, with no behavioural risk.",
+      "suggested_fix": "Use `assert.Equal(t, []string{\"alive\"}, names)` and its equivalents; `testify` is already used under `weed/filer`.",
+      "axis": "Standards"
+    },
+    {
+      "title": "**P1. Replica reads in `redis_cluster2` can permanently hide a live file** (high; opt-in configuration). `weed/filer/redis2/universal_redis_store.go:245-248`, with `:207-208`\n\n> \"A member cannot legitimately outlive a missing value\"\n>\n> \"Restore the member when the value is present again after the removal.\"\n\nWith `useReadOnly` or `routeByLatency` on (`redis_cluster_store.go:53-54`), `ZRangeByLex`, `GET` and `EXISTS` can be served by replicas, while `ZREM` and `ZADD` go to the master.\n\n1. `InsertEntry` writes the value and the member. They are in different slots and replicate independently.\n2. A listing sees the member on an up-to-date replica, but `GET` on a lagging one returns nil.\n3. `ZREM` removes the member on the master.\n4. `EXISTS` hits a lagging replica, returns 0, and nothing is restored.\n\nA file that exists can lose its index member and then never appear in listings. Before this change it was only skipped until the replica caught up. The entry stays unlisted until another `InsertEntry` on that path.\n\nRun the confirming `EXISTS` against the master (for `*redis.ClusterClient`, `MasterForKey(ctx, valueKey)`) and restore based on that answer.\n\nThe `filer.toml` scaffold names the first option `readOnly`, but the code reads `useReadOnly`. `routeByLatency` matches, so the documented config can reach this.",
+      "file": "weed/filer/redis2/universal_redis_store.go",
+      "line": 245,
+      "severity": "high",
+      "why_it_matters": "A file that exists can lose its index member and then never appear in listings. Before this change it was only skipped until the replica caught up.",
+      "suggested_fix": "Run the confirming `EXISTS` against the master (for `*redis.ClusterClient`, `MasterForKey(ctx, valueKey)`) and restore based on that answer.",
+      "axis": "Spec"
+    },
+    {
+      "title": "**P2. `UpdateEntry` can still recreate a value with no index member** (low to medium). `weed/filer/redis2/universal_redis_store.go:92-95`, with `:245-248`\n\n> \"`UpdateEntry` does not re-add it, so the loss persisted.\"\n\nThe restore only covers a value written before the `EXISTS`:\n\n1. The filer reads an existing entry ahead of an update.\n2. Its value key disappears (eviction, out-of-band `DEL` or TTL expiry).\n3. A listing runs: `GET` is nil, then `ZREM`, then `EXISTS` returns 0.\n4. `UpdateEntry` `SET`s the value and never `ZADD`s it.\n\nThe entry is readable by path but missing from listings, and `DeleteFolderChildren` will not delete it. Before this change the old member stayed, so the rewritten value was listed again. The window is narrow, and a rewritten plain TTL entry that keeps its old `Crtime` past the deadline is logically expired anyway.\n\nHave `UpdateEntry` also `ZAddNX` the name, with the same super-large-directory and empty-name guards as `InsertEntry` (for example by delegating to it).",
+      "file": "weed/filer/redis2/universal_redis_store.go",
+      "line": 92,
+      "severity": "low-medium",
+      "why_it_matters": "The entry is readable by path but missing from listings, and `DeleteFolderChildren` will not delete it. Before this change the old member stayed, so the rewritten value was listed again.",
+      "suggested_fix": "Have `UpdateEntry` also `ZAddNX` the name, with the same super-large-directory and empty-name guards as `InsertEntry` (for example by delegating to it).",
+      "axis": "Spec"
+    },
+    {
+      "title": "**P3. A failed restore is never retried** (low). `weed/filer/redis2/universal_redis_store.go:238-240, 250`\n\n> \"a failed repair is retried on the next listing and must not fail the listing itself.\"\n\nThat holds only for a `ZREM` that was never applied. Once the member is removed, no later listing can see it, so a failed restore is permanent until another `InsertEntry` on that path. If a concurrent insert has recreated the value, any of these loses it:\n\n- `ZAddNX` fails (timeout or failover). The error is discarded and not logged.\n- `ZREM` is applied but its reply is lost, so the function returns before checking the value.\n- The process stops between the calls.\n\nRun the existence check even when `ZREM` returns an error, and retry or at least log a failed `ZAddNX`. A process crash between the calls stays possible without atomicity. Request cancellation is not a concern on the normal filer path, because `FilerStoreWrapper.ListDirectoryEntries` uses `context.WithoutCancel`.",
+      "file": "weed/filer/redis2/universal_redis_store.go",
+      "line": 238,
+      "severity": "low",
+      "why_it_matters": "Once the member is removed, no later listing can see it, so a failed restore is permanent until another `InsertEntry` on that path.",
+      "suggested_fix": "Run the existence check even when `ZREM` returns an error, and retry or at least log a failed `ZAddNX`. A process crash between the calls stays possible without atomicity.",
+      "axis": "Spec"
+    }
+  ]
+}
