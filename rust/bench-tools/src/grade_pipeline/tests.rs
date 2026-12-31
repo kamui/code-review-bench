@@ -72,7 +72,8 @@ esac"#
     );
     script(
         "adapter",
-        r#"test "$HOME" = "$PWD/home"
+        r#"test $# -eq 5
+test "$HOME" = "$PWD/home"
 test -f clean-context.json
 test ! -e .git
 input=$(cat)

@@ -54,7 +54,7 @@ pub struct Options {
 }
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
-enum ResponseId {
+pub(crate) enum ResponseId {
     Native(String),
     Ordinal(String),
 }
@@ -506,7 +506,7 @@ fn read_rollout(path: PyPath) -> Result<Rollout, String> {
     Ok(rollout)
 }
 
-fn response_id(
+pub(crate) fn response_id(
     payload: &Object,
     ordinal: Option<&Value>,
     location: &str,

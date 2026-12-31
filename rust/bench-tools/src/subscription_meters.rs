@@ -153,6 +153,15 @@ pub(crate) fn stored_expiry(env: &[(String, String)]) -> Option<f64> {
     expiry_seconds(get(get(&credentials, "claudeAiOauth"), "expiresAt"))
 }
 
+/// In a debug build, `.claude/usage-reading.json` in the home stands in for the usage endpoint's answer, so a test
+/// can run a whole command with a fake sign-in. Installs are release builds, which always ask the endpoint.
+fn stand_in_reading(env: &[(String, String)]) -> Option<String> {
+    let (_, home) = env
+        .iter()
+        .find(|(name, _)| cfg!(debug_assertions) && name == "HOME")?;
+    std::fs::read_to_string(Path::new(home).join(".claude/usage-reading.json")).ok()
+}
+
 fn claude(pinned: &Pinned, env: &[(String, String)], usage: &mut Object) -> Result<(), Unreadable> {
     let credentials = credentials(env)?;
     let oauth = get(&credentials, "claudeAiOauth");
@@ -167,6 +176,9 @@ fn claude(pinned: &Pinned, env: &[(String, String)], usage: &mut Object) -> Resu
         .into();
     let body = retried(
         || {
+            if let Some(reading) = stand_in_reading(env) {
+                return Ok(reading);
+            }
             let mut response = agent
                 .get("https://api.anthropic.com/api/oauth/usage")
                 .header("Authorization", format!("Bearer {token}"))

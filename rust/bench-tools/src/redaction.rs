@@ -96,7 +96,7 @@ static FIELDS: LazyLock<[Field; 6]> = LazyLock::new(|| {
         ),
         field(
             b"The user",
-            r#"(The user(?:'|\\*\\u0027|’)s email address is )([A-Za-z0-9._%+-]{1,128}@[A-Za-z0-9.-]{0,253}[A-Za-z0-9])"#,
+            r#"(The user(?:'|’|\\*\\u(?:0027|2019))s email address is )([A-Za-z0-9._%+-]{1,128}@[A-Za-z0-9.-]{0,253}[A-Za-z0-9])"#,
             EMAIL,
         ),
         field(
@@ -271,20 +271,27 @@ fn chain(
 
 /// A private value in any form [`written_forms`] matches, and what replaces it.
 #[derive(Clone, Debug)]
-struct Literal {
+pub(crate) struct Literal {
     forms: Regex,
     replacement: Vec<u8>,
 }
 
 /// A pattern for `value` as written plainly or in a form a program or a person may give it: ASCII letters in either
-/// case, and each other byte optionally after any number of backslashes, as in a regular expression or a string
-/// escaped one or more times, or percent-encoded, as in a URL.
+/// case, any ASCII byte as the `\u00` escape of a JSON string, and each byte that is no letter or digit optionally
+/// after any number of backslashes, as in a regular expression or a string escaped one or more times, or
+/// percent-encoded, as in a URL.
 fn written_forms(value: &[u8]) -> String {
     let forms: String = value
         .iter()
         .map(|byte| {
+            let (lower, upper) = (byte.to_ascii_lowercase(), byte.to_ascii_uppercase());
             if byte.is_ascii_alphanumeric() {
-                char::from(*byte).to_string()
+                format!(
+                    r"(?:{}|\\+u00(?:{lower:02x}|{upper:02x}))",
+                    char::from(*byte)
+                )
+            } else if byte.is_ascii() {
+                format!(r"(?:\\*(?:\x{byte:02x}|%{byte:02x})|\\+u00{byte:02x})")
             } else {
                 format!(r"\\*(?:\x{byte:02x}|%{byte:02x})")
             }
@@ -298,14 +305,14 @@ fn compiled(pattern: &str) -> Regex {
 }
 
 impl Literal {
-    fn new(value: &[u8], replacement: &[u8]) -> Self {
+    pub(crate) fn new(value: &[u8], replacement: &[u8]) -> Self {
         Self {
             forms: compiled(&written_forms(value)),
             replacement: replacement.to_vec(),
         }
     }
 
-    fn rewrite(&self, data: &[u8]) -> Option<Vec<u8>> {
+    pub(crate) fn rewrite(&self, data: &[u8]) -> Option<Vec<u8>> {
         let mut out: Option<Vec<u8>> = None;
         let mut copied = 0;
         for found in self.forms.find_iter(data) {

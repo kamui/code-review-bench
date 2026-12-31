@@ -770,6 +770,27 @@ pub fn check(options: &Options) -> P<Outcome> {
     Ok(Outcome::lines(&failures, 1))
 }
 
+/// `clone` that keeps `reserve_gib` free, or the default when `None`, under the lock `prepare` allocates under.
+pub(crate) fn clone_within_reserve(
+    options: &Options,
+    out: &Path,
+    reserve_gib: Option<&str>,
+) -> P<Outcome> {
+    let target = load_target(&options.target, None)?;
+    if !mirror_path(&options.cache_root, &target).is_dir() {
+        return clone(options, out);
+    }
+    let _lock = allocation_lock(&options.cache_root, nix::fcntl::FlockArg::LockExclusive)?;
+    let mut config = Cache::of(&target)?;
+    config.build.clear();
+    let needed = space_needed(&target, &config, &options.cache_root)?;
+    let refusal = refusal_with(out, needed, reserve_of(reserve_gib)?)?;
+    if !refusal.is_empty() {
+        return Ok(Outcome::lines(&refusal, 1));
+    }
+    clone(options, out)
+}
+
 pub fn clone(options: &Options, out: &Path) -> P<Outcome> {
     let target = load_target(&options.target, None)?;
     let out = absolute(out)?;
@@ -1187,15 +1208,18 @@ fn free_space(path: &Path) -> P<u64> {
 
 /// `BENCH_DISK_RESERVE_GIB` in bytes, 20 GiB when unset.
 fn reserve_bytes() -> P<u64> {
-    let raw = std::env::var("BENCH_DISK_RESERVE_GIB").ok();
-    let reserve = match &raw {
+    reserve_of(std::env::var("BENCH_DISK_RESERVE_GIB").ok().as_deref())
+}
+
+fn reserve_of(raw: Option<&str>) -> P<u64> {
+    let reserve = match raw {
         None => DEFAULT_RESERVE_GIB,
         Some(raw) => raw.trim().parse::<f64>().unwrap_or(-1.0),
     };
     if !(0.0..f64::INFINITY).contains(&reserve) {
         return Err(format!(
             "BENCH_DISK_RESERVE_GIB is not a non-negative number: {}",
-            text(raw.as_deref().unwrap_or_default()).py_repr()
+            text(raw.unwrap_or_default()).py_repr()
         ));
     }
     Ok((reserve * GIB) as u64)
@@ -1203,7 +1227,10 @@ fn reserve_bytes() -> P<u64> {
 
 /// The refusal when writing `needed` bytes at `out` would leave less than the reserve free.
 pub(crate) fn reserve_refusal(out: &Path, needed: u64) -> P<Vec<String>> {
-    let reserve = reserve_bytes()?;
+    refusal_with(out, needed, reserve_bytes()?)
+}
+
+fn refusal_with(out: &Path, needed: u64, reserve: u64) -> P<Vec<String>> {
     let mut existing = absolute(out)?;
     while !existing.is_dir() {
         existing = existing
