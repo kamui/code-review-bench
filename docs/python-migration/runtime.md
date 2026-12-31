@@ -217,9 +217,10 @@ it. No check reads it as permission: the queue still requires the frozen pin.
 
 ### Run amendments
 
-A run amendment is the one deviation that changes what a frozen run may do. With the owner's approval it moves
-the run to another `bench-tools` build, raises its spend cap, or both. `runtimes.frozen.json` and `manifest.json`
-stay as frozen. Write it by hand as `deviations/run-amendment.v1.json`, then `v2` and so on:
+A run amendment can move a frozen run to another `bench-tools` build, raise its spend cap, or raise its
+replacement cap. The owner can approve several of these changes in one amendment. Preserve the frozen
+`runtimes.frozen.json` and `manifest.json`. Write the amendment as `deviations/run-amendment.v1.json`,
+then `v2` and so on.
 
 ```json
 {
@@ -241,7 +242,10 @@ stay as frozen. Write it by hand as `deviations/run-amendment.v1.json`, then `v2
   nothing else.
 - Each `from` must be the value in force: `runtimes.frozen.json` or the manifest for v1, else the latest earlier
   amendment that changed it. `to` is a pin as `runtime pin` prints it.
-- Only `caps.spend_usd` can change, and only upward.
+- `caps.spend_usd` and `caps.replacements` may each rise. For example,
+  `"caps": {"replacements": {"from": 10, "to": 30}}` grants 20 additional replacements and increases
+  `max_attempts` by 20. It preserves the spend cap. Replacement counts must be nonnegative JSON integers.
+  The runner derives `max_attempts` from the frozen limit and the approved increases.
 - `authorization.by` must be `owner`, with the date and the owner's words.
 
 The last `to` is the run's pin. `run-cell`, its launch and `--status`, `file-attempt`, the skill runners and
@@ -254,7 +258,8 @@ amendment refuses all of these and names the file. The checks live in `rust/benc
 Only builds that contain `run_amendment` read amendments. An older build ignores them and keeps running the run at
 its frozen pin and frozen cap. So a raised cap on a run pinned to an older build does nothing until an amendment also
 moves the run to a build that reads amendments, in the same amendment or an earlier one. Run the amended run only
-with that build: select it in the store, and set the queue's `runtimes` to the amended pins.
+with that build: select it in the store, and set the queue's `runtimes` to the amended pins. Builds that
+support only spend and runtime amendments refuse an amendment containing `caps.replacements`.
 
 To run an amended run from a queue:
 
