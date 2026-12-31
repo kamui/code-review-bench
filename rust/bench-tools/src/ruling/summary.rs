@@ -1940,25 +1940,24 @@ impl Summary {
 /// The owner's words as the sheet holds them. Its readers take a line that starts with `Ruling: ` for an entry, so a
 /// line that quotes one is marked as a quotation.
 fn quoted(words: &Value) -> Value {
-    let header = |line: &&str| line.starts_with("Ruling: ");
     let Some(said) = words.as_str() else {
         return words.clone();
     };
-    let lines = pytext::splitlines(said);
-    if !lines.iter().any(header) {
-        return words.clone();
+    let mut marked = String::new();
+    let mut rest = said;
+    for line in pytext::splitlines(said) {
+        let (ending, after) = rest
+            .split_once(line)
+            .expect("splitlines returns slices of its text");
+        marked.push_str(ending);
+        if line.starts_with("Ruling: ") {
+            marked.push_str("> ");
+        }
+        marked.push_str(line);
+        rest = after;
     }
-    let lines: Vec<String> = lines
-        .iter()
-        .map(|line| {
-            if header(line) {
-                format!("> {line}")
-            } else {
-                line.to_string()
-            }
-        })
-        .collect();
-    pyvalue::text(&lines.join("\n"))
+    marked.push_str(rest);
+    pyvalue::text(&marked)
 }
 
 /// `precedents(pairs, decision_type, exclude, root)`: the sheet of current-reading owner rulings of a type, without

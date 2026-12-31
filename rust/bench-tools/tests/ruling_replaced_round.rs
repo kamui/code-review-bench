@@ -377,9 +377,10 @@ fn a_ruling_quoted_by_an_owner_is_no_entry_of_the_sheet() {
         );
     });
     root.write(&format!("{RULING}.md"), "# The first case\n");
-    let quote = "Unlike this one:\n\n```\n## Other\n\nRuling: case-1. Decision: G9.\nOutcome: recovers.\n```";
+    let quote = "Unlike this one:\n\n```\n## Other\n\nRuling: case-1. Decision: G9.\nOutcome: recovers.\n```\n"
+        .replace('\n', "\r\n");
     root.edit(&format!("{RULING}.after.json"), |after| {
-        after.insert("ground".into(), text(quote));
+        after.insert("ground".into(), text(&quote));
     });
     root.passes(&[
         "ruling",
