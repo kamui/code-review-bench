@@ -1061,12 +1061,20 @@ enum Event {
     Archived(usize, PathBuf, Option<R<Value>>),
 }
 
+enum Quota {
+    Ready,
+    Renewed,
+    Blocked,
+}
+
 /// What `launch` did with the row at the head of the queue.
 enum Launched {
     /// The row left the queue, with the dispatch to start when it reserved one.
     Left(Option<Job>),
     /// The row stays for an active reservation to settle or for the plan's quota.
     Waits,
+    /// Sign-in was renewed. Recheck the row after handling any worker completions.
+    Renewed,
 }
 
 struct Job {
@@ -1657,12 +1665,11 @@ impl<'e> Controller<'e> {
             && matches!(self.gate.verdict(&renewed, moment), Ok((None, _)))
     }
 
-    /// False when the plan's meters stop launches. With `signInWaitSeconds`, an expiring sign-in that is the only
-    /// stop holds launches without stopping the queue: once no session runs, the coordinator reads the meters every
-    /// five minutes until a person renews the sign-in or the wait runs out.
-    fn within_quota(&mut self) -> R<bool> {
+    /// With `signInWaitSeconds`, an expiring sign-in alone holds launches without stopping the queue.
+    /// Once no session runs, check every five minutes until someone renews it or the wait runs out.
+    fn within_quota(&mut self) -> R<Quota> {
         let Some(mut reason) = self.quota() else {
-            return Ok(true);
+            return Ok(Quota::Ready);
         };
         let deadline = self.effects.elapsed() + self.sign_in_wait.unwrap_or_default();
         let mut announced = false;
@@ -1672,7 +1679,7 @@ impl<'e> Controller<'e> {
                 break;
             }
             if !self.active.is_empty() || !self.unmapped.is_empty() {
-                return Ok(false);
+                return Ok(Quota::Blocked);
             }
             if !announced {
                 say(&format!(
@@ -1686,13 +1693,13 @@ impl<'e> Controller<'e> {
             }
             match self.quota() {
                 Some(stop) => reason = stop,
-                None if self.effects.elapsed() < deadline => return Ok(true),
+                None if self.effects.elapsed() < deadline => return Ok(Quota::Renewed),
                 None => break,
             }
         }
         say(&format!("Stopped at the plan's quota: {reason}"));
         self.block(QUOTA_STOPPED, reason, 4)?;
-        Ok(false)
+        Ok(Quota::Blocked)
     }
 
     fn reviews(&self, index: usize) -> &[Value] {
@@ -2285,8 +2292,10 @@ impl<'e> Controller<'e> {
         if !self.fundable(budget, settled)? {
             return Ok(Launched::Left(None));
         }
-        if !self.within_quota()? {
-            return Ok(Launched::Waits);
+        match self.within_quota()? {
+            Quota::Ready => {}
+            Quota::Blocked => return Ok(Launched::Waits),
+            Quota::Renewed => return Ok(Launched::Renewed),
         }
         let (run, target) = self.batch(index);
         self.check_inputs(index)?;
@@ -2509,7 +2518,9 @@ impl<'e> Controller<'e> {
             Ok(quote) => self.fundable(quote.budget, quote.settled),
             Err(error) => Err(error),
         };
-        if self.guarded("Queue budget", funded)? == Some(true) && self.within_quota()? {
+        if self.guarded("Queue budget", funded)? == Some(true)
+            && !matches!(self.within_quota()?, Quota::Blocked)
+        {
             let started = self.effects.elapsed();
             let outcome = self.preflight(workers);
             let seconds = self.effects.elapsed() - started;
@@ -2564,7 +2575,12 @@ impl<'e> Controller<'e> {
     /// The dispatches to start for prepared rows at the head of the queue. They start before finished sessions are
     /// mapped, so a slot does not stand idle through a `grade map`. One worker maps each batch before the next
     /// launch.
-    fn launches(&mut self, limit: Option<usize>, workers: usize) -> R<Vec<Job>> {
+    fn launches(
+        &mut self,
+        limit: Option<usize>,
+        workers: usize,
+        events: &mpsc::Receiver<Event>,
+    ) -> R<Vec<Job>> {
         let mut jobs = Vec::new();
         while let Some(&index) = self.queue.front() {
             if self.stopped.is_some()
@@ -2587,6 +2603,7 @@ impl<'e> Controller<'e> {
             let label = self.label(index);
             match self.guarded(&label, outcome)? {
                 Some(Launched::Waits) => break,
+                Some(Launched::Renewed) => self.finish_ready(None, events)?,
                 Some(Launched::Left(job)) => {
                     self.queue.pop_front();
                     self.prepared.remove(&index);
@@ -2675,7 +2692,7 @@ impl<'e> Controller<'e> {
                             let _ = sender.send(Event::Prepared(index, code));
                         });
                     }
-                    let launched = self.launches(limit, workers)?;
+                    let launched = self.launches(limit, workers, &events)?;
                     if launched.is_empty() {
                         break;
                     }

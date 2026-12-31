@@ -54,6 +54,8 @@ struct Script {
     session_errors: HashMap<String, (usize, &'static str)>,
     /// After this many sleeps, the stored Claude sign-in expires at this moment instead.
     renewed_after: Option<(usize, f64)>,
+    /// A preparation that fails while the coordinator waits for sign-in.
+    panic_during_wait: Option<mpsc::Sender<Event>>,
     /// How long each session lasts, and each `grade map` and `grade map-empty`.
     hold: Duration,
     map_hold: Duration,
@@ -82,6 +84,7 @@ impl Default for Script {
             rewrite_after: None,
             session_errors: HashMap::new(),
             renewed_after: None,
+            panic_during_wait: None,
             hold: Duration::ZERO,
             map_hold: Duration::ZERO,
         }
@@ -102,6 +105,7 @@ struct Fake {
     dispatch_before_mapping: Option<PathBuf>,
     /// Panic in t2's step, optionally while t1's dispatch is running.
     panic_step: Option<(&'static str, bool)>,
+    panic_injected: AtomicBool,
     step_started: Condvar,
     /// This target's preflight ends only once this many preflights have started.
     preflight_outlasts: Option<(&'static str, usize)>,
@@ -133,6 +137,7 @@ impl Fake {
                     std::thread::sleep(Duration::from_millis(1));
                 }
             }
+            self.panic_injected.store(true, Ordering::SeqCst);
             panic!("injected {step} panic");
         }
     }
@@ -532,6 +537,9 @@ impl Effects for Fake {
     fn sleep(&self, seconds: f64) {
         *self.clock.lock().unwrap() += seconds;
         let mut script = self.script.lock().unwrap();
+        if let Some(sender) = script.panic_during_wait.take() {
+            sender.send(Event::Prepared(1, None)).unwrap();
+        }
         if let Some(("sleep", path, contents)) = &script.rewrite_after {
             write(path, contents);
         }
@@ -649,6 +657,7 @@ impl Bench {
                 archive_overlap: None,
                 dispatch_before_mapping: None,
                 panic_step: None,
+                panic_injected: AtomicBool::new(false),
                 step_started: Condvar::new(),
                 preflight_outlasts: None,
                 running: Mutex::new(0),
@@ -1089,6 +1098,7 @@ fn background_panic(step: &'static str, concurrent: bool) {
     let (mut bench, code) = result
         .recv_timeout(Duration::from_secs(10))
         .expect("queue hung after worker panic");
+    assert!(bench.fake.panic_injected.load(Ordering::SeqCst));
     assert_eq!(code, Ok(2));
     assert_eq!(state(&bench), "failed");
     assert!(reason(&bench).contains(&format!("{RUN}/t2: {step} panicked")));
@@ -1517,11 +1527,11 @@ fn buffered_failures_stop_a_prepared_replacement_before_reservation() {
             }
         };
         prepare(&mut controller);
-        let jobs = controller.launches(None, 2).unwrap();
+        let (sender, events) = mpsc::channel();
+        let jobs = controller.launches(None, 2, &events).unwrap();
         assert_eq!(jobs.len(), 2);
         prepare(&mut controller);
         assert!(controller.prepared.contains(&2));
-        let (sender, events) = mpsc::channel();
         for job in jobs {
             let code = bench
                 .fake
@@ -1533,7 +1543,7 @@ fn buffered_failures_stop_a_prepared_replacement_before_reservation() {
         let first = events.recv().unwrap();
         controller.finish_ready(Some(first), &events).unwrap();
         assert!(controller.stopped.is_some());
-        assert!(controller.launches(None, 2).unwrap().is_empty());
+        assert!(controller.launches(None, 2, &events).unwrap().is_empty());
         assert!(!bench.attempt("t3", 1).join("reservation.json").exists());
         assert!(controller.map_next().unwrap());
         assert!(!controller.map_next().unwrap());
@@ -2675,6 +2685,37 @@ fn a_blocked_archive_is_recovered_before_the_replacement_runs() {
         let receipt = read_json(&archives.join(format!("attempt-{number}/evidence.json"))).unwrap();
         checked(&bench.root, field(&receipt, "archive").unwrap()).unwrap();
     }
+}
+
+#[test]
+fn a_prepare_panic_during_sign_in_stops_the_waiting_launch() {
+    let bench = Bench::new(
+        &["t1", "t2"],
+        &format!(r#""signInWaitSeconds": 3600, {CLAUDE}"#),
+    );
+    let (sender, events) = mpsc::channel();
+    let now = bench.fake.now();
+    {
+        let mut script = bench.script();
+        script.expires = Some((now + 1900.0) * 1000.0);
+        script.meters_after_prepare = Some(Ok(10.0));
+        script.renewed_after = Some((1, (now + 36000.0) * 1000.0));
+        script.panic_during_wait = Some(sender);
+    }
+    let run = bench.configuration(None, 2, None).unwrap();
+    let mut controller = Controller::new(&bench.fake, &run).unwrap();
+    controller.resume(None, 2).unwrap();
+    let jobs = controller.prefetch(None, 2).unwrap();
+    assert_eq!(jobs.len(), 2);
+    let (index, job) = &jobs[0];
+    let code = bench
+        .fake
+        .step(&job.args, &job.log, &controller.client_path);
+    controller.prepared_with(*index, code).unwrap();
+    assert!(controller.launches(None, 2, &events).unwrap().is_empty());
+    assert!(bench.script().panic_during_wait.is_none());
+    assert!(reason(&bench).contains(&format!("{RUN}/t2: prepare panicked")));
+    assert_eq!(bench.reservations(), [] as [PathBuf; 0]);
 }
 
 #[test]
