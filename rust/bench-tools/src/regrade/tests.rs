@@ -54,6 +54,10 @@ struct Script {
     session_errors: HashMap<String, (usize, &'static str)>,
     /// After this many sleeps, the stored Claude sign-in expires at this moment instead.
     renewed_after: Option<(usize, f64)>,
+    /// A preparation that fails while the coordinator waits for sign-in.
+    panic_during_wait: Option<mpsc::Sender<Event>>,
+    /// A preparation that fails during a successful meter refresh.
+    panic_during_read: Option<mpsc::Sender<Event>>,
     /// How long each session lasts, and each `grade map` and `grade map-empty`.
     hold: Duration,
     map_hold: Duration,
@@ -82,6 +86,8 @@ impl Default for Script {
             rewrite_after: None,
             session_errors: HashMap::new(),
             renewed_after: None,
+            panic_during_wait: None,
+            panic_during_read: None,
             hold: Duration::ZERO,
             map_hold: Duration::ZERO,
         }
@@ -100,6 +106,9 @@ struct Fake {
     prepare_together: usize,
     archive_overlap: Option<(Mutex<[bool; 2]>, Condvar)>,
     dispatch_before_mapping: Option<PathBuf>,
+    /// Panic in t2's step, optionally while t1's dispatch is running.
+    panic_step: Option<(&'static str, bool)>,
+    panic_injected: AtomicBool,
     step_started: Condvar,
     /// This target's preflight ends only once this many preflights have started.
     preflight_outlasts: Option<(&'static str, usize)>,
@@ -117,6 +126,25 @@ struct Fake {
 }
 
 impl Fake {
+    fn panic_if_requested(&self, step: &str, target: &OsStr) {
+        if let Some((wanted, concurrent)) = self.panic_step
+            && step == wanted
+            && target == "t2"
+        {
+            if concurrent {
+                let start = Instant::now();
+                while !self.calls("dispatch").iter().any(|args| {
+                    Path::new(&argument(args, "--key")).ends_with("t1/attempt-1/key.json")
+                }) {
+                    assert!(start.elapsed() < Duration::from_secs(5), "t1 never started");
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            }
+            self.panic_injected.store(true, Ordering::SeqCst);
+            panic!("injected {step} panic");
+        }
+    }
+
     fn calls(&self, step: &str) -> Vec<Vec<String>> {
         self.calls
             .lock()
@@ -170,6 +198,7 @@ impl Fake {
         };
         std::fs::create_dir_all(argument("--work").unwrap()).unwrap();
         let target = argument("--target").unwrap();
+        self.panic_if_requested("prepare", target.as_os_str());
         if target == Path::new("t12") {
             self.meet_archive(false)?;
         }
@@ -219,6 +248,18 @@ impl Fake {
             "{target}-{}",
             attempt.file_name().unwrap().to_str().unwrap()
         );
+        self.panic_if_requested("dispatch", OsStr::new(&target));
+        if self.panic_step.is_some() && target == "t1" {
+            let start = Instant::now();
+            let status = self.root.join("queue/q/status.json");
+            while text(&read_json(&status).unwrap(), "state").unwrap() != "failed" {
+                assert!(
+                    start.elapsed() < Duration::from_secs(5),
+                    "queue did not stop"
+                );
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
         if self.together > 1 {
             let mut running = self.running.lock().unwrap();
             *running += 1;
@@ -439,6 +480,7 @@ impl Effects for Fake {
     }
 
     fn archive(&self, root: &Path, attempt: &Path, archives: &Path) -> R<Value> {
+        self.panic_if_requested("archive", attempt.parent().unwrap().file_name().unwrap());
         self.meet_archive(true).map_err(|error| error.to_string())?;
         archive(root, attempt, archives)
     }
@@ -450,8 +492,11 @@ impl Effects for Fake {
     fn meters(&self, clients: &[Pinned], path: &OsStr) -> Result<Value, Unreadable> {
         assert!(path.to_string_lossy().contains("client-bin"));
         self.reads.fetch_add(1, Ordering::SeqCst);
-        let script = self.script.lock().unwrap();
+        let mut script = self.script.lock().unwrap();
         *self.clock.lock().unwrap() += script.meter_delay;
+        if let Some(sender) = script.panic_during_read.take() {
+            sender.send(Event::Prepared(1, None)).unwrap();
+        }
         match script.usage.clone() {
             Ok(percent) if clients.first().is_some_and(|c| c.name == "antigravity") => {
                 assert!(clients[0].path.ends_with("client-bin/agy"));
@@ -498,6 +543,9 @@ impl Effects for Fake {
     fn sleep(&self, seconds: f64) {
         *self.clock.lock().unwrap() += seconds;
         let mut script = self.script.lock().unwrap();
+        if let Some(sender) = script.panic_during_wait.take() {
+            sender.send(Event::Prepared(1, None)).unwrap();
+        }
         if let Some(("sleep", path, contents)) = &script.rewrite_after {
             write(path, contents);
         }
@@ -614,6 +662,8 @@ impl Bench {
                 prepare_together: 1,
                 archive_overlap: None,
                 dispatch_before_mapping: None,
+                panic_step: None,
+                panic_injected: AtomicBool::new(false),
                 step_started: Condvar::new(),
                 preflight_outlasts: None,
                 running: Mutex::new(0),
@@ -1037,6 +1087,116 @@ fn a_reservation_without_a_receipt_stays_unsettled() {
     assert_eq!(bench.dispatched(), ["t1"]);
 }
 
+fn background_panic(step: &'static str, concurrent: bool) {
+    let targets: &[_] = match (concurrent, step) {
+        (false, _) => &["t2"],
+        (true, "archive") => &["t1", "t2"],
+        (true, _) => &["t1", "t2", "t3"],
+    };
+    let mut bench = Bench::new(targets, CLAUDE);
+    bench.fake.panic_step = Some((step, concurrent));
+    // A scoped test thread would wait forever on a missing completion event.
+    let (done, result) = mpsc::channel();
+    std::thread::spawn(move || {
+        let code = bench.run_with(None, 2, None);
+        let _ = done.send((bench, code));
+    });
+    let (mut bench, code) = result
+        .recv_timeout(Duration::from_secs(10))
+        .expect("queue hung after worker panic");
+    assert!(bench.fake.panic_injected.load(Ordering::SeqCst));
+    assert_eq!(code, Ok(2));
+    assert_eq!(state(&bench), "failed");
+    assert!(reason(&bench).contains(&format!("{RUN}/t2: {step} panicked")));
+    assert!(!bench.attempt("t3", 1).join("reservation.json").exists());
+    if concurrent {
+        assert_eq!(bench.rows()[0].1, "mapped");
+        assert!(field(&list(&bench.status(), "batches").unwrap()[0], "evidence").is_ok());
+    }
+    bench.fake.panic_step = None;
+    let attempt = bench.attempt("t2", 1);
+    match step {
+        "prepare" => {
+            assert!(!attempt.join("reservation.json").exists());
+            assert_eq!(bench.rows()[usize::from(concurrent)].1, "prepare-failed");
+        }
+        "dispatch" => {
+            assert!(attempt.join("reservation.json").exists());
+            assert!(!attempt.join("budget-resolution.json").exists());
+            assert_eq!(
+                dumps(field(&bench.status(), "outstandingReservations").unwrap()),
+                "1"
+            );
+            if concurrent {
+                // A late receipt would normally make an overloaded session eligible for retry.
+                write(&attempt.join("work/stdout.txt"), OVERLOADED);
+                write(
+                    &attempt.join("work/dispatch.json"),
+                    r#"{"exit_code":1,"verdicts_present":false,"audit_violations":[],"usage":{"high":1}}"#,
+                );
+                // A different queue path is still the same attempt.
+                let moved = bench.directory.with_file_name("moved");
+                std::fs::rename(&bench.directory, &moved).unwrap();
+                bench.directory = moved;
+            }
+            let launched = bench.dispatched();
+            assert_eq!(bench.run(), Ok(1));
+            assert_eq!(bench.dispatched(), launched);
+            assert!(!bench.attempt("t2", 1).join("disposition.json").exists());
+            assert_eq!(
+                dumps(field(&bench.status(), "outstandingReservations").unwrap()),
+                "1"
+            );
+            assert_eq!(
+                Usd::of(field(&bench.status(), "reservedUsd").unwrap()).unwrap(),
+                usd("3")
+            );
+            if concurrent {
+                std::fs::create_dir_all(bench.attempt("t2", 2)).unwrap();
+                assert_eq!(bench.run(), Ok(0));
+                assert_eq!(spent(&bench), usd("4"));
+            }
+        }
+        "archive" => {
+            assert_eq!(bench.rows()[usize::from(concurrent)].1, "mapped");
+            let launched = bench.dispatched();
+            assert_eq!(bench.run(), Ok(0));
+            assert_eq!(bench.dispatched(), launched);
+        }
+        _ => unreachable!(),
+    }
+}
+
+#[test]
+fn prepare_panic() {
+    background_panic("prepare", false);
+}
+
+#[test]
+fn prepare_panic_during_dispatch() {
+    background_panic("prepare", true);
+}
+
+#[test]
+fn dispatch_panic() {
+    background_panic("dispatch", false);
+}
+
+#[test]
+fn dispatch_panic_during_dispatch() {
+    background_panic("dispatch", true);
+}
+
+#[test]
+fn archive_panic() {
+    background_panic("archive", false);
+}
+
+#[test]
+fn archive_panic_during_dispatch() {
+    background_panic("archive", true);
+}
+
 #[test]
 fn a_restart_settles_a_dispatched_attempt_once_and_continues() {
     let bench = Bench::new(&["t1", "t2", "t3"], CLAUDE);
@@ -1373,21 +1533,29 @@ fn buffered_failures_stop_a_prepared_replacement_before_reservation() {
             }
         };
         prepare(&mut controller);
-        let jobs = controller.launches(None, 2).unwrap();
-        assert_eq!(jobs.len(), 2);
+        let (sender, events) = mpsc::channel();
+        let first = controller.next_dispatch(None, 2, &events).unwrap().unwrap();
+        assert!(!bench.attempt("t2", 1).join("reservation.json").exists());
+        let second = controller.next_dispatch(None, 2, &events).unwrap().unwrap();
         prepare(&mut controller);
         assert!(controller.prepared.contains(&2));
-        let (sender, events) = mpsc::channel();
-        for job in jobs {
+        for job in [first, second] {
             let code = bench
                 .fake
                 .step(&job.args, &job.log, &controller.client_path);
-            sender.send(Event::Dispatched(job.attempt, code)).unwrap();
+            sender
+                .send(Event::Dispatched(job.attempt, Some(code)))
+                .unwrap();
         }
         let first = events.recv().unwrap();
         controller.finish_ready(Some(first), &events).unwrap();
         assert!(controller.stopped.is_some());
-        assert!(controller.launches(None, 2).unwrap().is_empty());
+        assert!(
+            controller
+                .next_dispatch(None, 2, &events)
+                .unwrap()
+                .is_none()
+        );
         assert!(!bench.attempt("t3", 1).join("reservation.json").exists());
         assert!(controller.map_next().unwrap());
         assert!(!controller.map_next().unwrap());
@@ -2529,6 +2697,53 @@ fn a_blocked_archive_is_recovered_before_the_replacement_runs() {
         let receipt = read_json(&archives.join(format!("attempt-{number}/evidence.json"))).unwrap();
         checked(&bench.root, field(&receipt, "archive").unwrap()).unwrap();
     }
+}
+
+#[test]
+fn a_prepare_panic_during_sign_in_stops_the_waiting_launch() {
+    check_panic_before_reservation(|script, sender, now| {
+        script.expires = Some((now + 60.0) * 1000.0);
+        script.renewed_after = Some((1, (now + 36000.0) * 1000.0));
+        script.panic_during_wait = Some(sender);
+    });
+}
+
+#[test]
+fn a_prepare_panic_during_a_meter_read_stops_the_waiting_launch() {
+    check_panic_before_reservation(|script, sender, now| {
+        script.expires = Some((now + 36000.0) * 1000.0);
+        script.panic_during_read = Some(sender);
+    });
+}
+
+fn check_panic_before_reservation(inject: impl FnOnce(&mut Script, mpsc::Sender<Event>, f64)) {
+    let bench = Bench::new(
+        &["t1", "t2"],
+        &format!(r#""signInWaitSeconds": 3600, {CLAUDE}"#),
+    );
+    let (sender, events) = mpsc::channel();
+    bench.script().meters_after_prepare = Some(Ok(10.0));
+    let run = bench.configuration(None, 2, None).unwrap();
+    let mut controller = Controller::new(&bench.fake, &run).unwrap();
+    controller.resume(None, 2).unwrap();
+    let jobs = controller.prefetch(None, 2).unwrap();
+    assert_eq!(jobs.len(), 2);
+    let (index, job) = &jobs[0];
+    let code = bench
+        .fake
+        .step(&job.args, &job.log, &controller.client_path);
+    controller.prepared_with(*index, code).unwrap();
+    inject(&mut bench.script(), sender, bench.fake.now());
+    assert!(
+        controller
+            .next_dispatch(None, 2, &events)
+            .unwrap()
+            .is_none()
+    );
+    assert!(bench.script().panic_during_wait.is_none());
+    assert!(bench.script().panic_during_read.is_none());
+    assert!(reason(&bench).contains(&format!("{RUN}/t2: prepare panicked")));
+    assert_eq!(bench.reservations(), [] as [PathBuf; 0]);
 }
 
 #[test]
