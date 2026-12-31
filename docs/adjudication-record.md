@@ -264,7 +264,7 @@ Before preparing a case, run:
 bench/tools/bench-tools ruling precedents --type recovery --exclude second-15 --out docs/research/<round>/assessors/precedents.v1.md
 ```
 
-The sheet reads both contracts. It includes earlier rulings of that decision type that the index marks as made under the current reading. Each entry holds the ruling file's title, the outcome, the user's `ground` verbatim or `no reason given`, and `lesson.says` when there is a lesson. It names no assessor, model or grade. The records and ruling files remain the authority.
+The sheet reads both contracts. It includes earlier rulings of that decision type that the index marks as made under the current reading. Each entry holds the ruling file's title, the outcome, the user's `ground` verbatim or `no reason given`, and `lesson.says` when there is a lesson. A line of either that starts with `Ruling: ` gets `> ` in front, so quoted text never reads as an entry. It names no assessor, model or grade. The records and ruling files remain the authority.
 
 The sheet omits the ruling named by `--exclude`, its aliases and any review of it. A later review replaces its earlier record as the source of the final outcome and ground. The same records give the same bytes. The command refuses to replace an existing sheet; save a new version instead.
 

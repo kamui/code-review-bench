@@ -2106,8 +2106,7 @@ mod tests {
     const SHEET: &str = "## One\n\nRuling: regrade-v10-18. Decision: C1nc.\nOutcome: serious.\n\n\
                          ## Two\n\nRuling: regrade-v3-8. Decision: C1na.\nOutcome: serious.\n\n\
                          ## Three\n\nRuling: regrade-v3-8. Decision: comment D.\nOutcome: serious.\n\n\
-                         ## Four\n\nRuling: regrade-6. Decision: M1.\nOutcome: serious.\n\n\
-                         Unlike this one:\n\nRuling: regrade-6. Decision: M2.\nOutcome: serious.\n";
+                         ## Four\n\nRuling: regrade-6. Decision: M1.\nOutcome: serious.\n";
 
     /// The `nearest` that is saved for an answer citing `cited`.
     fn saved(cited: &[&str]) -> S<Value> {
@@ -2166,7 +2165,6 @@ mod tests {
                 "regrade-v3-8.C1n",
                 "regrade-v3-8.C1n is not a ruling in the index",
             ),
-            ("regrade-6.M2", "regrade-6.M2 is not a ruling in the index"),
             ("regrade-6.", "regrade-6. is not a ruling in the index"),
             ("regrade-9.C1", "regrade-9.C1 is not a ruling in the index"),
             ("regrade-7.C1", "regrade-7.C1 is not a ruling in the index"),
