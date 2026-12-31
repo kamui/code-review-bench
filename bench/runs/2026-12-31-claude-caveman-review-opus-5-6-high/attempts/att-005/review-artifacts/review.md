@@ -1,0 +1,3 @@
+`clientconn.go:L922`: 🟡 risk: no regression test for the double-connect race; only `Test/AuthorityRevive` (xds, ~0.4% flake) catches it, so re-splitting the critical section would slip through. Add a test in `clientconn_test.go`: N goroutines call `ac.connect()` on one IDLE `addrConn`, assert exactly 1 dial, loop it. Scratch version with `-race`, 8 goroutines: base double-dials in 6/2000 iterations, this head 0/2000.
+
+`clientconn.go:L996`: 🔵 nit: `ac.mu` is locked here but unlocked in the spawned goroutine, and the deferred `GracefulClose` (→ `onClose` → `ac.mu.Lock()`) now waits on that goroutine. Looks like a missing unlock to the next reader. Extend the comment: "ac.mu stays held; resetTransportAndUnlock releases it, so no other attempt can start in between."
