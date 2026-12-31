@@ -2180,21 +2180,151 @@ mod claude {
         kept.join("\n")
     }
 
+    /// The commands `command` runs, split where the shell splits it. A separator inside quotes is data, as in
+    /// `grep -E 'agents|claude'`, but `$(...)` and backticks run inside double quotes too. A command substitution
+    /// is a segment of its own. `None` when the quoting does not balance.
+    fn quoted_segments(command: &str) -> Option<Vec<String>> {
+        #[derive(PartialEq)]
+        enum Within {
+            Single,
+            Escaped,
+            Double,
+            Substitution(usize),
+            Backticks,
+        }
+        let mut done = Vec::new();
+        let mut current = String::new();
+        let mut outer: Vec<String> = Vec::new();
+        let mut within: Vec<Within> = Vec::new();
+        let mut chars = command.chars().peekable();
+        while let Some(c) = chars.next() {
+            match within.last_mut() {
+                Some(Within::Single) => {
+                    current.push(c);
+                    if c == '\'' {
+                        within.pop();
+                    }
+                    continue;
+                }
+                Some(Within::Escaped) => {
+                    // `$'...'`, whose escapes shlex does not read: keep its place, not its text.
+                    if c == '\\' {
+                        chars.next();
+                    } else if c == '\'' {
+                        current.push('\'');
+                        within.pop();
+                    }
+                    continue;
+                }
+                Some(Within::Backticks) if c == '`' => {
+                    within.pop();
+                    done.push(std::mem::replace(&mut current, outer.pop()?));
+                    continue;
+                }
+                Some(Within::Substitution(depth)) if c == ')' => {
+                    if *depth > 0 {
+                        *depth -= 1;
+                        current.push(c);
+                    } else {
+                        within.pop();
+                        done.push(std::mem::replace(&mut current, outer.pop()?));
+                    }
+                    continue;
+                }
+                Some(Within::Substitution(depth)) if c == '(' => *depth += 1,
+                _ => {}
+            }
+            let double = within.last() == Some(&Within::Double);
+            match c {
+                '\\' => {
+                    current.push(c);
+                    current.extend(chars.next());
+                }
+                '$' if chars.peek() == Some(&'(') => {
+                    chars.next();
+                    outer.push(std::mem::take(&mut current));
+                    within.push(Within::Substitution(0));
+                }
+                '`' => {
+                    outer.push(std::mem::take(&mut current));
+                    within.push(Within::Backticks);
+                }
+                '"' => {
+                    current.push(c);
+                    if double {
+                        within.pop();
+                    } else {
+                        within.push(Within::Double);
+                    }
+                }
+                _ if double => current.push(c),
+                '$' if chars.peek() == Some(&'\'') => {
+                    chars.next();
+                    current.push('\'');
+                    within.push(Within::Escaped);
+                }
+                '\'' => {
+                    current.push(c);
+                    within.push(Within::Single);
+                }
+                '#' if current.chars().last().is_none_or(char::is_whitespace) => {
+                    while chars.peek().is_some_and(|next| *next != '\n') {
+                        chars.next();
+                    }
+                }
+                '\n' | ';' | '&' | '|' => done.push(std::mem::take(&mut current)),
+                _ => current.push(c),
+            }
+        }
+        done.push(current);
+        within.is_empty().then_some(done)
+    }
+
+    /// The scripts a segment hands to a shell, as `bash -c '...'` and `eval '...'` do.
+    fn shell_scripts(words: &[String]) -> Vec<String> {
+        let mut scripts = Vec::new();
+        for (index, word) in words.iter().enumerate() {
+            let rest = &words[index + 1..];
+            match word.rsplit('/').next().unwrap_or(word) {
+                "bash" | "sh" | "zsh" | "dash" => {
+                    let flags = rest.iter().take_while(|word| word.starts_with('-')).count();
+                    if rest[..flags]
+                        .iter()
+                        .any(|flag| !flag.starts_with("--") && flag.contains('c'))
+                    {
+                        scripts.extend(rest.get(flags).cloned());
+                    }
+                }
+                "eval" if index == 0 => scripts.push(rest.join(" ")),
+                _ => {}
+            }
+        }
+        scripts
+    }
+
     /// The command segments that execute the skill's cross-model peer.
     pub(super) fn peer_invocations(command: &str) -> Vec<String> {
-        let separators = regex::Regex::new(r"\n|;|&&|\|\||\||&|\$\(|`")
-            .unwrap_or_else(|_| unreachable!("the separator pattern is valid"));
         let assignment = regex::Regex::new(r"^[A-Za-z_]\w*=")
             .unwrap_or_else(|_| unreachable!("the assignment pattern is valid"));
         let stripped = strip_heredocs(command);
+        let segments = quoted_segments(&stripped).unwrap_or_else(|| {
+            regex::Regex::new(r"\n|;|&&|\|\||\||&|\$\(|`")
+                .unwrap_or_else(|_| unreachable!("the separator pattern is valid"))
+                .split(&stripped)
+                .map(ToString::to_string)
+                .collect()
+        });
         let mut found = Vec::new();
-        for segment in separators.split(&stripped) {
+        for segment in &segments {
             let mut words = crate::shlex::split_commented(segment).unwrap_or_else(|_| {
                 segment
                     .split_whitespace()
                     .map(ToString::to_string)
                     .collect()
             });
+            for script in shell_scripts(&words) {
+                found.extend(peer_invocations(&script));
+            }
             while words.first().is_some_and(|word| {
                 assignment.is_match(word)
                     || COMMAND_PREFIXES.contains(&word.as_str())
@@ -3173,6 +3303,18 @@ mod claude {
                 "CROSS_MODEL_HOST_HARNESS=claude timeout 600 claude -p hi",
                 "python3 scripts/peer-job-runner.py start",
                 "out=$(codex exec -)",
+                "echo hi | claude -p",
+                "echo 'a|b' | claude -p",
+                r#"echo "$(cat x | claude -p)" > out"#,
+                r#"echo "it's `claude -p hi`""#,
+                "x=$(echo $(date) | codex exec -)",
+                "bash -c 'cd /x && claude -p hi'",
+                "timeout 60 bash -lc 'claude -p hi'",
+                "find . -exec sh -c 'cat {} | claude -p' \\;",
+                "eval 'true; codex exec -'",
+                "ls # don't\nclaude -p hi",
+                "echo \\'; claude -p hi",
+                "echo it's | claude -p hi",
             ] {
                 assert!(!peer_invocations(command).is_empty(), "{command}");
             }
@@ -3191,6 +3333,18 @@ mod claude {
                 [] as [String; 0]
             );
             assert_eq!(peer_invocations("ls # codex exec -"), [] as [String; 0]);
+            for search in [
+                r"git ls-files | grep -iE 'standard|agents|claude|copilot|\.md$' ; git status",
+                r#"git ls-files | grep -iE "agents|claude|codex" | head"#,
+                r"grep -rn 'agents\|claude\|codex' docs",
+                r"grep -rn agents\|claude docs",
+                r"grep -E $'it\'s|claude|x' notes",
+                "echo $(date) claude",
+                "grep -n 'a;claude&codex' \"$(git rev-parse --show-toplevel)/x\"",
+                "bash -c \"grep -E 'agents|claude' x\"",
+            ] {
+                assert_eq!(peer_invocations(search), [] as [String; 0], "{search}");
+            }
         }
     }
 }
