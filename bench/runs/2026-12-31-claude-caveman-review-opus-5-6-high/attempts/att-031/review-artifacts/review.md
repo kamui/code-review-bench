@@ -1,0 +1,1 @@
+No findings. `noteLengthLimit` matches `validation.NoteLengthLimit` (1024), `truncateMessage` behavior is unchanged, and no `pkg/scheduler` package, tests included, still imports `pkg/apis/core/validation`.
