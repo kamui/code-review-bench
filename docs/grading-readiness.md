@@ -10,7 +10,7 @@ Choose one grader in the round authorization. For the next round the owner [chos
 | Gemini 4 Neon via Antigravity | `gemini-4-neon` | `high` | `budgetCapUsd: null`, `budgetPolicy: "antigravity-unbounded"` and positive `adjudicationBudgetCapUsd` |
 | GPT-6.3 Astra via Codex | `gpt-6.3-astra` | `high` | `budgetCapUsd: null`, `budgetPolicy: "codex-unbounded"` and positive `adjudicationBudgetCapUsd` |
 
-Pin the verified client version in `grader.cliVersion` and set `quotaStopPercent` above zero and at most 100, or at most 95 for Astra. A new round is refused when its pinned [audit config](evaluator-audit.md#the-second-grader) names a second grader of the first grader's model family.
+Pin the verified client version in `grader.cliVersion` and set `quotaStopPercent` above zero and at most 100, or at most 95 for Astra. A new round is refused when its pinned [audit config](evaluator-audit.md#the-second-grader) names a second grader of the first grader's model family, or a `firstGrader` other than `grader.model` without `historicalCostBaseline: true`.
 
 ### Gemini 4 Neon
 

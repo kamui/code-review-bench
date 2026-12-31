@@ -364,7 +364,29 @@ fn a_new_round_needs_graders_of_two_families() -> R<()> {
         (&claude, "openrouter/z-ai/glm-5.3-flash", true),
     ] {
         let auth = audited(first, second)?;
-        assert_eq!(check_second_grader(&auth).is_ok(), allowed, "{second}");
+        assert_eq!(check_audit_graders(&auth).is_ok(), allowed, "{second}");
+        validate(&auth, &dir)?;
+    }
+    for (named, extra, allowed) in [
+        ("gpt-6.3-astra", "", true),
+        ("claude-opus-5-5", "", false),
+        (
+            "claude-opus-5-5",
+            r#","historicalCostBaseline":false"#,
+            false,
+        ),
+        ("claude-opus-5-5", r#","historicalCostBaseline":true"#, true),
+    ] {
+        save(
+            Path::new("baseline"),
+            &format!(
+                r#"{{"round":"seed","firstGrader":"{named}","grader":{{"model":"claude-opus-5-6"}}{extra}}}"#
+            ),
+        )?;
+        let mut auth = astra.clone();
+        put(&mut auth, "audit", pin(Path::new("baseline"))?)?;
+        let checked = check_audit_graders(&auth);
+        assert_eq!(checked.is_ok(), allowed, "{named}{extra}: {checked:?}");
         validate(&auth, &dir)?;
     }
     let same = audited(&claude, "claude-sonnet-5-5")?;
