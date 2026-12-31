@@ -24,6 +24,7 @@ use std::time::Duration;
 
 pub const QUOTA_STOPPED: &str = "quota-stopped";
 const BLOCKED_CHECK: &str = "blocked-check";
+const DISPATCH_PANICKED: &str = "dispatch-panicked";
 const QUOTA_STOP_PERCENT: f64 = 95.0;
 /// Where a reading holds when the stored ChatGPT sign-in expires, in Unix seconds.
 const CODEX_EXPIRY: &str = "codex_sign_in_expires_at";
@@ -1047,11 +1048,17 @@ impl QuotaGate {
     }
 }
 
-/// A background step that finished.
+/// Catch only the effect. The worker must send a completion even if it unwinds, since the
+/// controller holds the channel open and waits for every step it started.
+fn background<T>(effect: impl FnOnce() -> T) -> Option<T> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(effect)).ok()
+}
+
+/// A background step that finished. None means the effect panicked.
 enum Event {
-    Prepared(usize, std::io::Result<i32>),
-    Dispatched(PathBuf, std::io::Result<i32>),
-    Archived(usize, PathBuf, R<Value>),
+    Prepared(usize, Option<std::io::Result<i32>>),
+    Dispatched(PathBuf, Option<std::io::Result<i32>>),
+    Archived(usize, PathBuf, Option<R<Value>>),
 }
 
 /// What `launch` did with the row at the head of the queue.
@@ -1437,12 +1444,21 @@ impl<'e> Controller<'e> {
     fn ledger(&self) -> R<(Usd, Vec<Option<Usd>>)> {
         let mut settled = Usd::default();
         let mut outstanding = Vec::new();
+        // A panicked worker may have left a session writing its receipt. Keep its
+        // reservation just as for an active dispatch until the attempt is investigated.
+        let panicked: HashSet<_> = self
+            .rows
+            .iter()
+            .filter(|row| row.get("state").and_then(Value::as_str) == Some(DISPATCH_PANICKED))
+            .filter_map(|row| row.get("workspace").and_then(Value::as_str))
+            .map(|path| self.root.join(path))
+            .collect();
         for reservation in reservations(&self.directory)? {
             let attempt = reservation
                 .parent()
                 .unwrap_or(&self.directory)
                 .to_path_buf();
-            let active = self.active.contains_key(&attempt);
+            let active = self.active.contains_key(&attempt) || panicked.contains(&attempt);
             let receipt = attempt.join("work/dispatch.json");
             let record = if !active && exists(&receipt)? {
                 Some(read_json(&receipt)?)
@@ -2437,6 +2453,23 @@ impl<'e> Controller<'e> {
                 continue;
             }
             let attempt = self.latest_attempt(index)?;
+            if self.row_text(index, "state") == DISPATCH_PANICKED {
+                if self.row_text(index, "workspace") == self.relative(&attempt)? {
+                    self.block(
+                        "failed",
+                        format!(
+                            "{}: dispatch panicked, investigate {}",
+                            self.label(index),
+                            shown(&attempt)
+                        ),
+                        1,
+                    )?;
+                    continue;
+                }
+                // An operator opened the next attempt. Account for the previous
+                // reservation normally before quoting a budget for its replacement.
+                self.set(index, "state", string("pending"));
+            }
             if !exists(&attempt.join("reservation.json"))? {
                 self.queue.push_back(index);
             } else if !self.limited(limit, 0) {
@@ -2561,9 +2594,20 @@ impl<'e> Controller<'e> {
         Ok(jobs)
     }
 
+    fn panicked(&mut self, index: usize, step: &str) -> R<()> {
+        let reason = format!("{}: {step} panicked", self.label(index));
+        eprintln!("regrading stopped: {reason}");
+        self.block("failed", reason, 2)
+    }
+
     fn finish(&mut self, event: Event) -> R<()> {
         match event {
             Event::Prepared(index, code) => {
+                let Some(code) = code else {
+                    self.preparing.remove(&index);
+                    self.set(index, "state", string("prepare-failed"));
+                    return self.panicked(index, "prepare");
+                };
                 let outcome = self.prepared_with(index, code);
                 let label = self.label(index);
                 self.guarded(&label, outcome)?;
@@ -2571,6 +2615,10 @@ impl<'e> Controller<'e> {
             Event::Dispatched(attempt, code) => {
                 let Some(index) = self.active.remove(&attempt) else {
                     return Ok(());
+                };
+                let Some(code) = code else {
+                    self.set(index, "state", string(DISPATCH_PANICKED));
+                    return self.panicked(index, "dispatch");
                 };
                 let outcome = code
                     .map_err(|error| format!("dispatch did not run: {error}"))
@@ -2580,6 +2628,9 @@ impl<'e> Controller<'e> {
             }
             Event::Archived(index, attempt, evidence) => {
                 self.archiving -= 1;
+                let Some(evidence) = evidence else {
+                    return self.panicked(index, "archive");
+                };
                 let outcome = self.archived(index, &attempt, evidence);
                 let label = self.label(index);
                 self.guarded(&label, outcome)?;
@@ -2610,7 +2661,7 @@ impl<'e> Controller<'e> {
                     for (index, job) in self.prefetch(limit, workers)? {
                         let (sender, path) = (sender.clone(), self.client_path.clone());
                         scope.spawn(move || {
-                            let code = effects.step(&job.args, &job.log, &path);
+                            let code = background(|| effects.step(&job.args, &job.log, &path));
                             let _ = sender.send(Event::Prepared(index, code));
                         });
                     }
@@ -2621,7 +2672,7 @@ impl<'e> Controller<'e> {
                     for job in launched {
                         let (sender, path) = (sender.clone(), self.client_path.clone());
                         scope.spawn(move || {
-                            let code = effects.step(&job.args, &job.log, &path);
+                            let code = background(|| effects.step(&job.args, &job.log, &path));
                             let _ = sender.send(Event::Dispatched(job.attempt, code));
                         });
                     }
@@ -2633,7 +2684,7 @@ impl<'e> Controller<'e> {
                     let sender = sender.clone();
                     let (root, archives) = (self.root.clone(), self.archives.clone());
                     scope.spawn(move || {
-                        let evidence = effects.archive(&root, &attempt, &archives);
+                        let evidence = background(|| effects.archive(&root, &attempt, &archives));
                         let _ = sender.send(Event::Archived(index, attempt, evidence));
                     });
                 }
