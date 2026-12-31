@@ -1417,13 +1417,16 @@ impl<'e> Controller<'e> {
         })
     }
 
-    fn latest_attempt(&self, index: usize) -> R<PathBuf> {
+    fn batch_directory(&self, index: usize) -> PathBuf {
         let (run, target) = self.batch(index);
-        let batch = self
-            .directory
+        self.directory
             .join("batches")
             .join(run_name(&run))
-            .join(target);
+            .join(target)
+    }
+
+    fn latest_attempt(&self, index: usize) -> R<PathBuf> {
+        let batch = self.batch_directory(index);
         let mut attempts = Vec::new();
         for path in entries(&batch)?.into_iter().filter(|path| is_attempt(path)) {
             let number = attempt_number(&path)
@@ -1449,9 +1452,12 @@ impl<'e> Controller<'e> {
         let panicked: HashSet<_> = self
             .rows
             .iter()
-            .filter(|row| row.get("state").and_then(Value::as_str) == Some(DISPATCH_PANICKED))
-            .filter_map(|row| row.get("workspace").and_then(Value::as_str))
-            .map(|path| self.root.join(path))
+            .enumerate()
+            .filter(|(_, row)| row.get("state").and_then(Value::as_str) == Some(DISPATCH_PANICKED))
+            .filter_map(|(index, row)| {
+                let name = Path::new(row.get("workspace")?.as_str()?).file_name()?;
+                Some(self.batch_directory(index).join(name))
+            })
             .collect();
         for reservation in reservations(&self.directory)? {
             let attempt = reservation
@@ -2454,7 +2460,11 @@ impl<'e> Controller<'e> {
             }
             let attempt = self.latest_attempt(index)?;
             if self.row_text(index, "state") == DISPATCH_PANICKED {
-                if self.row_text(index, "workspace") == self.relative(&attempt)? {
+                let previous = attempt_number(Path::new(&self.row_text(index, "workspace")))
+                    .ok_or_else(|| {
+                        format!("{}: missing panicked attempt number", self.label(index))
+                    })?;
+                if attempt_number(&attempt).is_none_or(|latest| latest <= previous) {
                     self.block(
                         "failed",
                         format!(
@@ -2596,7 +2606,7 @@ impl<'e> Controller<'e> {
 
     fn panicked(&mut self, index: usize, step: &str) -> R<()> {
         let reason = format!("{}: {step} panicked", self.label(index));
-        eprintln!("regrading stopped: {reason}");
+        let _ = writeln!(std::io::stderr(), "regrading stopped: {reason}");
         self.block("failed", reason, 2)
     }
 

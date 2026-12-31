@@ -1118,11 +1118,15 @@ fn background_panic(step: &'static str, concurrent: bool) {
                     &attempt.join("work/dispatch.json"),
                     r#"{"exit_code":1,"verdicts_present":false,"audit_violations":[],"usage":{"high":1}}"#,
                 );
+                // A different queue path is still the same attempt.
+                let moved = bench.directory.with_file_name("moved");
+                std::fs::rename(&bench.directory, &moved).unwrap();
+                bench.directory = moved;
             }
             let launched = bench.dispatched();
             assert_eq!(bench.run(), Ok(1));
             assert_eq!(bench.dispatched(), launched);
-            assert!(!attempt.join("disposition.json").exists());
+            assert!(!bench.attempt("t2", 1).join("disposition.json").exists());
             assert_eq!(
                 dumps(field(&bench.status(), "outstandingReservations").unwrap()),
                 "1"
