@@ -122,8 +122,9 @@ const PEER_PROGRAMS: [&str; 4] = [
 const SEARCH_PROGRAMS: [&str; 4] = ["grep", "egrep", "fgrep", "rg"];
 // CE reads `cross_model_review_mode` from this file at the repository root before its own `config.yaml`.
 const CE_LOCAL_CONFIG: &str = ".compound-engineering/config.local.yaml";
-const COMMAND_PREFIXES: [&str; 11] = [
-    "bash", "sh", "zsh", "exec", "nohup", "env", "command", "time", "setsid", "python", "python3",
+const COMMAND_PREFIXES: [&str; 12] = [
+    "bash", "sh", "zsh", "eval", "exec", "nohup", "env", "command", "time", "setsid", "python",
+    "python3",
 ];
 
 // --- values and files ------------------------------------------------------------------------
@@ -2167,10 +2168,10 @@ mod claude {
     static SEPARATOR: LazyLock<regex::Regex> =
         LazyLock::new(|| regex::Regex::new(r"\n|;|&&|\|\||\||&|\$\(|`").expect("pattern"));
     // Where a script handed to another program starts: `bash -lc '...'`, `flock lock -c "..."`, `eval '...'`.
-    static SCRIPT_START: LazyLock<regex::Regex> = LazyLock::new(|| {
-        regex::Regex::new(r#"\s-\w*c\s+\$?['"]|\beval\s+(?:\$?['"])?"#).expect("pattern")
-    });
+    static SCRIPT_START: LazyLock<regex::Regex> =
+        LazyLock::new(|| regex::Regex::new(r#"(?:\s-\w*c|\beval)\s+\$?['"]"#).expect("pattern"));
     const ESCAPED_BACKTICK: &str = r"\`";
+    const LINE_CONTINUATION: &str = "\\\n";
 
     fn strip_heredocs(command: &str) -> String {
         let opener = fancy_regex::Regex::new(r#"<<-?\s*(['"]?)([A-Za-z_]\w*)\1"#)
@@ -2233,10 +2234,7 @@ mod claude {
         let invocation = invocation(segment);
         let mut words = invocation.iter().map(|word| base_name(word));
         match words.next() {
-            Some("git") => words.next() == Some("grep"),
-            Some("xargs") => words
-                .find(|word| !word.starts_with('-') && word.parse::<u32>().is_err())
-                .is_some_and(|word| SEARCH_PROGRAMS.contains(&word)),
+            Some("git" | "xargs") => words.any(|word| SEARCH_PROGRAMS.contains(&word)),
             program => program.is_some_and(|program| SEARCH_PROGRAMS.contains(&program)),
         }
     }
@@ -2254,8 +2252,8 @@ mod claude {
             match c {
                 '\\' => {
                     piece.extend(chars.next());
-                    // An escaped backtick is a substitution inside another one.
-                    if piece != ESCAPED_BACKTICK && searches(&segment) {
+                    // Inside a backtick substitution, an escaped backtick or `$(` opens another one.
+                    if !piece.ends_with(['`', '$']) && searches(&segment) {
                         piece.clear();
                     }
                 }
@@ -2291,7 +2289,7 @@ mod claude {
             kept.push_str(&piece);
             if matches!(c, '\n' | ';' | '&' | '|' | '(' | ')' | '`') || piece == ESCAPED_BACKTICK {
                 segment.clear();
-            } else {
+            } else if piece != LINE_CONTINUATION {
                 segment.push_str(&piece);
             }
         }
@@ -2300,6 +2298,11 @@ mod claude {
 
     /// The command segments that execute the skill's cross-model peer. Separators split quoted text too, so a script
     /// in any program's quotes is checked. A script is also checked from its start, as in `bash -c '...'`.
+    ///
+    /// This is a tripwire, not a shell parser. It still stops a review at a pattern in a search it does not recognise,
+    /// such as one after `if` or `find -exec`, and at quoted text that only mentions `bash -c 'claude ...'`. It misses
+    /// a bare program name that ends a script, as in `bash -c 'cat x | claude'`, because `PATTERN='agents|claude'` ends
+    /// the same way.
     pub(super) fn peer_invocations(command: &str) -> Vec<String> {
         let stripped = strip_search_patterns(&strip_heredocs(command));
         SEPARATOR
@@ -3301,6 +3304,7 @@ mod claude {
                 r#"grep "$(cd /x; claude -p hi)" x"#,
                 r#"grep "$(echo '"'; claude -p '"')" x"#,
                 r"n=`grep -c x \`claude -p hi\``",
+                r"n=`grep -c x \$(claude -p hi)`",
                 r"n=`grep -c x \`bash -c 'cd /x; claude -p hi'\``",
                 "grep 'a' x 'b | claude -p hi",
                 "find . -exec grep -q a {} + -exec sh -c 'cd /x; claude -p hi' +",
@@ -3333,7 +3337,11 @@ mod claude {
                 "grep -n 'a;claude&codex' \"$(git rev-parse --show-toplevel)/x\"",
                 "git grep -nE 'agents|claude|codex' -- docs",
                 "git ls-files | xargs -0 -n 1 grep -lE 'agents|claude|codex'",
-                "git ls-files | \\\n/usr/bin/grep -iE \\\n'agents|claude|codex'",
+                "git ls-files | \\\ngrep -iE \\\n'agents|claude|codex'",
+                "git ls-files | xargs -d '\\n' grep -lE 'agents|claude|codex'",
+                "git ls-files | xargs -I {} grep -lE 'agents|claude|codex' {}",
+                "git -C repo grep -ic 'claude code' README.md",
+                "grep -rn eval codex",
                 "rg -n '`claude`|$(codex)' docs",
                 "bash -c 'cd repo && ls docs/claude'",
             ] {
