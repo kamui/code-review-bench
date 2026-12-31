@@ -1,0 +1,1 @@
+L591: 🟡 risk: `stringifyArguments` rebuilds, sorts and `print`s both sides for every field pair, even with no args. 2000 repeated `f` took ~0.3s on base, 12-13s on head; `f(x: 1, y: 2)` went 29s → 85-92s. Cache the string per `FieldNode` in a `WeakMap` (scratch test: ~0.3s and ~0.4s).
