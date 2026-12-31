@@ -24,7 +24,8 @@
 //!   in the run's `deviations/` (`confirmed-leak` or `owner-voided`), whatever its disposition. A valid miss, a
 //!   false finding or a skill timeout is not a rerun opportunity.
 //! - Attempts claimed plus this one must fit `max_attempts`; replacements used plus this one must fit
-//!   `replacements`; attempts in flight must be fewer than `max_in_flight`.
+//!   `replacements`. A run amendment can raise these two limits together. Attempts in flight must be fewer than
+//!   `max_in_flight`.
 //! - Spend must fit: filed attempts at their priced total (when the total is unknown, the attempt's whole
 //!   reservation, or its captured minimum when that is larger), plus `charges.jsonl`, plus the reserved bound of
 //!   every attempt in flight, plus this attempt's bound (`caps.attempt_usd`, else the arm's
@@ -608,18 +609,15 @@ impl Run {
         })
     }
 
-    fn caps(&self) -> &Value {
+    fn frozen_caps(&self) -> &Value {
         get(&self.manifest, "caps")
     }
 
-    fn spend_cap(&self) -> R<f64> {
-        match run_amendment::read(&self.dir)
-            .map_err(Failure::Refused)?
-            .spend_usd
-        {
-            Some(raised) => Ok(raised),
-            None => required_number(get(self.caps(), "spend_usd"), "caps.spend_usd"),
-        }
+    fn effective_caps(&self) -> R<Value> {
+        let amended = run_amendment::read(&self.dir).map_err(Failure::Refused)?;
+        Ok(amended
+            .caps
+            .map_or_else(|| self.frozen_caps().clone(), Value::Object))
     }
 
     fn arm_entry(&self, arm: &str) -> R<&Value> {
@@ -691,7 +689,7 @@ impl Run {
     }
 
     pub(crate) fn attempt_bound(&self, arm: &str) -> R<f64> {
-        let cap = get(self.caps(), "attempt_usd");
+        let cap = get(self.frozen_caps(), "attempt_usd");
         if !matches!(cap, Value::Null) {
             return required_number(cap, "caps.attempt_usd");
         }
@@ -1048,20 +1046,21 @@ pub(crate) fn choose(run: &Run, choice: &Choice, reason: Option<&str>) -> R<Obje
             over.join(", ")
         ));
     }
-    let caps = run.caps();
+    let caps = &run.effective_caps()?;
     let max_attempts = integer(get(caps, "max_attempts"), "caps.max_attempts")?;
     if i64::try_from(run.attempt_ids().len()).unwrap_or(i64::MAX) + 1 > max_attempts {
         return refuse(format!("max_attempts {max_attempts} reached"));
     }
-    let mut index = None;
-    if predecessor.is_some() {
+    let (index, kind) = if predecessor.is_some() {
         let cap = integer(get(caps, "replacements"), "caps.replacements")?;
         let next = i64::try_from(run.replacements_used()).unwrap_or(i64::MAX) + 1;
         if next > cap {
             return refuse(format!("replacement {next} exceeds the cap of {cap}"));
         }
-        index = Some(next);
-    }
+        (Some(next), format!("replacement {next} of {cap}"))
+    } else {
+        (None, "first attempt".to_string())
+    };
     let in_flight = run.in_flight().len();
     let max_in_flight = integer(get(caps, "max_in_flight"), "caps.max_in_flight")?;
     if i64::try_from(in_flight).unwrap_or(i64::MAX) >= max_in_flight {
@@ -1072,7 +1071,7 @@ pub(crate) fn choose(run: &Run, choice: &Choice, reason: Option<&str>) -> R<Obje
     let cell = parse_key(&key)?;
     let bound = run.attempt_bound(&get(&cell, "arm").py_str())?;
     let spent = run.spend()?;
-    let cap = run.spend_cap()?;
+    let cap = required_number(get(caps, "spend_usd"), "caps.spend_usd")?;
     let reserve = required_number(
         get(caps, "closeout_reserve_usd"),
         "caps.closeout_reserve_usd",
@@ -1089,6 +1088,7 @@ pub(crate) fn choose(run: &Run, choice: &Choice, reason: Option<&str>) -> R<Obje
         ("cell", cell),
         ("predecessor", optional(predecessor)),
         ("retry_reason", optional(retry_reason)),
+        ("kind", text(&kind)),
         (
             "replacement_index",
             index.map_or(Value::Null, |index| Value::Int(index.to_string())),
@@ -1180,9 +1180,9 @@ pub(crate) fn status(run: &Run) -> R<Value> {
         .collect();
     attempted.sort();
     attempted.dedup();
-    let caps = run.caps();
+    let caps = &run.effective_caps()?;
     let spent = run.spend()?;
-    let room = run.spend_cap()?
+    let room = required_number(get(caps, "spend_usd"), "caps.spend_usd")?
         - required_number(
             get(caps, "closeout_reserve_usd"),
             "caps.closeout_reserve_usd",
@@ -2073,22 +2073,10 @@ fn claim_and_run(
     claim.insert("billing_mode".to_string(), billing_mode.clone());
     let target_dir = check_target(&run, context, &get(&cell, "target").py_str())?;
     let attempt = next_attempt_id(&run)?;
-    let kind = if get(&Value::Object(claim.clone()), "predecessor").truthy() {
-        format!(
-            "replacement {} of {}",
-            claim
-                .get("replacement_index")
-                .map_or_else(String::new, Value::py_str),
-            get(run.caps(), "replacements").py_str()
-        )
-    } else {
-        "first attempt".to_string()
-    };
     let quota = quota.filter(|quota| !quota.is_empty());
     for (key, value) in [
         ("attempt_id", text(&attempt)),
         ("claimed_at", text(&utc_stamp((context.now)()))),
-        ("kind", text(&kind)),
         ("expected_duration", text(&run.expected_duration(&arm))),
         ("quota", text(quota.as_deref().unwrap_or("unknown"))),
         (
@@ -2596,6 +2584,64 @@ mod tests {
         let summary = status(&fixture.run()).expect("status");
         assert!(get(&summary, "room_usd").py_eq(&Value::Float(15.0)));
         assert!(get(get(&fixture.run().manifest, "caps"), "spend_usd").py_eq(&Value::Float(6.0)));
+    }
+
+    #[test]
+    fn a_replacement_amendment_admits_the_extra_attempt_and_reports_its_cap() {
+        use crate::run_amendment::tests::{amendment, file};
+        let fixture = fixture();
+        fixture.plan(&Plan {
+            max_attempts: 3,
+            ..Plan::default()
+        });
+        let key = "t1/arm-a/1";
+        fixture.file_record("att-001", key, "harness-invalid", "0", "");
+        fixture.file_record(
+            "att-002",
+            key,
+            "harness-invalid",
+            "0",
+            r#", "predecessor": "att-001""#,
+        );
+        let choice = replace("att-002", false);
+        refused(
+            &fixture.run(),
+            &choice,
+            Some("retry"),
+            "replacement 2 exceeds the cap of 1",
+        );
+        fixture.file_record("att-003", "t1/arm-b/1", "valid completed", "0", "");
+        refused(
+            &fixture.run(),
+            &choice,
+            Some("retry"),
+            "max_attempts 3 reached",
+        );
+        file(
+            &fixture.run_dir,
+            1,
+            &amendment(RUN, 1, "", r#"{"replacements":{"from":1,"to":2}}"#),
+        );
+
+        let run = fixture.run();
+        let pick = choose(&run, &choice, Some("retry")).unwrap();
+        assert_eq!(picked(&pick, "kind").as_str(), Some("replacement 2 of 2"));
+        let summary = status(&run).unwrap();
+        assert!(get(&summary, "replacement_cap").py_eq(&json("2")));
+        assert!(get(&summary, "room_usd").py_eq(&json("15")));
+        fixture.file_record(
+            "att-004",
+            key,
+            "harness-invalid",
+            "0",
+            r#", "predecessor": "att-002""#,
+        );
+        refused(
+            &fixture.run(),
+            &Choice::Next,
+            None,
+            "max_attempts 4 reached",
+        );
     }
 
     #[test]
