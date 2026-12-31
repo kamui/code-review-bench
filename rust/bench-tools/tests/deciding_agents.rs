@@ -325,6 +325,7 @@ fn answer(outcome: &str) -> String {
     )
 }
 
+#[cfg(target_os = "linux")]
 fn duplicate(id: &str) -> String {
     answer("duplicate").replace(
         r#""same_fault_as":null"#,
@@ -332,6 +333,7 @@ fn duplicate(id: &str) -> String {
     )
 }
 
+#[cfg(target_os = "linux")]
 /// Research on a candidate that compares it with `id` and recommends `recommendation`.
 fn compared(id: &str, recommendation: &str) -> String {
     let check = r#"{"answer":"yes","checked":"Read both","fact":"One line","source":"app.txt:1"}"#;
@@ -1542,11 +1544,14 @@ fn research_that_breaks_its_contract_is_kept_out_of_the_round() {
     );
 }
 
+#[cfg(target_os = "linux")]
 /// Rows after the candidate a round decides: one still open, one settled and one pre-existing problem.
 const OTHERS: &str = r#",{"id":"two","target":"t-task","decision":null},{"id":"three","target":"t-task","decision":"AD-three"},{"id":"four","target":"t-task","kind":"pre-existing-problem","decision":null}"#;
+#[cfg(target_os = "linux")]
 /// A policy v4 opening that registers every one of them.
 const ALL: Option<&str> =
     Some(r#"["candidate-one","candidate-two","candidate-three","candidate-four"]"#);
+#[cfg(target_os = "linux")]
 const NO_PROBLEM: &str = "which is no approved problem or open candidate";
 
 #[cfg(target_os = "linux")]
