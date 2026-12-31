@@ -56,6 +56,8 @@ struct Script {
     renewed_after: Option<(usize, f64)>,
     /// A preparation that fails while the coordinator waits for sign-in.
     panic_during_wait: Option<mpsc::Sender<Event>>,
+    /// A preparation that fails during a successful meter refresh.
+    panic_during_read: Option<mpsc::Sender<Event>>,
     /// How long each session lasts, and each `grade map` and `grade map-empty`.
     hold: Duration,
     map_hold: Duration,
@@ -85,6 +87,7 @@ impl Default for Script {
             session_errors: HashMap::new(),
             renewed_after: None,
             panic_during_wait: None,
+            panic_during_read: None,
             hold: Duration::ZERO,
             map_hold: Duration::ZERO,
         }
@@ -489,8 +492,11 @@ impl Effects for Fake {
     fn meters(&self, clients: &[Pinned], path: &OsStr) -> Result<Value, Unreadable> {
         assert!(path.to_string_lossy().contains("client-bin"));
         self.reads.fetch_add(1, Ordering::SeqCst);
-        let script = self.script.lock().unwrap();
+        let mut script = self.script.lock().unwrap();
         *self.clock.lock().unwrap() += script.meter_delay;
+        if let Some(sender) = script.panic_during_read.take() {
+            sender.send(Event::Prepared(1, None)).unwrap();
+        }
         match script.usage.clone() {
             Ok(percent) if clients.first().is_some_and(|c| c.name == "antigravity") => {
                 assert!(clients[0].path.ends_with("client-bin/agy"));
@@ -2689,19 +2695,28 @@ fn a_blocked_archive_is_recovered_before_the_replacement_runs() {
 
 #[test]
 fn a_prepare_panic_during_sign_in_stops_the_waiting_launch() {
+    check_panic_before_reservation(|script, sender, now| {
+        script.expires = Some((now + 60.0) * 1000.0);
+        script.renewed_after = Some((1, (now + 36000.0) * 1000.0));
+        script.panic_during_wait = Some(sender);
+    });
+}
+
+#[test]
+fn a_prepare_panic_during_a_meter_read_stops_the_waiting_launch() {
+    check_panic_before_reservation(|script, sender, now| {
+        script.expires = Some((now + 36000.0) * 1000.0);
+        script.panic_during_read = Some(sender);
+    });
+}
+
+fn check_panic_before_reservation(inject: impl FnOnce(&mut Script, mpsc::Sender<Event>, f64)) {
     let bench = Bench::new(
         &["t1", "t2"],
         &format!(r#""signInWaitSeconds": 3600, {CLAUDE}"#),
     );
     let (sender, events) = mpsc::channel();
-    let now = bench.fake.now();
-    {
-        let mut script = bench.script();
-        script.expires = Some((now + 1900.0) * 1000.0);
-        script.meters_after_prepare = Some(Ok(10.0));
-        script.renewed_after = Some((1, (now + 36000.0) * 1000.0));
-        script.panic_during_wait = Some(sender);
-    }
+    bench.script().meters_after_prepare = Some(Ok(10.0));
     let run = bench.configuration(None, 2, None).unwrap();
     let mut controller = Controller::new(&bench.fake, &run).unwrap();
     controller.resume(None, 2).unwrap();
@@ -2712,8 +2727,10 @@ fn a_prepare_panic_during_sign_in_stops_the_waiting_launch() {
         .fake
         .step(&job.args, &job.log, &controller.client_path);
     controller.prepared_with(*index, code).unwrap();
+    inject(&mut bench.script(), sender, bench.fake.now());
     assert!(controller.launches(None, 2, &events).unwrap().is_empty());
     assert!(bench.script().panic_during_wait.is_none());
+    assert!(bench.script().panic_during_read.is_none());
     assert!(reason(&bench).contains(&format!("{RUN}/t2: prepare panicked")));
     assert_eq!(bench.reservations(), [] as [PathBuf; 0]);
 }

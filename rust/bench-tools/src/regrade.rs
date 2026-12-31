@@ -1073,8 +1073,8 @@ enum Launched {
     Left(Option<Job>),
     /// The row stays for an active reservation to settle or for the plan's quota.
     Waits,
-    /// Sign-in was renewed. Recheck the row after handling any worker completions.
-    Renewed,
+    /// Sign-in was renewed or a worker finished. Drain completions and recheck the row.
+    Recheck(Option<Event>),
 }
 
 struct Job {
@@ -2276,7 +2276,7 @@ impl<'e> Controller<'e> {
     }
 
     /// Reserve and start the dispatch of a row whose latest attempt is prepared.
-    fn launch(&mut self, index: usize) -> R<Launched> {
+    fn launch(&mut self, index: usize, events: &mpsc::Receiver<Event>) -> R<Launched> {
         let Quote {
             budget,
             settled,
@@ -2295,7 +2295,7 @@ impl<'e> Controller<'e> {
         match self.within_quota()? {
             Quota::Ready => {}
             Quota::Blocked => return Ok(Launched::Waits),
-            Quota::Renewed => return Ok(Launched::Renewed),
+            Quota::Renewed => return Ok(Launched::Recheck(None)),
         }
         let (run, target) = self.batch(index);
         self.check_inputs(index)?;
@@ -2347,6 +2347,14 @@ impl<'e> Controller<'e> {
         ]
         .into_iter()
         .collect();
+        // A worker may have finished during the meter or input checks. A successful
+        // preparation only readies another row, so it needn't cost another meter read.
+        for event in events.try_iter() {
+            if !matches!(event, Event::Prepared(_, Some(Ok(0)))) {
+                return Ok(Launched::Recheck(Some(event)));
+            }
+            self.finish(event)?;
+        }
         create_new(
             &attempt.join("reservation.json"),
             &dumps(&Value::Object(reservation)),
@@ -2599,11 +2607,11 @@ impl<'e> Controller<'e> {
             if self.active.len() >= workers || workers == 1 && !self.unmapped.is_empty() {
                 break;
             }
-            let outcome = self.launch(index);
+            let outcome = self.launch(index, events);
             let label = self.label(index);
             match self.guarded(&label, outcome)? {
                 Some(Launched::Waits) => break,
-                Some(Launched::Renewed) => self.finish_ready(None, events)?,
+                Some(Launched::Recheck(first)) => self.finish_ready(first, events)?,
                 Some(Launched::Left(job)) => {
                     self.queue.pop_front();
                     self.prepared.remove(&index);
