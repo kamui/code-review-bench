@@ -1,0 +1,1 @@
+packages/server/src/core/internals/utils.ts:L11: 🟡 risk: `TWith = never` distributes away in both branches, so `Overwrite<TType, never>` becomes `never` instead of preserving `TType` as documented. Add a non-distributive `[TWith] extends [never]` guard before the object checks.

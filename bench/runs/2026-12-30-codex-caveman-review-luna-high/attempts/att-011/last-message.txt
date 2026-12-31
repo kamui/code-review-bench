@@ -1,0 +1,1 @@
+packages/react/src/field/control/FieldControl.tsx:L144: 🔴 bug: controlled changes return before either veto check, so a canceled or prevented input event still reaches `useValueChanged` if the callback updates the prop. Carry the event veto into prop-sync handling.

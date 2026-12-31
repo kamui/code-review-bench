@@ -1,0 +1,1 @@
+packages/integrations/vercel/src/serverless/entrypoint.ts:L25: 🔴 bug: ISR rewrite leaves internal `x_astro_path` in the URL passed to `app.render`, exposing it to page and API query handling. Delete `ASTRO_PATH_PARAM` after reading it.

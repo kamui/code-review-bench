@@ -1,0 +1,1 @@
+src/error/__tests__/GraphQLError-test.js:L58: 🟡 risk: `new Error('original')` supplies a stack on Node, so the test repeats the stack reuse case and misses regressions in stack creation. Call `Object.defineProperty(original, 'stack', { value: undefined })` before constructing `GraphQLError`.

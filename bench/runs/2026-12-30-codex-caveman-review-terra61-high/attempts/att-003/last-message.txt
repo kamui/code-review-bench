@@ -1,0 +1,1 @@
+src/error/__tests__/GraphQLError-test.js:L58: 🟡 risk: `new Error()` has a stack, so this test no longer exercises stack generation when the original has none. Clear `original.stack` before constructing `GraphQLError`.

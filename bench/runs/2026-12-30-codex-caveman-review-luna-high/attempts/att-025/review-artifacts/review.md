@@ -1,0 +1,2 @@
+crates/core/flags/complete/rg.zsh:L441: 🟡 risk: sourcing before `compinit` leaves `compdef` unavailable, so this branch runs `_rg` at top level and hits `_arguments` outside a completion function. Skip execution when sourced standalone and register with `compdef` after completion setup.
+FAQ.md:L128: 🟡 risk: adding this directory after `compinit` can leave `_rg` undiscovered. Tell readers to set `fpath` before running `compinit`.
