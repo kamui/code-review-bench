@@ -10,7 +10,7 @@ use bench_tools::sha256::hex_digest;
 use nix::sys::signal::{Signal, kill};
 use nix::unistd::Pid;
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
@@ -1121,6 +1121,29 @@ fn a_session_needs_redaction_values_that_cover_this_machine() {
     save(&values, &read(fixture.root.join("values.json")));
     fixture.run(&label("covered", "claude"), "serious").unwrap();
     fixture.session("covered", "recommender");
+}
+
+/// A named pipe without a writer would block the read. The pipe gets a writer only while something reads it, so a
+/// read ends at once and the test cannot hang.
+#[test]
+fn a_named_pipe_as_the_values_file_is_refused() {
+    if !alone("a_named_pipe_as_the_values_file_is_refused") {
+        return;
+    }
+    let fixture = Fixture::new();
+    let values = fixture.root.join("values.json");
+    fs::remove_file(&values).unwrap();
+    nix::unistd::mkfifo(&values, nix::sys::stat::Mode::S_IRWXU).unwrap();
+    std::thread::scope(|scope| {
+        let refusal = scope.spawn(|| fixture.refused("pipe", "is not a regular file"));
+        while !refusal.is_finished() {
+            let _ = fs::OpenOptions::new()
+                .write(true)
+                .custom_flags(nix::libc::O_NONBLOCK)
+                .open(&values);
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    });
 }
 
 /// JSON may escape any character, and an answer can hold JSON of its own.

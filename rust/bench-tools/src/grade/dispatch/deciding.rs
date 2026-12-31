@@ -564,8 +564,10 @@ impl Workspace {
             .redaction_values
             .clone()
             .unwrap_or_else(|| executor.home.join(crate::redaction::DEFAULT_VALUES));
-        let values = fs::read(&values)
-            .map_err(|_| "the redaction values file is missing or cannot be read")?;
+        if !values.is_file() {
+            return Err("the redaction values file is missing or is not a regular file");
+        }
+        let values = fs::read(&values).map_err(|_| "the redaction values file cannot be read")?;
         let rules = Rules::from_values(&values).map_err(
             |_| "the redaction values file cannot be used; `bench-tools redaction check` says why",
         )?;
