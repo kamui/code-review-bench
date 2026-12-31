@@ -107,7 +107,7 @@ Before a session starts, the executor refuses in these cases.
 - The model has no price or does not run on that client, or the client does not offer the effort. `claude-haiku-5-5` is refused because its price rises above 100,000 tokens and the Claude meter does not price that.
 - A Codex prompt may pass 272,000 tokens, by an estimate of two bytes a token. Above that the meter prices `gpt-6.1-sol` and `gpt-6.3-astra` higher, and the executor refuses every Codex model.
 - The redaction values file is missing or unusable, or has no stand-in for this machine's name. The file takes no name shorter than four bytes, so a machine with one cannot run an executor.
-- The redaction values file holds a backslash or a character outside ASCII, or the sign-in home or this account's own home, with links resolved or not, holds anything but ASCII letters, digits, `/`, `.`, `_` and `-`. A log can escape such a value, as `\u00f6` in JSON, and redaction would miss it there.
+- The redaction values file, the path of the sign-in home or that of this account's own home holds a backslash or a character outside ASCII, or a home path holds a control character. A log can write such a character in a form that redaction misses, as JSON writes `ö` as `\u00f6`.
 - The temporary directory's path names a run, arm, attempt or model.
 - A research clone would leave less free disk space than the [reserve](grading-readiness.md#disk-space).
 

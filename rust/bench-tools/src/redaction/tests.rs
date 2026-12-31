@@ -148,6 +148,7 @@ fn literals_replace_escaped_encoded_and_recased_forms() {
         r#"person\@example\.com"#,
         "person%40example.com",
         "person%40example%2Ecom",
+        r"\u0070erson\u0040\u0045xample\\u002Ecom",
         "Person@Example.COM",
     ] {
         let redacted = text(format!("<{written}>").as_bytes(), &rules);

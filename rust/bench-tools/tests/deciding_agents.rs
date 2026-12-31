@@ -1123,7 +1123,55 @@ fn a_session_needs_redaction_values_that_cover_this_machine() {
     fixture.session("covered", "recommender");
 }
 
-/// A log can escape such a value, as JSON does, and redaction would then leave it there.
+/// JSON may escape any character, and an answer can hold JSON of its own.
+#[test]
+fn no_saved_file_holds_an_escaped_home_path() {
+    if !alone("no_saved_file_holds_an_escaped_home_path") {
+        return;
+    }
+    let fixture = Fixture::new();
+    let account = fixture.root.join("account").to_string_lossy().into_owned();
+    let nested = [("/", r"\\/"), ("/", r"\\u002f"), ("a", r"\\u0061")]
+        .map(|(plain, escape)| account.replace(plain, escape));
+    let nested = nested.join(" ");
+    let reason = format!(r#""reason":"{account} {nested} "#);
+    let reply = answer("serious").replacen(r#""reason":""#, &reason, 1);
+    assert!(reply.contains(&nested), "{reply}");
+    fixture.reply("answer", &reply);
+    let said = fixture.client("answer.string");
+    save(&said, &read(&said).replace('/', r"\/"));
+    let clean = |path: &Path| {
+        let bare = read(path)
+            .replace('\\', "")
+            .replace("u002f", "/")
+            .replace("u0061", "a");
+        assert!(!bare.contains(&account), "{} holds {bare}", path.display());
+    };
+    for client in ["claude", "codex"] {
+        for mode in ["ok", "blocked-logs"] {
+            fixture.mode(mode);
+            let name = format!("{mode}-{client}");
+            let ran = fixture.run(&label(&name, client), "serious");
+            assert_eq!(ran.is_ok(), mode == "ok", "{ran:?}");
+            let path = format!(".local/{name}/sessions/label-GT-1/recommender");
+            let response = format!("{path}/response.json");
+            assert!(read(&response).contains("~"));
+            clean(Path::new(&response));
+            clean(Path::new(&format!("{path}/stderr.log")));
+            let reservation = read_json(format!("{path}/reservation.json"));
+            let home = PathBuf::from(get(&reservation, "context.home").as_str().unwrap());
+            let root = home.parent().unwrap();
+            let logs = if mode == "ok" {
+                root.join("transcripts")
+            } else {
+                root.into()
+            };
+            clean(&logs.join("stdout.txt"));
+        }
+    }
+}
+
+/// A log can hold such a value in a form that no rule matches.
 #[test]
 fn a_name_that_a_log_can_escape_is_refused() {
     if !alone("a_name_that_a_log_can_escape_is_refused") {
@@ -1140,7 +1188,7 @@ fn a_name_that_a_log_can_escape_is_refused() {
     }
     save(&values, &good);
     let account = fixture.root.join("account");
-    let names = ["kontö", "kon\"to", "kon\\to", "kon to"];
+    let names = ["kontö", "kon\\to", "kon\nto"];
     for (index, name) in names.into_iter().enumerate() {
         let real = fixture.root.join(name);
         fs::rename(account.canonicalize().unwrap(), &real).unwrap();

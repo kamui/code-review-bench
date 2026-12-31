@@ -16,7 +16,7 @@ use crate::grade_pipeline::{known_problem, local};
 use crate::grading_tools::{self, Host, Refusal, Tools};
 use crate::pyjson::{self, Dumps, Duplicates, Object, Value};
 use crate::pytext::{self, PyPath};
-use crate::redaction::{Rules, redact, would_change};
+use crate::redaction::{Literal, Rules, redact, would_change};
 use crate::regrade::{checked, copy_client, digest, field, indented, list, optional, read_json};
 use crate::ruling::{self, dossier, evidence as checks, record};
 use crate::subscription_meters::{Pinned, model_limit_stop, quota_stop};
@@ -520,8 +520,8 @@ impl Decision {
 struct Workspace {
     root: PathBuf,
     rules: Rules,
-    /// Every form of a home path a log may hold, the longest first.
-    homes: Vec<String>,
+    /// What replaces each form of a home path a log may hold, the longest first.
+    homes: Vec<Literal>,
     closed: bool,
 }
 
@@ -536,6 +536,13 @@ fn home_paths(homes: [&Path; 2]) -> Vec<String> {
         .collect();
     homes.sort_by_key(|home| std::cmp::Reverse(home.len()));
     homes
+}
+
+fn stand_ins(homes: &[String]) -> Vec<Literal> {
+    homes
+        .iter()
+        .map(|home| Literal::new(home.as_bytes(), b"~"))
+        .collect()
 }
 
 impl Workspace {
@@ -562,17 +569,17 @@ impl Workspace {
         let rules = Rules::from_values(&values).map_err(
             |_| "the redaction values file cannot be used; `bench-tools redaction check` says why",
         )?;
-        // A log can hold an escaped value at any depth, as `\u00f6` in JSON within JSON, where no rule would find it.
+        // The rules match any escape of an ASCII character but not `\u00f6`, which JSON may write for the others.
         if values.iter().any(|byte| !byte.is_ascii() || *byte == b'\\') {
             return Err(
                 "the redaction values file holds a backslash or a character outside ASCII, which redaction can miss in a log",
             );
         }
         let homes = home_paths([&executor.home, &grading_tools::account_home()]);
-        let plain = |byte: u8| byte.is_ascii_alphanumeric() || b"/._-".contains(&byte);
+        let plain = |byte: u8| matches!(byte, b' '..=b'~') && byte != b'\\';
         if !homes.iter().all(|home| home.bytes().all(plain)) {
             return Err(
-                "a home path holds a character other than ASCII letters, digits, `/`, `.`, `_` and `-`, which redaction can miss in a log",
+                "a home path holds a backslash, a control character or a character outside ASCII, which redaction can miss in a log",
             );
         }
         let host = nix::unistd::gethostname().map_err(|_| "this machine's name cannot be read")?;
@@ -584,7 +591,7 @@ impl Workspace {
         Ok(Self {
             root,
             rules,
-            homes,
+            homes: stand_ins(&homes),
             closed: false,
         })
     }
@@ -594,9 +601,11 @@ impl Workspace {
         let text = self
             .homes
             .iter()
-            .fold(text.to_string(), |text, home| text.replace(home, "~"));
-        let redacted = redact(text.as_bytes(), &self.rules);
-        String::from_utf8_lossy(redacted.bytes(text.as_bytes())).into_owned()
+            .fold(text.as_bytes().to_vec(), |text, home| {
+                home.rewrite(&text).unwrap_or(text)
+            });
+        let redacted = redact(&text, &self.rules);
+        String::from_utf8_lossy(redacted.bytes(&text)).into_owned()
     }
 
     /// Redact the session's logs where they are, then move them to `transcripts`. Returns the logs that could not
@@ -2004,19 +2013,26 @@ mod tests {
     #[test]
     fn a_log_holds_no_form_of_a_home_path() {
         let root = std::env::temp_dir().join(crate::evidence::random_name("home-paths-"));
-        let (real, link) = (root.join("real"), root.join("link"));
+        let (real, link) = (root.join("real \"home\""), root.join("link"));
         fs::create_dir_all(&real).unwrap();
         std::os::unix::fs::symlink(&real, &link).unwrap();
         let workspace = Workspace {
             root: root.clone(),
             rules: Rules::fields(),
-            homes: home_paths([&link, Path::new("/")]),
+            homes: stand_ins(&home_paths([&link, Path::new("/")])),
             closed: true,
         };
         let real = real.canonicalize().unwrap();
         for home in [&real, &link] {
-            let file = home.join("file");
-            assert_eq!(workspace.clean(&file.to_string_lossy()), "~/file");
+            let mut file = home.join("file").to_string_lossy().into_owned();
+            assert_eq!(workspace.clean(&file), "~/file");
+            for escaped in [file.replace('/', r"\/"), file.replace('/', r"\u002F")] {
+                assert!(workspace.clean(&escaped).starts_with('~'), "{escaped}");
+            }
+            for _ in 0..3 {
+                file = json(&text(&file));
+                assert!(workspace.clean(&file).contains("~/file"), "{file}");
+            }
         }
         assert_eq!(workspace.clean("/file"), "/file");
         fs::remove_dir_all(root).unwrap();
