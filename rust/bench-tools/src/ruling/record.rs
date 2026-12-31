@@ -1295,15 +1295,19 @@ fn card_head(record: &Value, case_text: &str) -> Py<(Vec<String>, Vec<String>)> 
     ))
 }
 
-/// Each ruling on the pinned sheet of earlier rulings, by name, with its decision and outcome as the sheet
-/// states them; `None` when no sheet was given with the case.
+/// The entries on the pinned sheet of earlier rulings; `None` when no sheet was given with the case.
 fn sheet(repo: &Repo, record: &Value) -> Py<Option<Vec<(String, String, String)>>> {
     let pin = item(item(record, "case")?, "precedents")?;
     if matches!(pin, Value::Null) {
         return Ok(None);
     }
     let text = pyvalue::read_text(&repo.path(item(pin, "path")?)?)?;
-    let lines = pytext::splitlines(&text);
+    Ok(Some(sheet_entries(&text)))
+}
+
+/// Each ruling on a sheet of earlier rulings, by name, with its decision and outcome as the sheet states them.
+pub fn sheet_entries(text: &str) -> Vec<(String, String, String)> {
+    let lines = pytext::splitlines(text);
     let mut entries = Vec::new();
     for (at, line) in lines.iter().enumerate() {
         let Some((name, group)) = line
@@ -1324,7 +1328,7 @@ fn sheet(repo: &Repo, record: &Value) -> Py<Option<Vec<(String, String, String)>
             ));
         }
     }
-    Ok(Some(entries))
+    entries
 }
 
 /// How the sheet given with the case says the ruling `name` was decided.
