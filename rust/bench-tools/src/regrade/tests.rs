@@ -515,6 +515,7 @@ impl Effects for Fake {
 struct Bench {
     root: PathBuf,
     directory: PathBuf,
+    authorization: PathBuf,
     fake: Fake,
 }
 
@@ -600,6 +601,7 @@ impl Bench {
         let codex = authorization.contains("gpt-");
         Bench {
             directory: root.join("queue/q"),
+            authorization: root.join("authorization.json"),
             fake: Fake {
                 client: root.join("bin/claude"),
                 root: root.clone(),
@@ -671,7 +673,7 @@ impl Bench {
         Ok(Run {
             root: self.root.clone(),
             directory: self.directory.clone(),
-            authorization: authorize(&self.root, &self.root.join("authorization.json"))?,
+            authorization: authorize(&self.root, &self.authorization)?,
             limit,
             workers,
             expected_cli_version: expected.map(str::to_string),
@@ -734,9 +736,31 @@ const CLAUDE: &str = r#""budgetCapUsd": 20, "grader": {"model": "claude-test", "
 const ASTRA_CALIBRATION: &str = r#""budgetCapUsd": null, "budgetPolicy": "codex-unbounded",
     "quotaStopPercent": 95, "grader": {"model": "gpt-6.3-astra", "effort": "high", "cliVersion": "0.180.0"}"#;
 
-/// The same grader in the authorization `grade-pipeline` writes for its queues.
-fn astra_round() -> String {
+/// The same grader with the adjudication budget every pipeline authorization names.
+fn astra_budgeted() -> String {
     format!(r#"{ASTRA_CALIBRATION}, "adjudicationBudgetCapUsd": 5"#)
+}
+
+/// An Astra queue laid out and pinned the way `grade-pipeline` does it.
+fn astra_round(targets: &[&str]) -> Bench {
+    let mut bench = Bench::new(targets, &astra_budgeted());
+    bench.script().version = "0.180.0";
+    let folder = ".local/round/initial";
+    let authorization = format!("{folder}/authorization.pipeline.json");
+    bench.directory = bench.root.join(folder).join("queue");
+    std::fs::create_dir_all(&bench.directory).unwrap();
+    std::fs::rename(&bench.authorization, bench.root.join(&authorization)).unwrap();
+    bench.authorization = bench.root.join(&authorization);
+    write(&bench.root.join("approved.json"), "{}");
+    write(
+        &bench.root.join(".local/round/pipeline-state.json"),
+        &format!(
+            r#"{{"authorization": {}, "initial-authorization": {}}}"#,
+            pin(&bench.root, "approved.json"),
+            pin(&bench.root, &authorization)
+        ),
+    );
+    bench
 }
 
 const REPLACEMENTS: &str = "cache-replacements.json";
@@ -1569,11 +1593,7 @@ fn astra_calibration_never_retries_a_transient_failure_even_on_resume() {
 #[test]
 fn an_astra_round_grades_four_batches_at_once_and_reads_the_meters_for_each() {
     let targets = ["t1", "t2", "t3", "t4", "t5"];
-    let unfunded = Bench::new(&targets, &astra_round().replace("Usd\": 5", "Usd\": 0"));
-    unfunded.script().version = "0.180.0";
-    assert!(unfunded.run_with(None, 4, None).is_err());
-    let mut bench = Bench::new(&targets, &astra_round());
-    bench.script().version = "0.180.0";
+    let mut bench = astra_round(&targets);
     assert!(bench.run_with(None, 5, None).is_err());
     assert!(bench.run_with(None, 0, None).is_err());
     assert!(!bench.directory.join("client.json").exists());
@@ -1590,9 +1610,39 @@ fn an_astra_round_grades_four_batches_at_once_and_reads_the_meters_for_each() {
 }
 
 #[test]
+fn an_astra_queue_the_pipeline_did_not_write_runs_one_worker() {
+    let refused = |bench: &Bench, workers: usize| {
+        let error = bench.run_with(None, workers, None).unwrap_err();
+        assert!(error.contains("--workers 1 outside"), "{error}");
+        assert!(!bench.directory.join("client.json").exists());
+        assert!(bench.fake.calls.lock().unwrap().is_empty());
+    };
+    let standalone = Bench::new(&["t1"], &astra_budgeted());
+    standalone.script().version = "0.180.0";
+    refused(&standalone, 4);
+    refused(&standalone, 2);
+    assert_eq!(standalone.run_with(None, 1, None), Ok(0));
+
+    let mut copied = astra_round(&["t1"]);
+    let copy = copied.root.join("authorization.json");
+    std::fs::copy(&copied.authorization, &copy).unwrap();
+    let written = std::mem::replace(&mut copied.authorization, copy);
+    refused(&copied, 4);
+    copied.authorization = written;
+    let queue = std::mem::replace(&mut copied.directory, copied.root.join("queue/q"));
+    refused(&copied, 4);
+    copied.directory = queue;
+    let state = copied.root.join(".local/round/pipeline-state.json");
+    let saved = std::fs::read_to_string(&state).unwrap();
+    write(&state, &saved.replace("initial-", "ratified-"));
+    refused(&copied, 4);
+    write(&state, &saved);
+    assert_eq!(copied.run_with(None, 4, None), Ok(0));
+}
+
+#[test]
 fn a_failed_astra_session_ends_the_round_queue_and_keeps_the_others() {
-    let mut bench = Bench::new(&["t1", "t2", "t3", "t4"], &astra_round());
-    bench.script().version = "0.180.0";
+    let mut bench = astra_round(&["t1", "t2", "t3", "t4"]);
     bench.fake.together = 4;
     bench
         .script()
@@ -1614,8 +1664,7 @@ fn a_failed_astra_session_ends_the_round_queue_and_keeps_the_others() {
 
 #[test]
 fn astra_starts_no_session_that_could_outlast_the_chatgpt_sign_in() {
-    let bench = Bench::new(&["t1", "t2"], &astra_round());
-    bench.script().version = "0.180.0";
+    let bench = astra_round(&["t1", "t2"]);
     let needed = 900.0 + subscription_meters::SIGN_IN_MARGIN_SECONDS;
     for (expires, wanted) in [
         (

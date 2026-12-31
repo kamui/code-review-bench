@@ -299,6 +299,14 @@ fn astra_round_reports_chatgpt_usage_outside_the_adjudication_budget() -> R<()> 
     )
     .unwrap_err();
     assert!(error.contains("exit status: 4"), "{error}");
+    let queue = dir.join("initial");
+    let written =
+        crate::regrade::authorize(Path::new("."), &queue.join("authorization.pipeline.json"))?;
+    assert!(crate::regrade::pipeline_queue(
+        Path::new("."),
+        &io(queue.join("queue").canonicalize())?,
+        &written
+    )?);
     let state = read_json(&dir.join("pipeline-state.json"))?;
     assert_eq!(
         Usd::of(field(&state, "gradingListPriceUsd")?)?,

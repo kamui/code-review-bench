@@ -765,6 +765,37 @@ pub(crate) fn check_astra(authorization: &Value) -> R<()> {
     Ok(())
 }
 
+/// Whether `grade-pipeline` wrote this authorization for the queue in `directory`: the state its round saves pins the
+/// file. Nothing inside an authorization shows this, because any authorization can hold the same fields.
+pub(crate) fn pipeline_queue(
+    root: &Path,
+    directory: &Path,
+    authorization: &Authorization,
+) -> R<bool> {
+    let Some(folder) = directory.parent() else {
+        return Ok(false);
+    };
+    let (Some(round), Some(name)) = (folder.parent(), folder.file_name().and_then(OsStr::to_str))
+    else {
+        return Ok(false);
+    };
+    let state = round.join("pipeline-state.json");
+    if !exists(&state)? {
+        return Ok(false);
+    }
+    let state = read_json(&state)?;
+    let Some(written) = optional(&state, &format!("{name}-authorization")) else {
+        return Ok(false);
+    };
+    checked(root, field(&state, "authorization")?)?;
+    let resolve = |path: &Path| {
+        path.canonicalize()
+            .map_err(|error| format!("cannot resolve {}: {error}", shown(path)))
+    };
+    Ok(directory.file_name() == Some(OsStr::new("queue"))
+        && resolve(&checked(root, written)?)? == resolve(&authorization.path)?)
+}
+
 /// The authorization's count `key`, `default` when it names none.
 fn optional_count(authorization: &Value, key: &str, default: usize) -> R<usize> {
     match authorization.as_object().and_then(|object| object.get(key)) {
@@ -1141,21 +1172,20 @@ impl<'e> Controller<'e> {
                     client::ASTRA_63_CLI
                 ));
             }
-            // Only a pipeline's authorization has a separate adjudication budget.
-            let most = match optional(value, "adjudicationBudgetCapUsd") {
-                Some(budget) if Usd::of(budget)? > Usd::default() => PIPELINE_WORKERS,
-                _ => 1,
+            let most = if pipeline_queue(&root, &run.directory, authorization)? {
+                PIPELINE_WORKERS
+            } else {
+                1
             };
             if !(1..=most).contains(&run.workers) {
-                return Err(format!(
-                    "{} requires --workers {}",
-                    grader.model,
-                    if most == 1 {
-                        "1".into()
-                    } else {
-                        format!("1 to {most}")
-                    }
-                ));
+                return Err(if most == 1 {
+                    format!(
+                        "{} requires --workers 1 outside a grade-pipeline queue",
+                        grader.model
+                    )
+                } else {
+                    format!("{} requires --workers 1 to {most}", grader.model)
+                });
             }
             (0, 0)
         } else {
