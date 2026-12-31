@@ -1,0 +1,46 @@
+{
+  "status": "complete",
+  "verdict": "Request changes",
+  "findings": [
+    {
+      "title": "### 1. Replica reads can de-index live entries\n\n**Critical:** With replica reads enabled on `redis_cluster2`, a listing can permanently remove a live entry from the directory index (regression).\n`weed/filer/redis2/universal_redis_store.go:208` and `:237-251`\n\nWith `useReadOnly = true` or `routeByLatency = true`, go-redis can send `GET`, `EXISTS` and `ZRANGEBYLEX` to replicas, while `SET`, `ZADD` and `ZREM` go to the primary. The value key and the directory index key are different keys, usually in different slots, so their replicas can lag independently.\n\n1. `InsertEntry` writes the value and the member on the primaries.\n2. A listing sees the new member, but `GET` hits a replica that does not have the value yet.\n3. `ZREM` removes the member on the primary.\n4. The `EXISTS` re-check also hits a lagging replica, returns 0, and the member is not restored.\n\nThis needs only a listing inside the replication lag after a write, not a concurrent insert. `UpdateEntry` never re-adds the member. The entry stays readable by path but disappears from listings. `DeleteFolderChildren` will no longer delete its value key, and a recursive delete will not collect its chunks. The PR's premise that a member with a missing value is always dead does not hold for replica reads.\n\n**Evidence:** I used the real go-redis v9.21.0 cluster client against a fake primary and replica (not a real Redis Cluster), with `useReadOnly` on and the value key lagging.\n\n| Code | After the replica catches up |\n|---|---|\n| head | listing `[]`, value still on the primary, index empty |\n| base | listing `[fresh]`, index intact |\n| head, replica reads off | listing `[fresh]`, index intact |\n\n`redis2` and `redis2_sentinel` do not set these options. With `routeByLatency`, exposure depends on which node is closest. Separately, and pre-existing: `filer.toml` documents `readOnly`, but the code reads `useReadOnly`.\n\n**Suggested fix (untested):** check existence on the primary, both before `ZRem` and after it. `EVAL` is not flagged read-only, so go-redis routes it to the key's primary:\n\n```go\nn, err := store.Client.Eval(ctx, `return redis.call('EXISTS', KEYS[1])`,\n    []string{store.getKey(string(path))}).Int64()\n// before ZRem: return if err != nil || n != 0\n// after ZRem:  re-add if err != nil || n != 0\n```\n\nA simpler alternative is to skip the cleanup when replica reads are enabled.",
+      "file": "weed/filer/redis2/universal_redis_store.go",
+      "line": 208,
+      "severity": "Critical",
+      "why_it_matters": "Live entries can be permanently removed from the directory index when redis_cluster2 reads from replicas.",
+      "suggested_fix": "Confirm existence on the primary (e.g. via EVAL) before and after ZRem, or skip cleanup when replica reads are enabled."
+    },
+    {
+      "title": "### 2. Failures while restoring the member are silent\n\n**Consider:** Log failures in `removeOrphanedDirectoryListMember` and do not skip the re-check.\n`weed/filer/redis2/universal_redis_store.go:238-250`\n\nIf a concurrent insert recreated the value, two failures leave the live entry hidden with no trace:\n\n- `ZRem` returns an error after the server has applied it (for example, a lost reply). The function returns without re-checking.\n- The final `ZAddNX` fails. Its error is discarded.\n\nBoth need a race and a failure together. Fall through to the existence check when `ZRem` errors, and log a failed `ZAddNX` with the path. A filer crash between `ZREM` and `ZADD` would still lose the member, because the two steps are not atomic.",
+      "file": "weed/filer/redis2/universal_redis_store.go",
+      "line": 238,
+      "severity": "Consider",
+      "why_it_matters": "A race combined with a failed ZRem reply or ZAddNX leaves a live entry hidden with no log.",
+      "suggested_fix": "Fall through to the existence check when ZRem errors, and log a failed ZAddNX with the path."
+    },
+    {
+      "title": "### 3. The `EXISTS` error path is untested, and CI skips these tests\n\n**Optional:** Add a test for a failing `EXISTS`, and run the Redis tests in CI.\n`weed/filer/redis2/universal_redis_store.go:246`, `weed/filer/redis2/universal_redis_store_test.go:19`\n\nI mutated `if err == nil && exists == 0` in overlay copies:\n\n- Changing `&&` to `||` was caught by `TestRemoveOrphanedDirectoryListMemberKeepsRecreatedEntry`.\n- Dropping `err == nil &&` **stayed green**. With that change, a failed `EXISTS` would leave a live entry de-indexed.\n\nThe missing case is \"the member is restored when `EXISTS` fails\", which a `redis.Hook` can force. Also, every new test skips unless `RUN_REDIS_TESTS=1`, and I found nothing under `.github` that sets it, so CI does not protect this fix.",
+      "file": "weed/filer/redis2/universal_redis_store.go",
+      "line": 246,
+      "severity": "Optional",
+      "why_it_matters": "The EXISTS error path is untested, and CI skips the new tests.",
+      "suggested_fix": "Add a test that forces EXISTS to fail with a redis.Hook, and run the Redis tests in CI."
+    },
+    {
+      "title": "### 4. A lost subdirectory's index can now be left behind\n\n**FYI:** Removing an orphaned subdirectory member also stops the parent's recursive delete from cleaning that subdirectory's index.\n`weed/filer/redis2/universal_redis_store.go:208`, `:159-167`\n\n`DeleteFolderChildren` deletes `<child>\\x00` only for names still in the parent index. If a directory's value key was evicted or deleted out of band, a listing now removes its name, so its child index survives a later recursive delete of the parent. If the same path is recreated, old children whose values still exist could reappear. Directories get no TTL through `CreateEntry`, so this is a narrow case.",
+      "file": "weed/filer/redis2/universal_redis_store.go",
+      "line": 208,
+      "severity": "FYI",
+      "why_it_matters": "A lost subdirectory's child index can survive a recursive delete of the parent.",
+      "suggested_fix": null
+    },
+    {
+      "title": "### 5. Orphans can still shorten a listing page (pre-existing)\n\n**FYI:** Pre-existing: skipped orphans count against the store's `limit`.\n`weed/filer/redis2/universal_redis_store.go:189-211`\n\nA page can come back short or empty although live entries follow. The filer then reports `hasMore=false`, and `IsDirectoryEmpty` (limit 1) can report empty when the first member is an orphan. This change improves it, because each orphan now misleads at most once instead of on every listing. A directory with a large existing backlog may still need several listings to converge.",
+      "file": "weed/filer/redis2/universal_redis_store.go",
+      "line": 189,
+      "severity": "FYI",
+      "why_it_matters": "Pre-existing: skipped orphans can shorten or empty a listing page.",
+      "suggested_fix": null
+    }
+  ]
+}

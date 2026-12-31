@@ -1,0 +1,54 @@
+{
+  "status": "complete",
+  "verdict": "Request changes",
+  "findings": [
+    {
+      "title": "**Critical:** `src/utils/body.ts:126-131`: `parseBody()` after `c.req.formData()` is now broken (regression).\n\n`parseFormData` always calls `request.arrayBuffer()` and never checks `bodyCache.formData`. When `formData()` ran first, `HonoRequest` rebuilds the bytes with `new Response(cachedFormData).arrayBuffer()`. Those bytes are multipart with a new boundary, but they are parsed using the original `Content-Type` header. Base and head compared with the same probe:\n\n| Request body, after `await c.req.formData()` | `main` | `review-head` |\n|---|---|---|\n| multipart, `parseBody()` | `{\"a\":\"1\"}` | throws `TypeError: Failed to parse body as FormData` |\n| urlencoded, `parseBody()` | `{\"a\":\"1\"}` | **no error, wrong data**: the multipart text is split into a garbage key and value |\n\nLine 130 then overwrites the good cached `FormData` with the bad result, so a later `c.req.formData()` also fails (multipart) or returns the garbage (urlencoded). Any app where a middleware reads `formData()` and the handler calls `parseBody()` is affected. The mixed-case fix does not need this.\n\n**Fix:** reuse the cache first, at the top of `parseFormData`:\n\n```ts\nconst cached = request instanceof HonoRequest ? request.bodyCache.formData : undefined\nif (cached) {\n  return convertFormDataToBodyData<T>(await cached, options)\n}\n```\n\nI applied this to a scratch copy. All the `formData()` then `parseBody()` cases returned `{\"a\":\"1\"}` again, and the other orderings in the probe were unchanged. Add a test for `formData()` followed by `parseBody()`, for both multipart and urlencoded; none of the tests I ran covers it. `validator.ts:115-121` already does \"cached FormData, else `arrayBuffer` then `bufferToFormData` then cache\". A single shared helper would stop the two copies drifting apart, which is how this check was lost.",
+      "file": "src/utils/body.ts",
+      "line": 126,
+      "severity": "Critical",
+      "why_it_matters": "Previously working request handling now throws for multipart and silently returns wrong data for urlencoded, and it poisons the FormData cache.",
+      "suggested_fix": "Return the cached bodyCache.formData at the top of parseFormData, add formData()-then-parseBody() tests for both types, and preferably share one helper with the validator."
+    },
+    {
+      "title": "**Consider:** `src/utils/body.ts:104-106`: moving from `startsWith` to an exact match drops comma-joined headers.\n\nWith `Content-Type: application/x-www-form-urlencoded, application/x-www-form-urlencoded` (a header sent or appended twice), `main` returns `{\"a\":\"1\"}` and this head returns `{}` with no error. Exact matching is otherwise a good tightening, since it no longer accepts `multipart/form-datafoo`. If duplicated headers from clients or proxies should keep working, handle that case explicitly and test it. If not, mention the change in the release notes.",
+      "file": "src/utils/body.ts",
+      "line": 104,
+      "severity": "Optional",
+      "why_it_matters": "A request that used to parse now yields an empty body without any error.",
+      "suggested_fix": "Decide whether comma-joined values are supported; test it, or note the behavior change in the release notes."
+    },
+    {
+      "title": "**Optional:** `src/utils/body.ts:126`: `parseBody()` now keeps the raw upload in memory.\n\n`request.arrayBuffer()` stores the whole body in `bodyCache`, where it stays for the life of the request next to the parsed `FormData`. `new Response(arrayBuffer)` in `bufferToFormData` also takes its own copy while parsing. Before, `formData()` kept no raw buffer. For large multipart uploads on memory-limited runtimes this raises peak memory noticeably (I read this from the code and did not measure it). `validator('form')` already behaves this way.\n\nNode 24's `Response.formData()` accepts mixed-case media types without any help (checked). If the other supported runtimes do too (not checked), you could keep `request.formData()` here and change only the guard. That would also avoid the Critical issue above.",
+      "file": "src/utils/body.ts",
+      "line": 126,
+      "severity": "Optional",
+      "why_it_matters": "Large uploads now hold extra copies of the body, which matters under tight memory limits.",
+      "suggested_fix": "If supported runtimes parse mixed-case types natively, keep request.formData() and change only the media type guard."
+    },
+    {
+      "title": "**Optional (pre-existing):** `src/middleware/method-override/index.ts:74` and `:92` still match the media type case-sensitively.\n\nBoth use `contentType?.startsWith(...)`, so a `Multipart/Form-Data` or `Application/X-WWW-Form-Urlencoded` request silently skips the method override. This PR does not introduce or worsen it, but it is the same bug as #5060 and could be fixed here or in a follow-up. (Read from the code; not probed.)",
+      "file": "src/middleware/method-override/index.ts",
+      "line": 74,
+      "severity": "Optional",
+      "why_it_matters": "Mixed-case form requests still skip method override, the same class of bug this PR set out to fix.",
+      "suggested_fix": "Compare the lowercased media type, as parseBody now does."
+    },
+    {
+      "title": "**Optional:** `src/utils/buffer.test.ts:120-132`: this test does not guard the `buffer.ts` change on Node.\n\nA plain `Response.formData()` on Node 24 already parses `Multipart/Form-Data; boundary=\u2026` and `Application/X-WWW-Form-Urlencoded`, so the test should still pass if the lowercasing at `src/utils/buffer.ts:113` were removed. If the normalization is there for a particular runtime, name it in the comment. Then either cover it in that runtime's suite or assert the header passed to `Response`.",
+      "file": "src/utils/buffer.test.ts",
+      "line": 120,
+      "severity": "Optional",
+      "why_it_matters": "The new normalization could be removed without a Node test failing.",
+      "suggested_fix": "Name the runtime that needs it and test it there, or assert the normalized header."
+    },
+    {
+      "title": "**FYI:** `src/utils/body.ts:125-131`: other visible effects of no longer calling `request.formData()`.\n\n- **Better:** `parseBody()` after `text()` or `arrayBuffer()` used to throw and now works. `cloneRawRequest()` after `parseBody()` also round-trips correctly now; on `main` it failed for multipart and returned garbage for urlencoded.\n- **Different:** `c.req.blob()` after `parseBody()` now has an empty `type` (it was `multipart/form-data;boundary=\u2026`).\n- **Different:** code that stubs or overrides `req.formData()` is no longer called by `parseBody()`. That is why the `should not update file object properties` test had to be rewritten.",
+      "file": "src/utils/body.ts",
+      "line": 125,
+      "severity": "FYI",
+      "why_it_matters": "These are behavior changes beyond the case-insensitivity fix that users or maintainers may notice.",
+      "suggested_fix": null
+    }
+  ]
+}
