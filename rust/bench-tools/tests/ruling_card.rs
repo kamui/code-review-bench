@@ -261,9 +261,7 @@ fn a_turns_on_that_is_not_a_sentence_is_refused() {
     }
 }
 
-#[test]
-fn nearest_rulings_show_how_the_pinned_sheet_says_each_was_decided() {
-    let root = root();
+fn pinned_sheet(root: &Root) -> Value {
     std::fs::create_dir_all(root.0.join(SHEET).parent().unwrap()).unwrap();
     std::fs::write(
         root.0.join(SHEET),
@@ -272,7 +270,13 @@ fn nearest_rulings_show_how_the_pinned_sheet_says_each_was_decided() {
          ## Prior one, second comment\n\nRuling: prior-1. Decision: C2.\nOutcome: does-not-recover (says what goes wrong: no, identifies the cause as a fault: yes).\n\nThe owner's ground.\n",
     )
     .unwrap();
-    let sheet = root.pin(SHEET);
+    root.pin(SHEET)
+}
+
+#[test]
+fn nearest_rulings_show_how_the_pinned_sheet_says_each_was_decided() {
+    let root = root();
+    let sheet = pinned_sheet(&root);
     root.edit(|object| {
         if let Some(Value::Object(case)) = object.get_mut("case") {
             case.insert("precedents".into(), sheet.clone());
@@ -323,6 +327,33 @@ fn nearest_rulings_show_how_the_pinned_sheet_says_each_was_decided() {
     assert!(
         card.contains("\nFLAGGED   1 rule gap (assessor-1)\n"),
         "{card}"
+    );
+}
+
+#[test]
+fn a_record_that_cites_one_decision_of_a_ruling_is_refused() {
+    let root = root();
+    let sheet = pinned_sheet(&root);
+    let cite = |nearest: &str| {
+        root.edit(|object| {
+            if let Some(Value::Object(case)) = object.get_mut("case") {
+                case.insert("precedents".into(), sheet.clone());
+            }
+            for answer in answers(object) {
+                answer.insert("precedents".into(), sheet.clone());
+                answer.insert("nearest".into(), json(nearest));
+            }
+        });
+    };
+    cite(r#"["prior-1"]"#);
+    assert!(root.check().status.success());
+    cite(r#"["prior-1.C1"]"#);
+    let check = root.check();
+    assert!(!check.status.success());
+    let said = String::from_utf8(check.stdout).unwrap();
+    assert!(
+        said.contains("prior-1.C1 is not a ruling in the index"),
+        "{said}"
     );
 }
 

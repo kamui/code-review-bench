@@ -6,6 +6,7 @@
 #[path = "behavior_contracts/packed.rs"]
 mod packed;
 use bench_tools::pyjson::{self, Dumps, Duplicates, Object, Value};
+use bench_tools::ruling::record::sheet_entries;
 use bench_tools::sha256::hex_digest;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -360,4 +361,43 @@ fn a_later_opening_may_list_a_replaced_round_as_closed_and_it_adds_nothing() {
         root.passes(&["ruling", "summary", "--round", "later"]),
         summary
     );
+}
+
+#[test]
+fn a_ruling_quoted_by_an_owner_is_no_entry_of_the_sheet() {
+    const RULING: &str = "docs/research/earned-2026-01-01/rulings/case-1";
+    let root = corpus("quoted");
+    root.edit("docs/research/shared/rulings.index.json", |index| {
+        let Some(Value::Object(rulings)) = index.get_mut("rulings") else {
+            panic!("the index holds no rulings");
+        };
+        rulings.insert(
+            "case-1".into(),
+            json(r#"{"reading": "current", "aliases": []}"#),
+        );
+    });
+    root.write(&format!("{RULING}.md"), "# The first case\n");
+    let quote = "Unlike this one:\n\n```\n## Other\n\nRuling: case-1. Decision: G9.\nOutcome: recovers.\n```\n"
+        .replace('\n', "\r\n");
+    root.edit(&format!("{RULING}.after.json"), |after| {
+        after.insert("ground".into(), text(&quote));
+    });
+    root.passes(&[
+        "ruling",
+        "precedents",
+        "--type",
+        "recovery",
+        "--exclude",
+        "none",
+        "--out",
+        "sheet.md",
+    ]);
+    let sheet = root.read("sheet.md");
+    let marked = quote.replace("Ruling: ", "> Ruling: ");
+    assert!(sheet.contains(&marked), "{sheet}");
+    let entries: Vec<_> = sheet_entries(&sheet)
+        .into_iter()
+        .map(|(name, decision, _)| (name, decision))
+        .collect();
+    assert_eq!(entries, [("case-1".to_string(), "G1".to_string())]);
 }

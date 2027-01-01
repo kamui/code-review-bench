@@ -493,12 +493,34 @@ impl Decision {
         )
     }
 
+    /// The ruling `cited` names, by its name or an alias, alone or as `<ruling>.<decision>` for an entry of the sheet.
+    /// A citation that names none is returned as it is, for the index check to refuse.
+    fn ruling(&self, cited: &Value) -> S<Value> {
+        let canonical =
+            |name: &Value| record::canonical(name, &self.rulings).map_err(|error| error.describe());
+        let Some(name) = cited.as_str() else {
+            return Ok(cited.clone());
+        };
+        let ruling = canonical(cited)?;
+        if ruling.truthy() {
+            return Ok(ruling);
+        }
+        let entries = record::sheet_entries(&self.precedents);
+        for (at, _) in name.match_indices('.') {
+            let ruling = canonical(&text(&name[..at]))?;
+            if entries.iter().any(|(entry, decision, _)| {
+                ruling.as_str() == Some(entry) && *decision == name[at + 1..]
+            }) {
+                return Ok(ruling);
+            }
+        }
+        Ok(cited.clone())
+    }
+
     /// Whether the session was shown the ruling `name`: its entry in the sheet, or a citation in the rule. A bare
     /// alias such as `S2` is also how rules name their clauses, so in the rule only a longer name counts.
     fn shows(&self, name: &Value) -> S<bool> {
-        let name = record::canonical(name, &self.rulings)
-            .map_err(|error| error.describe())?
-            .py_str();
+        let name = self.ruling(name)?.py_str();
         let aliases = field(field(&self.rulings, &name)?, "aliases")?;
         let mut names = vec![name.as_str()];
         names.extend(
@@ -779,7 +801,9 @@ fn answer_prompt(decision: &Decision, input: &str) -> S<String> {
          - `outcome`: one of {}\n\
          - `same_fault_as`: the id of the known problem when the outcome is `duplicate`, else null\n\
          - `clauses`: a list of the names of the rules that decided it, or an empty list\n\
-         - `nearest`: a list of the earlier rulings most like this case, by the names given above, or an empty list\n\
+         - `nearest`: a list of the earlier rulings most like this case, or an empty list. An entry that says \
+         `Ruling: <name>. Decision: <decision>.` is cited as `<name>`, without its decision. Cite a ruling that only \
+         the rule names as the rule names it\n\
          - `conflict`: null, or one sentence naming two rules that point different ways\n\
          - `rule_gap`: null, or one sentence where the rule does not cover the case\n\
          - `confidence`: `high`, `medium` or `low`\n\
@@ -1544,6 +1568,20 @@ fn check_answer(decision: &Decision, answer: Object) -> S<Value> {
     if !names_problem {
         answer.insert("same_fault_as".into(), Value::Null);
     }
+    let cited = match answer.get("nearest") {
+        Some(Value::Array(cited)) => cited.clone(),
+        _ => Vec::new(),
+    };
+    if !cited.is_empty() {
+        let mut nearest: Vec<Value> = Vec::new();
+        for name in &cited {
+            let ruling = decision.ruling(name)?;
+            if !nearest.iter().any(|named| named.py_eq(&ruling)) {
+                nearest.push(ruling);
+            }
+        }
+        answer.insert("nearest".into(), Value::Array(nearest));
+    }
     let faults = record::unfiled_answer_faults(
         &decision.kind,
         &answer,
@@ -1556,7 +1594,7 @@ fn check_answer(decision: &Decision, answer: Object) -> S<Value> {
     if names_problem {
         decision.check_duplicate(&answer, "same_fault_as")?;
     }
-    for cited in list(&answer, "nearest")? {
+    for cited in &cited {
         require(
             decision.shows(cited)?,
             format!(
@@ -2045,5 +2083,95 @@ mod tests {
         assert!(names_whole("See R1, and R10.", "R1"));
         assert!(!names_whole("See R10.", "R1"));
         assert!(!names_whole("See AR1.", "R1"));
+    }
+
+    fn deciding() -> Decision {
+        let rulings = r#"{"regrade-v10-18":{"aliases":["regrade v10 18"],"reading":"current"},"regrade-v3-8":{"aliases":["V8"],"reading":"current"},"regrade-6":{"aliases":[],"reading":"current"},"regrade-7":{"aliases":[],"reading":"current"},"regrade-9":{"aliases":[],"reading":"current"}}"#;
+        Decision {
+            kind: "band".into(),
+            checkout: PathBuf::new(),
+            target: String::new(),
+            subject: None,
+            roster: None,
+            rule: "Apply the rule as regrade-9 did.".into(),
+            precedents: SHEET.into(),
+            rulings: pyjson::loads(rulings, Duplicates::Refuse).unwrap(),
+            clauses: Value::Null,
+            cache_root: PathBuf::new(),
+            dispute: None,
+            known: BTreeSet::new(),
+        }
+    }
+
+    const SHEET: &str = "## One\n\nRuling: regrade-v10-18. Decision: C1nc.\nOutcome: serious.\n\n\
+                         ## Two\n\nRuling: regrade-v3-8. Decision: C1na.\nOutcome: serious.\n\n\
+                         ## Three\n\nRuling: regrade-v3-8. Decision: comment D.\nOutcome: serious.\n\n\
+                         ## Four\n\nRuling: regrade-6. Decision: M1.\nOutcome: serious.\n";
+
+    /// The `nearest` that is saved for an answer citing `cited`.
+    fn saved(cited: &[&str]) -> S<Value> {
+        let answer = object(vec![
+            ("exposure", text("none")),
+            ("outcome", text("serious")),
+            ("same_fault_as", Value::Null),
+            ("clauses", strings([])),
+            ("nearest", strings(cited.iter().copied())),
+            ("conflict", Value::Null),
+            ("rule_gap", Value::Null),
+            ("confidence", text("high")),
+            ("short_of_high", strings([])),
+            ("would_settle", Value::Bool(true)),
+            ("reason", text("The changed line drops the value.")),
+        ]);
+        let Value::Object(answer) = answer else {
+            unreachable!()
+        };
+        Ok(field(&check_answer(&deciding(), answer)?, "nearest")?.clone())
+    }
+
+    #[test]
+    fn a_citation_of_one_decision_is_saved_as_its_ruling() {
+        for (cited, rulings) in [
+            (
+                &["regrade-v10-18.C1nc", "regrade-v3-8.C1na", "regrade-6.M1"][..],
+                &["regrade-v10-18", "regrade-v3-8", "regrade-6"][..],
+            ),
+            (
+                &["regrade-v3-8.C1na", "V8.comment D", "regrade-v3-8", "V8"],
+                &["regrade-v3-8"],
+            ),
+            (
+                &["regrade v10 18", "regrade-9"],
+                &["regrade-v10-18", "regrade-9"],
+            ),
+        ] {
+            assert_eq!(
+                saved(cited).map(|saved| json(&saved)),
+                Ok(json(&strings(rulings.iter().copied()))),
+                "{cited:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_citation_of_a_decision_the_sheet_does_not_hold_is_refused() {
+        for (cited, problem) in [
+            ("regrade-8.C1", "regrade-8.C1 is not a ruling in the index"),
+            (
+                "regrade-6.C1na",
+                "regrade-6.C1na is not a ruling in the index",
+            ),
+            (
+                "regrade-v3-8.C1n",
+                "regrade-v3-8.C1n is not a ruling in the index",
+            ),
+            ("regrade-6.", "regrade-6. is not a ruling in the index"),
+            ("regrade-9.C1", "regrade-9.C1 is not a ruling in the index"),
+            ("regrade-7.C1", "regrade-7.C1 is not a ruling in the index"),
+            ("regrade-7", "regrade-7, which the session was not shown"),
+        ] {
+            let refused = saved(&["regrade-6.M1", cited]).unwrap_err();
+            assert!(refused.contains(problem), "{cited}: {refused}");
+        }
     }
 }
