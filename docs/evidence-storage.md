@@ -292,6 +292,8 @@ The field rules need no private value and always apply:
 
 They match plain JSON and JSON nested inside JSON strings, where each quote is escaped by any number of backslashes. A value that is already a placeholder is left alone, so a second pass changes nothing.
 
+The address rule also covers two lines of the Antigravity log, `applyAuthResult: email=` and `OAuth: authenticated successfully as `, each followed by the address. Before the `@`, an address may hold ASCII letters and digits, any of ``.!#$%&'*+-/=?^_`{|}~`` and any non-ASCII character. Each may also be written as its `\u` escape, as in a JSON string, such as `\u0027` for an apostrophe. A quoted name, as in `"first last"@example.com`, does not match; list such an address in the values file.
+
 The structure rules need no private value either. They match only plain JSON strings (newlines escaped once) and text, and leave a value that is already a placeholder alone:
 
 | Where | Replacement |
@@ -419,7 +421,7 @@ Two checks confirm that an entry replaced values and nothing else.
 
 | Placeholder | Gap in the earlier bytes |
 | --- | --- |
-| `[redacted-email]` | An address the field rule matches: 1 to 128 letters, digits, `.`, `_`, `%`, `+` and `-`, an `@`, then 1 to 254 letters, digits, `.` and `-` ending in a letter or digit |
+| `[redacted-email]` | An address the field rule matches: 1 to 128 bytes of ASCII letters, digits, ``.!#$%&'*+-/=?^_`{\|}~`` and non-ASCII characters, none of them escaped, an `@`, then 1 to 254 letters, digits, `.` and `-` ending in a letter or digit |
 | `[redacted-organization]` | 4 to 64 letters, digits and `-` |
 | `[redacted-account]` | 1 to 256 letters, digits, `.`, `_` and `-` |
 | `[redacted-plan]` | 2 to 20 letters, digits, `_` and `-` |
@@ -431,7 +433,7 @@ Two checks confirm that an entry replaced values and nothing else.
 
 Apart from the two blocks the structure rules replace, no gap holds whitespace, a line break, a quote or a backslash, so a gap is never a sentence, a line or a paragraph. Only an address and a Windows account may hold other punctuation, as their rules allow. The longest values are the field rules' own bounds. The instruction and skill-list gaps are found by running those rules on the earlier bytes. The recorded counts must match what the check finds. When the piece after one placeholder could align at more than 4096 places, the check refuses the entry rather than search them all; an honest redaction aligns at one.
 
-The check can refuse an honest redaction. The `creator_*` field rule takes any characters but a quote and a backslash, and the values file may list an address, an account or a machine name with characters outside the classes above, such as a space, a comma or a colon. `repin` then refuses the file, writes nothing, and prints `the redaction-only re-check would refuse this redaction of <path> (… they part at byte <N> of the redacted bytes); repin cannot record it`. Such a file cannot use this path. The check has two limits that no rule without the values can close, because the values are what it lacks:
+The check can refuse an honest redaction. The address rule also takes `\u` escapes before the `@`, and a gap never holds a backslash. The `creator_*` field rule takes any characters but a quote and a backslash, and the values file may list an address, an account or a machine name with characters outside the classes above, such as a space, a comma or a colon. `repin` then refuses the file, writes nothing, and prints `the redaction-only re-check would refuse this redaction of <path> (… they part at byte <N> of the redacted bytes); repin cannot record it`. Such a file cannot use this path. The check has two limits that no rule without the values can close, because the values are what it lacks:
 
 - The entry's author chooses the stand-ins the check splits at. A stand-in may replace an ordinary word of its length that occurs nowhere else.
 - A gap may take neighbouring characters of its own class with it, such as `-suffix` joined to an account id or `.example` joined to an address, because those are characters the values themselves can hold.
