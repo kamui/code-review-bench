@@ -398,7 +398,7 @@ pub(super) fn protect(clone: &Path) -> io::Result<()> {
 mod tests {
     use super::super::tests::Scratch;
     use super::*;
-    use std::process::Command;
+    use std::process::{Command, Stdio};
 
     fn base(label: &str) -> (Scratch, PathBuf) {
         let scratch = nix::unistd::mkdtemp(Path::new("/dev/shm/bench-watch-XXXXXX"))
@@ -406,7 +406,7 @@ mod tests {
             .unwrap_or_else(|_| Scratch::new(label));
         let clone = scratch.0.join("clone");
         fs::create_dir_all(clone.join("node modules")).unwrap();
-        fs::write(clone.join("node modules/dep"), "old").unwrap();
+        crate::write_in_child(&clone.join("node modules/dep"), b"old");
         (scratch, clone)
     }
 
@@ -424,15 +424,36 @@ mod tests {
     #[test]
     fn writer_held_across_protection_requires_full_verification() {
         let (_scratch, clone) = base("writer");
-        let writer = File::options()
+        // A command spawned on another test thread can outlive a writer of this process with a copy of it, so the
+        // writer whose end the watch must see belongs to a child.
+        let mut writer = Command::new("sh")
+            .args(["-c", "exec 3<>\"$1\" && echo open && read -r _", "sh"])
+            .arg(clone.join("node modules/dep"))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut opened = [0; 5];
+        let stdout = writer.stdout.as_mut().unwrap();
+        stdout.read_exact(&mut opened).unwrap();
+        protect(&clone).unwrap();
+        let refused = Watch::start(&clone).err().unwrap();
+        assert_eq!(refused.to_string(), "open writer on shared base");
+        drop(writer.stdin.take());
+        writer.wait().unwrap();
+        Watch::start(&clone).unwrap();
+    }
+
+    #[test]
+    fn writer_in_this_process_requires_full_verification() {
+        let (_scratch, clone) = base("own-writer");
+        let _writer = File::options()
             .read(true)
             .write(true)
             .open(clone.join("node modules/dep"))
             .unwrap();
         protect(&clone).unwrap();
         assert!(Watch::start(&clone).is_err());
-        drop(writer);
-        Watch::start(&clone).unwrap();
     }
 
     #[test]

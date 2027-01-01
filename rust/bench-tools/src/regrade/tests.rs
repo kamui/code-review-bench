@@ -1459,6 +1459,7 @@ fn preflight_splits_one_run_and_finishes_before_any_preparation() {
 fn a_preflight_group_starts_as_soon_as_another_ends() {
     let queue = [(RUN, "t1"), (RUN, "t2"), (RUN, "t3"), ("runs/r2", "t4")];
     let mut bench = Bench::of(&queue, CLAUDE, |_| {});
+    bench.fake.preflight_together = 2;
     bench.fake.preflight_outlasts = Some(("t1", 3));
     assert_eq!(bench.run_with(None, 2, None), Ok(0));
     assert_eq!(bench.fake.calls("preflight").len(), 3);
