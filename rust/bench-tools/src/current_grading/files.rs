@@ -72,26 +72,30 @@ const WITHOUT_LINKS: i32 = nix::libc::O_NOFOLLOW_ANY;
 /// Whether `path` names `file`. The system gives the whole path of an open file at once, so no rename falls between
 /// two parts of it.
 #[cfg(not(target_os = "macos"))]
-fn is_at(file: &File, path: &Path) -> io::Result<bool> {
+fn is_at(file: &File, path: &Path) -> Py<bool> {
     let open = format!("/proc/self/fd/{}", file.as_raw_fd());
-    Ok(std::fs::read_link(open)? == path)
+    let found =
+        std::fs::read_link(&open).map_err(|error| failed(&PyPath::new(open.as_bytes()), &error))?;
+    Ok(found == path)
 }
 
 /// Whether `path` names `file`, which was opened `WITHOUT_LINKS`. The system gives the whole path of an open file at
-/// once, so no rename falls between two parts of it. That path has each name as the directory holds it, and `path` may
-/// have it in another letter case. A deleted file keeps its last path, so its links are counted.
+/// once, so no rename falls between two parts of it. It may spell that path in another way, such as in another letter
+/// case, and then calls the file that `path` leads to now by the same name. A deleted file keeps its last path, so its
+/// links are counted.
 #[cfg(target_os = "macos")]
-fn is_at(file: &File, path: &Path) -> io::Result<bool> {
-    use nix::errno::Errno;
+fn is_at(file: &File, path: &Path) -> Py<bool> {
     use nix::fcntl::{FcntlArg, fcntl};
 
-    let mut found = std::path::PathBuf::new();
-    match fcntl(file, FcntlArg::F_GETPATH(&mut found)) {
-        Err(Errno::ENOENT) => return Ok(false),
-        result => result?,
+    let called = |file: &File| {
+        let mut name = std::path::PathBuf::new();
+        fcntl(file, FcntlArg::F_GETPATH(&mut name)).ok()?;
+        Some(name)
     };
-    let named = found == path || std::fs::canonicalize(path).is_ok_and(|path| path == found);
-    Ok(named && file.metadata()?.nlink() > 0)
+    let named = called(file).is_some_and(|name| {
+        name == path || with_flags(path, WITHOUT_LINKS).is_ok_and(|now| called(&now) == Some(name))
+    });
+    Ok(named && file.metadata().is_ok_and(|found| found.nlink() > 0))
 }
 
 fn failed(path: &PyPath, error: &io::Error) -> Raised {
@@ -141,8 +145,7 @@ impl Files {
             file => file.map_err(|error| failed(path, &error))?,
         };
         let contents = self.contents(path, &file)?;
-        let named = is_at(&file, &path.to_path_buf()).map_err(|error| failed(path, &error))?;
-        Ok(named.then_some(contents))
+        Ok(is_at(&file, &path.to_path_buf())?.then_some(contents))
     }
 
     fn contents(&self, path: &PyPath, mut file: &File) -> Py<Rc<Contents>> {
@@ -218,6 +221,10 @@ mod tests {
         fs::remove_file(aside.join("file")).unwrap();
         fs::rename(&aside, &record).unwrap();
         fs::write(&path, "").unwrap();
+        assert!(!is_at(&file, &path).unwrap());
+
+        let file = with_flags(&path, WITHOUT_LINKS).unwrap();
+        fs::remove_dir_all(&record).unwrap();
         assert!(!is_at(&file, &path).unwrap());
         fs::remove_dir_all(directory).unwrap();
     }

@@ -515,14 +515,17 @@ fn a_file_is_pinned_below_directories_that_cannot_be_listed() {
     std::fs::remove_dir_all(directory).unwrap();
 }
 
-/// macOS finds a file by its name in any letter case.
+/// macOS finds a file by its name in any letter case, and below the volume its directory is on.
 #[cfg(target_os = "macos")]
 #[test]
-fn a_path_typed_in_another_letter_case_is_pinned() {
-    let directory = root("letter-case").canonicalize().unwrap();
+fn a_path_the_system_spells_differently_is_pinned() {
+    let directory = root("other-spelling").canonicalize().unwrap();
     write(&directory, "record/file", "one");
-    let path = PyPath::new(directory.join("Record/FILE").as_os_str().as_encoded_bytes());
-    let pinned = opened(&directory).pin_file(&path).unwrap();
-    assert_eq!(pinned.py_str(), json(&pin("Record/FILE", "one")).py_str());
+    let on_volume = Path::new("/System/Volumes/Data").join(directory.strip_prefix("/").unwrap());
+    for (root, name) in [(&directory, "Record/FILE"), (&on_volume, "record/file")] {
+        let path = PyPath::new(root.join(name).as_os_str().as_encoded_bytes());
+        let pinned = opened(root).pin_file(&path).unwrap();
+        assert_eq!(pinned.py_str(), json(&pin(name, "one")).py_str());
+    }
     std::fs::remove_dir_all(directory).unwrap();
 }
