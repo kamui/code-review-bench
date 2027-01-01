@@ -98,7 +98,7 @@ pub(crate) fn test_scratch(group: &str) -> std::path::PathBuf {
 
 /// Writes `path` from a child process. Until it execs, a command spawned on another test thread holds a copy of every
 /// file this process has open, so a file written here can stay open for writing after the write returns. Linux refuses
-/// to run such a file (ETXTBSY), and a shared base refuses it as an open writer.
+/// to run such a file (ETXTBSY).
 #[cfg(test)]
 pub(crate) fn write_in_child(path: &std::path::Path, contents: &[u8]) {
     use std::io::Write;
