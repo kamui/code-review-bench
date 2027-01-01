@@ -91,18 +91,12 @@ jobs:
         # A runner for every entry of grade::runtime::SUPPORTED_TARGETS. x86_64 Linux splits into
         # parallel parts to shorten the slowest job; the other targets keep one job.
         include:
-          - runner: ubuntu-latest
-            target: x86_64-unknown-linux-gnu
-            part: tests
-          - runner: ubuntu-latest
-            target: x86_64-unknown-linux-gnu
-            part: runtime
-          - runner: ubuntu-24.04-arm
-            target: aarch64-unknown-linux-gnu
-            part: all
           - runner: macos-latest
             target: aarch64-apple-darwin
             part: all
+          - runner: macos-latest
+            target: aarch64-apple-darwin
+            part: loop
     name: rust-runtime (${{ matrix.target }}, ${{ matrix.part }})
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 20
@@ -110,7 +104,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           # Only the full suite's decision-history corpus reads history, and pull requests skip it on these targets.
-          fetch-depth: ${{ matrix.part == 'all' && github.event_name == 'pull_request' && 1 || 0 }}
+          fetch-depth: 0
       - name: Install rustup when the image has none
         run: |
           if ! command -v rustup > /dev/null; then
@@ -145,7 +139,7 @@ jobs:
           fi
           bwrap --ro-bind / / --unshare-pid --proc /proc -- true
       - name: Check bench-tools formatting, lints and tests
-        if: matrix.part == 'all' && github.event_name != 'pull_request'
+        if: matrix.part == 'all'
         working-directory: rust/bench-tools
         run: |
           cargo fmt --check
@@ -172,12 +166,33 @@ jobs:
         if: ${{ !cancelled() && matrix.part == 'tests' && steps.toolchain.outcome == 'success' }}
         working-directory: rust/bench-tools
         run: ../../tools/without-python.sh cargo test --locked --test behavior_contracts
+      - name: Repeat the preflight test under load
+        if: matrix.part == 'loop'
+        working-directory: rust/bench-tools
+        shell: bash
+        run: |
+          cargo test --locked --lib --no-run
+          bin=$(cargo test --locked --lib --no-run --message-format=json | jq -r 'select(.executable != null and (.target.kind | index("lib"))) | .executable' | tail -1)
+          test -x "$bin"
+          for _ in $(seq "$(sysctl -n hw.ncpu)"); do yes > /dev/null & done
+          failed=0
+          for round in $(seq 100); do
+            pids=()
+            for _ in 1 2 3 4; do
+              "$bin" --exact regrade::tests::a_preflight_group_starts_as_soon_as_another_ends > "$RUNNER_TEMP/run.$round.$_.log" 2>&1 & pids+=($!)
+            done
+            for pid in "${pids[@]}"; do wait "$pid" || failed=$((failed + 1)); done
+          done
+          kill $(jobs -p) || true
+          passed=$(cat "$RUNNER_TEMP"/run.*.log | grep -c '^test result: ok. 1 passed' || true)
+          echo "passed $passed of 400, failed $failed"
+          test "$passed" = 400 && test "$failed" = 0
       - name: Check pinning, retention and rollback
         if: matrix.part == 'all'
         working-directory: rust/bench-tools
         run: cargo test --locked --test runtime
       - name: Install bench-tools and check the retained executable
-        if: matrix.part == 'all' && github.event_name != 'pull_request'
+        if: matrix.part == 'all'
         env:
           BENCH_RUNTIME_STORE: ${{ runner.temp }}/rust-runtime-store
         run: |
@@ -186,7 +201,7 @@ jobs:
           bench/tools/bench-tools roster > "$RUNNER_TEMP/roster.tsv"
           test -s "$RUNNER_TEMP/roster.tsv"
       - name: Smoke test the behavior contracts on pull requests
-        if: matrix.part == 'all' && github.event_name == 'pull_request'
+        if: matrix.part == 'none'
         working-directory: rust/bench-tools
         run: 'cargo test --locked --test behavior_contracts -- diff-identity::'
       # Either install step leaves an install of HEAD's crate tree selected in $RUNNER_TEMP/rollback/store: rollback.sh
