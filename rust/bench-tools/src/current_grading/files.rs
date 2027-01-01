@@ -141,8 +141,8 @@ fn is_at(file: &File, path: &Path) -> Py<bool> {
     }
 }
 
-/// Whether `error`, from a path that a file was just opened at, says that the path leads elsewhere by now: nothing, a
-/// symbolic link or a directory is at a part of it. `EINVAL` comes from a link that is being replaced.
+/// Whether `error`, from a path that a file was just opened at, says that the path leads elsewhere by now: a part of it
+/// is missing, or is a symbolic link or another kind of file. `EINVAL` comes from a link that is being replaced.
 #[cfg(target_os = "macos")]
 fn means_path_changed(error: &io::Error) -> bool {
     use nix::libc::{EINVAL, EISDIR, ELOOP, ENOENT, ENOTDIR};
@@ -201,7 +201,7 @@ impl Files {
 
     /// `read_resolved`, refused as well when the file is not at that path once it was read, because the file or a
     /// directory above it was moved or replaced. The bytes are then those of a file with another name or none. The outer
-    /// error is one that kept the system from telling where the file is, which another attempt does not change.
+    /// error comes from that last check. It does not mean that the path changed, so resolving it again is no help.
     pub(super) fn read_in_place(&self, path: &PyPath) -> Py<Py<Rc<Contents>>> {
         let resolved = path.to_path_buf();
         let read = open(path, &resolved).and_then(|file| Ok((self.contents(path, &file)?, file)));
