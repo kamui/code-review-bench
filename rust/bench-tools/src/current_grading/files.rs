@@ -196,4 +196,35 @@ mod tests {
         assert!(files.read(&path).is_err());
         fs::remove_dir_all(directory).unwrap();
     }
+
+    #[test]
+    fn an_open_file_is_only_at_the_path_that_names_it_now() {
+        let directory = crate::test_scratch("open-file").join(std::process::id().to_string());
+        let (record, aside) = (directory.join("record"), directory.join("aside"));
+        fs::create_dir_all(&record).unwrap();
+        let directory = directory.canonicalize().unwrap();
+        let path = directory.join("record/file");
+        fs::write(&path, "").unwrap();
+        let file = with_flags(&path, WITHOUT_LINKS).unwrap();
+        assert!(is_at(&file, &path).unwrap());
+
+        fs::rename(&record, &aside).unwrap();
+        fs::create_dir(&record).unwrap();
+        fs::write(&path, "").unwrap();
+        assert!(!is_at(&file, &path).unwrap());
+        assert!(is_at(&file, &directory.join("aside/file")).unwrap());
+
+        fs::remove_dir_all(&record).unwrap();
+        fs::remove_file(aside.join("file")).unwrap();
+        fs::rename(&aside, &record).unwrap();
+        fs::write(&path, "").unwrap();
+        assert!(!is_at(&file, &path).unwrap());
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn a_directory_is_not_opened_as_a_file() {
+        let error = through_links(&std::env::temp_dir()).unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(nix::libc::EISDIR));
+    }
 }
