@@ -1,0 +1,38 @@
+{
+  "status": "complete",
+  "verdict": "Approve",
+  "findings": [
+    {
+      "title": "**Consider:** `clientconn.go:922` — the PR fixes a race but adds no regression test. *(gap introduced by this change, not pre-existing)*\n\nThe only thing guarding this invariant is `Test/AuthorityRevive` in `xds/internal/xdsclient/tests`, which failed about 0.4% of the time on the base (399 of 100000, per the issue). A revert or a future re-split of the critical section would show up as a rare flake in an unrelated package.\n\nA direct test is cheap. I ran one from a scratch module outside the clone: a custom balancer calls `sc.Connect()` 64 times on one IDLE subchannel, a `WithContextDialer` counts dials and blocks until its context is cancelled, and the test asserts exactly one dial. At head it passes 400 iterations under `-race` in 9.5s. I could not run it against the base (see Verification), so its failure rate before the fix is unknown. Suggested fix: add a test of that shape to `clientconn_test.go`, and confirm it fails on the base before merging.",
+      "file": "clientconn.go",
+      "line": 922,
+      "severity": "Consider",
+      "why_it_matters": "The only thing guarding this invariant is `Test/AuthorityRevive` in `xds/internal/xdsclient/tests`, which failed about 0.4% of the time on the base (399 of 100000, per the issue). A revert or a future re-split of the critical section would show up as a rare flake in an unrelated package.",
+      "suggested_fix": "Add a test of that shape to `clientconn_test.go` (a custom balancer calls `sc.Connect()` 64 times on one IDLE subchannel, a `WithContextDialer` counts dials and blocks until its context is cancelled, assert exactly one dial), and confirm it fails on the base before merging."
+    },
+    {
+      "title": "**Consider:** `clientconn.go:983-996` — `go ac.resetTransportAndUnlock()` hands a locked `ac.mu` to a new goroutine, so `updateAddrs` now returns with the mutex still held. *(structural regression introduced by this change; not a correctness bug)*\n\n- The deferred `ac.transport.GracefulClose()` (lines 985-988) is documented as deferred because `GracefulClose => onClose` needs `ac.mu`. It used to run after the explicit unlock. It now runs while `ac.mu` is still held: it takes the old transport's `t.mu`, then blocks in `onClose` on `ac.mu` until the spawned goroutine reaches line 1262. The comment at 983-984 no longer describes why this works.\n- I checked this for deadlock and found none. The spawned goroutine's locked section (lines 1235-1262) only reads `ac` fields, computes the backoff and calls `updateConnectivityState`, which does a non-blocking `serializer.Schedule`. It never takes `t.mu` or anything the `UpdateAddresses` caller holds.\n- The cost is that `ac.mu` (flagged at line 1181 as an RPC-path mutex to be held minimally) is now held across a goroutine start. In practice this is negligible: when a transport exists the caller blocks at once and the new goroutine runs next.\n\nSuggested fix: keep lock and unlock in one function by splitting the method. A locked prelude captures `acCtx`, `addrs`, `backoffFor` and `connectDeadline` and sets `Connecting`; an unlocked body runs `tryAllAddrs` and the backoff. `connect()` would call prelude, unlock, body; `updateAddrs` would call prelude, unlock, `go body(...)`. That keeps the atomicity this PR adds and lets the deferred `GracefulClose` run after the unlock again. The author judged a restructuring risky in the review thread and a maintainer approved this shape, so this is their call. If the current shape stays, update the comment at 983-984 to say the deferred close waits for the spawned goroutine to release `ac.mu`.",
+      "file": "clientconn.go",
+      "line": 983,
+      "severity": "Consider",
+      "why_it_matters": "`updateAddrs` now returns with `ac.mu` still held. The deferred `ac.transport.GracefulClose()` runs while `ac.mu` is held, taking the old transport's `t.mu` and blocking in `onClose` until the spawned goroutine reaches line 1262; the comment at 983-984 no longer describes why this works. No deadlock was found, and the added hold time on the RPC-path mutex is negligible in practice.",
+      "suggested_fix": "Keep lock and unlock in one function by splitting the method: a locked prelude captures `acCtx`, `addrs`, `backoffFor` and `connectDeadline` and sets `Connecting`; an unlocked body runs `tryAllAddrs` and the backoff. `connect()` calls prelude, unlock, body; `updateAddrs` calls prelude, unlock, `go body(...)`. If the current shape stays, update the comment at 983-984 to say the deferred close waits for the spawned goroutine to release `ac.mu`."
+    },
+    {
+      "title": "**Nit:** `clientconn.go:1231-1233` — \"unconditionally connects the addrConn\" is not quite accurate: the function returns without connecting when `ac.ctx` is already cancelled (line 1236). Suggested wording: \"resetTransportAndUnlock starts a connection attempt without checking ac.state; it is a no-op if ac.ctx is done. ac.mu must be held by the caller; it is released before this function blocks and is not held on return.\"",
+      "file": "clientconn.go",
+      "line": 1231,
+      "severity": "Nit",
+      "why_it_matters": "\"unconditionally connects the addrConn\" is not quite accurate: the function returns without connecting when `ac.ctx` is already cancelled (line 1236).",
+      "suggested_fix": "Suggested wording: \"resetTransportAndUnlock starts a connection attempt without checking ac.state; it is a no-op if ac.ctx is done. ac.mu must be held by the caller; it is released before this function blocks and is not held on return.\""
+    },
+    {
+      "title": "**FYI** *(pre-existing in the base, not introduced here)*: `clientconn.go:990-992` — when `updateAddrs` is called with an empty list on a CONNECTING or READY subchannel, it sets `Idle` and then starts a connection attempt anyway. `tryAllAddrs` returns `nil` for zero addresses (`firstConnErr` is never set), so the attempt is treated as a success and the subchannel stays in `Connecting` with no transport. The base behaves the same; this PR only removes the brief `Idle` window. No action needed in this PR. I did not check whether any in-tree balancer can pass an empty list (`pickfirst` rejects empty address lists earlier).",
+      "file": "clientconn.go",
+      "line": 990,
+      "severity": "FYI",
+      "why_it_matters": "Pre-existing in the base: when `updateAddrs` is called with an empty list on a CONNECTING or READY subchannel, `tryAllAddrs` returns `nil` for zero addresses, so the attempt is treated as a success and the subchannel stays in `Connecting` with no transport.",
+      "suggested_fix": null
+    }
+  ]
+}

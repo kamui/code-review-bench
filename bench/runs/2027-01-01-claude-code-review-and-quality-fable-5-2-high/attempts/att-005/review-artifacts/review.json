@@ -1,0 +1,30 @@
+{
+  "status": "complete",
+  "verdict": "Approve",
+  "findings": [
+    {
+      "title": "**Consider:** `clientconn.go:922` — the fix ships without a regression test, and the existing suite will not reliably notice if the critical section is split again.\n- **Why it matters:** the only test known to observe the bug is `Test/AuthorityRevive`, which failed 399 times in 100000 on the base per the issue. A future refactor that reintroduces the gap would come back as a rare flake, not a red build.\n- **Suggested fix:** add a test in `test/` with a custom balancer that calls `sc.Connect()` many times on one IDLE SubConn and a `WithContextDialer` that counts dials and blocks; assert exactly one dial.\n- **Evidence:** I ran that shape as a scratch module outside the clone (200 `Connect()` calls per channel, 300 channels, `-race`) and it passes at head. I did not run it against the base, so I have not shown that it fails there.",
+      "file": "clientconn.go",
+      "line": 922,
+      "severity": "consider",
+      "why_it_matters": "the only test known to observe the bug is `Test/AuthorityRevive`, which failed 399 times in 100000 on the base per the issue. A future refactor that reintroduces the gap would come back as a rare flake, not a red build.",
+      "suggested_fix": "add a test in `test/` with a custom balancer that calls `sc.Connect()` many times on one IDLE SubConn and a `WithContextDialer` that counts dials and blocks; assert exactly one dial."
+    },
+    {
+      "title": "**Consider:** `clientconn.go:983-996` — `updateAddrs` now returns with `ac.mu` still locked and relies on the goroutine started by `go ac.resetTransportAndUnlock()` to release it.\n- **Correctness:** this is safe. `sync.Mutex` may be unlocked from another goroutine, and everything the new goroutine does before its first `Unlock` (`:1235-1262`) is non-blocking; `updateConnectivityState` only does an unbounded `serializer.Schedule` put.\n- **What changed silently:** the deferred `ac.transport.GracefulClose()` at `:986` used to run after the unlock. It now runs while the lock is still held, so `GracefulClose` → `onClose` → `ac.mu.Lock()` blocks, holding the old transport's `t.mu`, until the new goroutine is scheduled and unlocks. The comment at `:983-984` still reads as if the `defer` is what puts that call after the unlock.\n- **Lock hold time:** `ac.mu` is documented at `:1181-1184` as being on the RPC path. Its hold time on this path now includes goroutine start latency. I expect that to be microseconds; I did not measure it.\n- **Suggested fix (minimal):** add a comment at `:996` saying the lock is handed to the new goroutine and that the deferred `GracefulClose` waits on it.\n- **Suggested fix (structural):** split the function into a locked half that callers run inline (read `ac.ctx`, compute the deadline, set `Connecting`) and an unlocked half that dials. `updateAddrs` can then unlock before returning and start only the dial half in the goroutine, which removes both the cross-goroutine unlock and the `AndUnlock` contract.",
+      "file": "clientconn.go",
+      "line": 983,
+      "severity": "consider",
+      "why_it_matters": null,
+      "suggested_fix": "add a comment at `:996` saying the lock is handed to the new goroutine and that the deferred `GracefulClose` waits on it. split the function into a locked half that callers run inline (read `ac.ctx`, compute the deadline, set `Connecting`) and an unlocked half that dials. `updateAddrs` can then unlock before returning and start only the dial half in the goroutine, which removes both the cross-goroutine unlock and the `AndUnlock` contract."
+    },
+    {
+      "title": "**FYI** (pre-existing, not introduced here): `clientconn.go:990-996` — calling `updateAddrs` with an empty list on a CONNECTING or READY addrConn leaves it in CONNECTING indefinitely.\n- **Mechanism:** the state is set to `Idle` at `:991`, then `resetTransportAndUnlock` sets `Connecting` at `:1261`. `tryAllAddrs` with zero addresses returns `nil` (`:1311`, `:1341`), which is treated as success, so nothing moves the state again.\n- **Scope:** the base has the same sequence. This is from reading the code; I did not execute it. No action is needed in this PR.",
+      "file": "clientconn.go",
+      "line": 990,
+      "severity": "fyi",
+      "why_it_matters": null,
+      "suggested_fix": null
+    }
+  ]
+}
