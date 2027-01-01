@@ -12,14 +12,15 @@ fn os(path: &[u8]) -> &Path {
     Path::new(OsStr::from_bytes(path))
 }
 
-/// `call`, made again while it returns `EINVAL`, up to a limit that still reports a lasting one. macOS returns it from
-/// a call that reads a symbolic link just as `rename` replaces it, and a later call reads the new link:
-/// <https://github.com/kamui/code-review-bench/issues/682>.
+/// `call`, made again while it returns `EINVAL` or `EISDIR`, up to a limit that still reports a lasting one. They come
+/// from a call that reads a symbolic link just as `rename` replaces it, and a later call reads the new link. macOS
+/// returns `EINVAL`: <https://github.com/kamui/code-review-bench/issues/682>. On ext4, Linux can read the replaced link
+/// as empty and open the directory it is in, which a caller that wants a file reports as `EISDIR`.
 pub(crate) fn past_replaced_links<T>(mut call: impl FnMut() -> io::Result<T>) -> io::Result<T> {
     const RETRIES: usize = 15;
     for _ in 0..RETRIES {
         match call() {
-            Err(error) if is_invalid(&error) => {}
+            Err(error) if is_invalid(&error) || is_directory(&error) => {}
             result => return result,
         }
     }
@@ -28,6 +29,10 @@ pub(crate) fn past_replaced_links<T>(mut call: impl FnMut() -> io::Result<T>) ->
 
 fn is_invalid(error: &io::Error) -> bool {
     error.raw_os_error() == Some(nix::libc::EINVAL)
+}
+
+fn is_directory(error: &io::Error) -> bool {
+    error.raw_os_error() == Some(nix::libc::EISDIR)
 }
 
 /// `Path(path).resolve()`. A relative path is taken from the current directory.
@@ -221,7 +226,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_a_passing_einval_is_read_past() {
+    fn only_a_passing_einval_or_eisdir_is_read_past() {
         let failing = |errno: i32, times: usize| {
             let mut calls = 0;
             let result = past_replaced_links(|| {
@@ -234,10 +239,12 @@ mod tests {
             });
             (result.map_err(|error| error.raw_os_error().unwrap()), calls)
         };
-        let (invalid, missing) = (nix::libc::EINVAL, nix::libc::ENOENT);
-        assert_eq!(failing(invalid, 3), (Ok(()), 4));
+        for passing in [nix::libc::EINVAL, nix::libc::EISDIR] {
+            assert_eq!(failing(passing, 3), (Ok(()), 4));
+            assert_eq!(failing(passing, usize::MAX).0, Err(passing));
+        }
+        let missing = nix::libc::ENOENT;
         assert_eq!(failing(missing, 3), (Err(missing), 1));
-        assert_eq!(failing(invalid, usize::MAX).0, Err(invalid));
     }
 
     #[test]
