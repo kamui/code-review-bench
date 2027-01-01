@@ -2528,7 +2528,7 @@ mod tests {
     /// its builds in `builds`.
     fn provisioner_stand_in(scratch: &Path) -> PathBuf {
         let script = scratch.join("bench-tools");
-        std::fs::write(
+        crate::write_in_child(
             &script,
             format!(
                 "#!/bin/sh\nwhile [ \"$1\" != --out ]; do shift; done\nout=$2\necho build >> {builds}\n\
@@ -2538,9 +2538,9 @@ mod tests {
                  && git init -q -b main . && GIT_AUTHOR_DATE='1000000000 +0000' GIT_COMMITTER_DATE='1000000000 +0000' git -c user.name=t -c user.email=t@e commit -q --allow-empty -m base && git branch review-head \\\n\
                  && echo '{{\"failures\": []}}'\n",
                 builds = scratch.join("builds").display()
-            ),
-        )
-        .unwrap();
+            )
+            .as_bytes(),
+        );
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
         script
     }

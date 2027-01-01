@@ -2046,7 +2046,7 @@ mod tests {
         std::fs::create_dir(&bin).unwrap();
         let slow =
             "#!/bin/sh\n: > \"$0.started\"\nwhile [ ! -e \"$0.finish\" ]; do sleep 0.02; done\n";
-        std::fs::write(bin.join("cp"), slow).unwrap();
+        crate::write_in_child(&bin.join("cp"), slow.as_bytes());
         std::fs::set_permissions(bin.join("cp"), std::fs::Permissions::from_mode(0o755)).unwrap();
         let path = std::env::var("PATH").unwrap();
         let mut parent = Command::new(std::env::current_exe().unwrap())
