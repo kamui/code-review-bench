@@ -14,6 +14,7 @@ use bench_tools::pyjson::{self, Duplicates, Value};
 use bench_tools::pytext::PyPath;
 use bench_tools::sha256::hex_digest;
 use grading_fixture::{RUN, Variant, build};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -379,7 +380,16 @@ fn an_inventory_pins_an_attempt_by_the_hash_of_the_file_it_names() {
     std::fs::remove_dir_all(directory).unwrap();
 }
 
-/// What pinning `name` returned each time, while another thread keeps calling `swap`.
+struct SetOnDrop<'a>(&'a AtomicBool);
+
+impl Drop for SetOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
+/// What pinning `name` returned each time, while another thread, which has called `swap` once by then, keeps calling
+/// it.
 fn pins_during(
     directory: &Path,
     name: &str,
@@ -389,15 +399,20 @@ fn pins_during(
     let root = opened(directory);
     let finished = AtomicBool::new(false);
     std::thread::scope(|scope| {
-        scope.spawn(|| {
+        let _stop = SetOnDrop(&finished);
+        let (send, swapped) = channel();
+        let (swap, finished) = (&swap, &finished);
+        // The thread owns `send`, so a panic in the first swap ends the wait for it.
+        scope.spawn(move || {
+            swap();
+            send.send(()).unwrap();
             while !finished.load(Ordering::Relaxed) {
                 swap();
             }
         });
+        swapped.recv().unwrap();
         let pins = (0..2_000).map(|_| root.pin_file(&path).map(|pin| pin.py_str()));
-        let pins = pins.collect();
-        finished.store(true, Ordering::Relaxed);
-        pins
+        pins.collect()
     })
 }
 
@@ -416,8 +431,16 @@ fn a_pin_never_names_a_file_that_became_a_link_by_the_hash_of_its_target() {
         std::fs::hard_link(&one, &file).unwrap();
         std::fs::rename(&file, &path).unwrap();
     });
+    assert!(pins.iter().any(Result::is_ok));
     for pin in pins {
-        assert!(expected.contains(&pin.unwrap()));
+        match pin {
+            Ok(pin) => assert!(expected.contains(&pin), "{pin}"),
+            refused => {
+                let refused = message(refused.map(drop));
+                let documented = "the path led to another file each of the 16 times it was read";
+                assert!(refused.ends_with(documented), "{refused}");
+            }
+        }
     }
     std::fs::remove_dir_all(directory).unwrap();
 }
@@ -440,5 +463,66 @@ fn a_pin_never_names_a_file_by_the_hash_of_one_its_directory_came_to_lead_to() {
     for pin in pins.into_iter().flatten() {
         assert!(expected.contains(&pin), "{pin}");
     }
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn a_pin_never_has_the_hash_of_a_file_in_a_directory_that_moved_away() {
+    let directory = root("moved-directory").canonicalize().unwrap();
+    // The depth gives the writer time to move `record` while a reader is on its way below it.
+    let below = format!("{}file", "d/".repeat(100));
+    let name = format!("record/{below}");
+    write(&directory, &name, "one");
+    write(&directory, &format!("other/{below}"), "two");
+    let [record, other, aside, moved, one] =
+        ["record", "other", "aside", "moved", "one"].map(|name| directory.join(name));
+    let expected = ["one", "two"].map(|text| json(&pin(&name, text)).py_str());
+    let pins = pins_during(&directory, &name, || {
+        std::fs::write(&moved, "moved").unwrap();
+        std::fs::write(&one, "one").unwrap();
+        std::fs::rename(&record, &aside).unwrap();
+        std::fs::rename(&other, &record).unwrap();
+        std::fs::rename(&moved, aside.join(&below)).unwrap();
+        std::thread::sleep(Duration::from_micros(50));
+        std::fs::rename(&one, aside.join(&below)).unwrap();
+        std::fs::rename(&record, &other).unwrap();
+        std::fs::rename(&aside, &record).unwrap();
+    });
+    assert!(pins.iter().any(Result::is_ok));
+    for pin in pins.into_iter().flatten() {
+        assert!(expected.contains(&pin), "{pin}");
+    }
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn a_file_is_pinned_below_directories_that_cannot_be_listed() {
+    let directory = root("search-only").canonicalize().unwrap();
+    write(&directory, "record/file", "one");
+    let set_mode = |mode| {
+        for path in [directory.join("record"), directory.clone()] {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+        }
+    };
+    let path = PyPath::new(directory.join("record/file").as_os_str().as_encoded_bytes());
+    set_mode(0o111);
+    let pinned = opened(&directory).pin_file(&path);
+    set_mode(0o755);
+    assert_eq!(
+        pinned.unwrap().py_str(),
+        json(&pin("record/file", "one")).py_str()
+    );
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+/// macOS finds a file by its name in any letter case.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_path_typed_in_another_letter_case_is_pinned() {
+    let directory = root("letter-case").canonicalize().unwrap();
+    write(&directory, "record/file", "one");
+    let path = PyPath::new(directory.join("Record/FILE").as_os_str().as_encoded_bytes());
+    let pinned = opened(&directory).pin_file(&path).unwrap();
+    assert_eq!(pinned.py_str(), json(&pin("Record/FILE", "one")).py_str());
     std::fs::remove_dir_all(directory).unwrap();
 }
