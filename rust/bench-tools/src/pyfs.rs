@@ -37,28 +37,50 @@ fn is_directory(error: &io::Error) -> bool {
 
 /// `Path(path).resolve()`. A relative path is taken from the current directory.
 pub fn resolve(path: &[u8]) -> Vec<u8> {
-    walk(path, |link| std::fs::read_link(link)).0
+    walk(path, Steps::Any, |link| std::fs::read_link(link)).0
 }
 
-/// A symbolic link that kept returning `EINVAL`.
-pub struct UnreadLink {
+/// The part that kept a path from being resolved, and why: a symbolic link that kept returning `EINVAL`, or a step
+/// that the system does not take.
+pub struct Unresolved {
     pub path: Vec<u8>,
     pub error: io::Error,
 }
 
 /// `resolve`, refused when a link stayed unreadable, since the path would then name the link and not where it leads.
-pub fn resolve_through_links(path: &[u8]) -> Result<Vec<u8>, UnreadLink> {
-    match walk(path, |link| std::fs::read_link(link)) {
-        (_, Some(unread)) => Err(unread),
+pub fn resolve_through_links(path: &[u8]) -> Result<Vec<u8>, Unresolved> {
+    resolved(path, Steps::Any)
+}
+
+/// `resolve_through_links` for a path that is then opened, refused where the system finds nothing at `path`, as at
+/// `missing/../file`.
+pub fn resolve_existing(path: &[u8]) -> Result<Vec<u8>, Unresolved> {
+    resolved(path, Steps::AsTheSystem)
+}
+
+fn resolved(path: &[u8], steps: Steps) -> Result<Vec<u8>, Unresolved> {
+    match walk(path, steps, |link| std::fs::read_link(link)) {
+        (_, Some(unresolved)) => Err(unresolved),
         (resolved, None) => Ok(resolved),
     }
 }
 
-/// `resolve`, with the first link that stayed unreadable.
+/// Which steps `walk` takes.
+#[derive(Clone, Copy, PartialEq)]
+enum Steps {
+    /// Any, as Python does: also to a missing part, and from there to what would be its parent.
+    Any,
+    /// Those the system takes: to a part that exists, and a `..`, a `.` or the end of `name/` only from a directory. The
+    /// first other step ends the walk, so that nothing is looked up below a part that was not found.
+    AsTheSystem,
+}
+
+/// `resolve`, with the first part that kept the path from being resolved.
 fn walk(
     path: &[u8],
+    steps: Steps,
     mut read_link: impl FnMut(&Path) -> io::Result<PathBuf>,
-) -> (Vec<u8>, Option<UnreadLink>) {
+) -> (Vec<u8>, Option<Unresolved>) {
     enum Part {
         Name(Vec<u8>),
         /// A symbolic link whose target parts precede this marker on the stack has been resolved.
@@ -77,7 +99,7 @@ fn walk(
             .unwrap_or_else(|_| b"/".to_vec())
     };
     let mut seen: std::collections::HashMap<Vec<u8>, Option<Vec<u8>>> = Default::default();
-    let mut unread = None;
+    let mut unresolved = None;
     while let Some(part) = rest.pop() {
         let name = match part {
             Part::Resolved(link) => {
@@ -86,7 +108,15 @@ fn walk(
             }
             Part::Name(name) => name,
         };
-        if name.is_empty() || name == b"." {
+        let stays = name.is_empty() || name == b".";
+        if steps == Steps::AsTheSystem
+            && (stays || name == b"..")
+            && let Err(error) = std::fs::metadata(os(&current).join("."))
+        {
+            let path = current.clone();
+            return (current, Some(Unresolved { path, error }));
+        }
+        if stays {
             continue;
         }
         if name == b".." {
@@ -112,13 +142,19 @@ fn walk(
                 .then(|| read_link(link))
                 .transpose()
         });
-        let target = target.unwrap_or_else(|error| {
-            if unread.is_none() && is_invalid(&error) {
+        let target = match target {
+            Ok(target) => target,
+            Err(error) => {
                 let path = next.clone();
-                unread = Some(UnreadLink { path, error });
+                if steps == Steps::AsTheSystem {
+                    return (next, Some(Unresolved { path, error }));
+                }
+                if unresolved.is_none() && is_invalid(&error) {
+                    unresolved = Some(Unresolved { path, error });
+                }
+                None
             }
-            None
-        });
+        };
         let Some(target) = target else {
             current = next;
             continue;
@@ -136,7 +172,7 @@ fn walk(
                 .map(|part| Part::Name(part.to_vec())),
         );
     }
-    (current, unread)
+    (current, unresolved)
 }
 
 fn parts(path: &[u8]) -> Vec<&[u8]> {
@@ -258,12 +294,12 @@ mod tests {
         std::os::unix::fs::symlink("target", &link).unwrap();
         let invalid = || Err(io::Error::from_raw_os_error(nix::libc::EINVAL));
 
-        let (resolved, unread) = walk(path, |_| invalid());
+        let (resolved, unread) = walk(path, Steps::Any, |_| invalid());
         let unread = unread.unwrap();
         assert_eq!((resolved.as_slice(), unread.path.as_slice()), (path, path));
         assert_eq!(unread.error.raw_os_error(), Some(nix::libc::EINVAL));
 
-        let (resolved, unread) = walk(path, |link| {
+        let (resolved, unread) = walk(path, Steps::Any, |link| {
             std::fs::remove_file(link)?;
             std::fs::write(link, "")?;
             invalid()
@@ -292,6 +328,46 @@ mod tests {
             Ok(b"real/inner".to_vec())
         );
         assert!(relative_to(b"/elsewhere", &root).is_err());
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn an_existing_path_is_resolved_only_where_the_system_finds_it() {
+        let base = crate::test_scratch("resolve-existing").join(std::process::id().to_string());
+        std::fs::create_dir_all(base.join("directory")).unwrap();
+        std::fs::write(base.join("file"), "").unwrap();
+        for (link, target) in [
+            ("link", "directory/../file"),
+            ("below-missing", "missing/../file"),
+            ("below-file", "file/../file"),
+            ("file-as-directory", "file/"),
+            ("loop", "loop"),
+        ] {
+            std::os::unix::fs::symlink(target, base.join(link)).unwrap();
+        }
+        let base = base.canonicalize().unwrap();
+        for (name, leads_to) in [
+            ("link", Some("file")),
+            ("directory/../link", Some("file")),
+            ("missing", None),
+            ("directory/./missing", None),
+            ("file/below", None),
+            ("below-missing", None),
+            ("below-file", None),
+            ("file-as-directory", None),
+            ("loop/../file", None),
+        ] {
+            let path = base.join(name);
+            let resolved = resolve_existing(path.as_os_str().as_bytes());
+            let error = std::fs::metadata(&path).map_err(|error| error.raw_os_error());
+            match (resolved, leads_to) {
+                (Ok(resolved), Some(to)) => assert_eq!(os(&resolved), base.join(to), "{name}"),
+                (Err(refused), None) => {
+                    assert_eq!(Err(refused.error.raw_os_error()), error.map(drop), "{name}");
+                }
+                (resolved, _) => panic!("{name}: refused is {}", resolved.is_err()),
+            }
+        }
         std::fs::remove_dir_all(&base).unwrap();
     }
 }

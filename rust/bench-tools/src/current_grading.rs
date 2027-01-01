@@ -498,8 +498,7 @@ impl Root {
     /// `pin_file(path, root)`. A path is resolved again when the file read there turns out not to be at it, so the pin
     /// never gives one file's name with another file's hash.
     pub fn pin_file(&self, path: &PyPath) -> R<Value> {
-        const ATTEMPTS: usize = 16;
-        for _ in 0..ATTEMPTS {
+        for _ in 0..files::ATTEMPTS {
             let path = packet_selection::resolve(path)?;
             let relative = pyfs::relative_to(path.as_bytes(), self.path.as_bytes())
                 .map_err(|message| Failure::Crash(format!("ValueError: {message}")))?;
@@ -512,10 +511,7 @@ impl Root {
                 ]));
             }
         }
-        Err(cannot_read(
-            path.as_bytes(),
-            &format!("the path led to another file each of the {ATTEMPTS} times it was read"),
-        ))
+        Err(cannot_read(path.as_bytes(), &files::led_elsewhere()))
     }
 
     fn contents(&self, path: &PyPath) -> R<Rc<files::Contents>> {
