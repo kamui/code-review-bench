@@ -90,6 +90,54 @@ fn field_rules_reach_escaped_quotes() {
     }
 }
 
+/// The three places an address follows, each around `address`.
+fn address_lines(address: &str) -> [String; 3] {
+    [
+        format!("{}\\n", sentence(address)),
+        format!("applyAuthResult: {}={address} ok", "email"),
+        format!("OAuth: authenticated {} {address}, ok", "successfully as"),
+    ]
+}
+
+#[test]
+fn each_address_rule_takes_every_character_before_the_at_sign() {
+    let rules = Rules::fields();
+    for local in [
+        "o'brien",
+        r"o\u0027brien",
+        r"o\\u0027brien",
+        r"o\\\\u0027brien",
+        "a.!#$%&'*+-/=?^_`{|}~z",
+        r"a\u0026b\u002Bc\/d\\/e\u006f",
+        "josé",
+        r"jos\u00e9",
+        r"\\u5F20\\u4f1f",
+        "张伟",
+    ] {
+        let before = address_lines(&format!("{local}@example.com"));
+        for (before, after) in before.iter().zip(address_lines("[redacted-email]")) {
+            assert_eq!(text(before.as_bytes(), &rules), after, "{before}");
+        }
+    }
+}
+
+#[test]
+fn address_rules_stop_at_what_an_address_cannot_hold() {
+    let rules = Rules::fields();
+    for local in [
+        "not known, ask person",
+        r#"unset","to":"person"#,
+        r"unset\nperson",
+        r"unset\u0022person",
+        r"unset\u0020person",
+        r"a\u0040b",
+    ] {
+        for line in address_lines(&format!("{local}@example.com")) {
+            assert!(redact(line.as_bytes(), &rules).clean(), "{line}");
+        }
+    }
+}
+
 #[test]
 fn field_rules_leave_other_values_alone() {
     let rules = Rules::fields();
@@ -583,6 +631,11 @@ fn the_check_without_values_accepts_what_each_rule_writes() {
     assert_eq!(
         confirmed(fields.as_bytes(), &Rules::fields()).unwrap(),
         counted(&[(ACCOUNT, 1), (EMAIL, 1), (ORGANIZATION, 1), (PLAN, 1)])
+    );
+    let addresses = address_lines("a.!#$%&'*+-/=?^_`{|}~é@example.com").concat();
+    assert_eq!(
+        confirmed(addresses.as_bytes(), &Rules::fields()).unwrap(),
+        counted(&[(EMAIL, 3)])
     );
     let literals =
         "ssh examplehost; mail person@example.com, then person@example.com; examplehost.local\n";

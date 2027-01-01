@@ -1146,15 +1146,17 @@ fn a_named_pipe_as_the_values_file_is_refused() {
     });
 }
 
-/// The receipt is written in ASCII, so it holds a curly apostrophe as `\u2019`.
+/// The receipt is written in ASCII, so it holds a curly apostrophe as `\u2019`. The answer's last sentence is JSON of
+/// its own, with the apostrophe before the `@` escaped.
 #[test]
 fn no_saved_file_holds_the_account_email_an_answer_quotes() {
     if !alone("no_saved_file_holds_the_account_email_an_answer_quotes") {
         return;
     }
     let fixture = Fixture::new();
-    let address = "person@example.com";
-    let quoted = ["'", "’"].map(|mark| format!("The user{mark}s email address is {address} "));
+    let quoted = [("'", "'"), ("’", "'"), ("'", r"\\u0027")].map(|(mark, inner)| {
+        format!("The user{mark}s email address is o{inner}brien@example.com ")
+    });
     let reason = format!(r#""reason":"{} "#, quoted.concat());
     fixture.reply(
         "answer",
@@ -1166,13 +1168,13 @@ fn no_saved_file_holds_the_account_email_an_answer_quotes() {
         fixture.session(&name, "recommender");
         let path = format!(".local/{name}/sessions/label-GT-1/recommender");
         let receipt = read(format!("{path}/response.json"));
-        assert_eq!(receipt.matches("[redacted-email]").count(), 2, "{receipt}");
+        assert_eq!(receipt.matches("[redacted-email]").count(), 3, "{receipt}");
         let reservation = read_json(format!("{path}/reservation.json"));
         let home = PathBuf::from(get(&reservation, "context.home").as_str().unwrap());
         let logs = fs::read_dir(home.with_file_name("transcripts")).unwrap();
         let logs = logs.map(|log| read(log.unwrap().path()));
         for saved in logs.chain([receipt, read(format!("{path}/stderr.log"))]) {
-            assert!(!saved.contains(address), "{saved}");
+            assert!(!saved.contains("brien"), "{saved}");
         }
     }
 }
