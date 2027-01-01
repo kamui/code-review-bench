@@ -571,7 +571,7 @@ impl Fixture {
         );
         save(
             "bench/arms/private.json",
-            r#"{"id":"private-arm","model":"private-model"}"#,
+            r#"{"id":"private-arm","model":"quokka-1"}"#,
         );
         save(
             format!("{current}/audits.json"),
