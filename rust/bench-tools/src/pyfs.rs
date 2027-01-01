@@ -334,6 +334,7 @@ mod tests {
     #[test]
     fn an_existing_path_is_resolved_only_where_the_system_finds_it() {
         let base = crate::test_scratch("resolve-existing").join(std::process::id().to_string());
+        let _ = std::fs::remove_dir_all(&base);
         std::fs::create_dir_all(base.join("directory")).unwrap();
         std::fs::write(base.join("file"), "").unwrap();
         for (link, target) in [

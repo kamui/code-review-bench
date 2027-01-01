@@ -495,29 +495,23 @@ impl Root {
         }
     }
 
-    /// `pin_file(path, root)`. A path is resolved again when the file read there turns out not to be at it, so the pin
-    /// never gives one file's name with another file's hash.
+    /// `pin_file(path, root)`. The path is resolved again when the file there cannot be read or turns out not to be at
+    /// it, so the pin never gives one file's name with another file's hash.
     pub fn pin_file(&self, path: &PyPath) -> R<Value> {
-        for _ in 0..files::ATTEMPTS {
+        files::attempted(|| {
             let path = packet_selection::resolve(path)?;
             let relative = pyfs::relative_to(path.as_bytes(), self.path.as_bytes())
                 .map_err(|message| Failure::Crash(format!("ValueError: {message}")))?;
             let relative = text_of(&relative)?;
-            let read = self.files.read_resolved(&path);
-            if let Some(contents) = read.map_err(|raised| unhashed(&path, raised))? {
-                return Ok(obj(vec![
+            let pin = |contents: Rc<files::Contents>| {
+                obj(vec![
                     ("path", Value::Str(relative)),
                     ("sha256", s(contents.sha256())),
-                ]));
-            }
-        }
-        Err(cannot_read(path.as_bytes(), &files::led_elsewhere()))
-    }
-
-    fn contents(&self, path: &PyPath) -> R<Rc<files::Contents>> {
-        self.files
-            .read(path)
-            .map_err(|raised| unhashed(path, raised))
+                ])
+            };
+            let read = self.files.read_in_place(&path);
+            Ok(read.map(pin).map_err(|raised| unhashed(&path, raised)))
+        })
     }
 
     /// `resolve_pin(pin, root)`: the pinned file, refused when its bytes changed.
@@ -526,8 +520,13 @@ impl Root {
     }
 
     fn pinned(&self, pin: &Value) -> R<Pinned> {
-        let path = self.local_value(item(pin, "path")?)?;
-        let contents = self.contents(&path)?;
+        let (path, contents) = files::attempted(|| {
+            let path = self.local_value(item(pin, "path")?)?;
+            Ok(match self.files.read_resolved(&path) {
+                Ok(contents) => Ok((path, contents)),
+                Err(raised) => Err(unhashed(&path, raised)),
+            })
+        })?;
         if !eq(&s(contents.sha256()), item(pin, "sha256")?) {
             return inconsistent(format!(
                 "source hash changed: {}",

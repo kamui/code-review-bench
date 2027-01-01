@@ -18,11 +18,26 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::rc::Rc;
 
-/// How often a path is resolved and its file opened before a path that keeps changing is refused.
-pub(super) const ATTEMPTS: usize = 16;
+const ATTEMPTS: usize = 16;
 
-pub(super) fn led_elsewhere() -> String {
-    format!("the path led to another file each of the {ATTEMPTS} times it was read")
+/// What `attempt` returned, which resolves a path and reads the file there. A path that changes in between can lead to
+/// another file or to one that is gone by then, so an inner error is followed by another attempt, up to a limit that
+/// still reports a lasting one. An outer error is returned at once.
+pub(super) fn attempted<T, E>(
+    mut attempt: impl FnMut() -> Result<Result<T, E>, E>,
+) -> Result<T, E> {
+    for _ in 1..ATTEMPTS {
+        if let Ok(found) = attempt()? {
+            return Ok(found);
+        }
+    }
+    attempt()?
+}
+
+fn led_elsewhere() -> Raised {
+    Raised::Os(format!(
+        "the path led to another file each of the {ATTEMPTS} times it was read"
+    ))
 }
 
 fn readable(found: &Metadata) -> Py<()> {
@@ -32,21 +47,24 @@ fn readable(found: &Metadata) -> Py<()> {
     Err(Raised::Os("not a regular file".into()))
 }
 
-/// The file at the resolved `path`, which errors call `name`, or `None` when the open led to another place, because a
-/// part of `path` is a symbolic link by now. The open must not wait for a writer. A FIFO or device is refused before it
-/// is opened, because opening a FIFO releases a writer that waits for a reader. One swapped in after that check is
+/// The file at the resolved `path`, which errors call `name`. An open that led to another place, because a part of
+/// `path` is a symbolic link by now, is refused. The open must not wait for a writer. A FIFO or device is refused before
+/// it is opened, because opening a FIFO releases a writer that waits for a reader. One swapped in after that check is
 /// refused once open.
-fn open(name: &PyPath, path: &Path) -> Py<Option<File>> {
+fn open(name: &PyPath, path: &Path) -> Py<File> {
     let failed = |error| failed(name, &error);
     readable(&past_replaced_links(|| std::fs::metadata(path)).map_err(failed)?)?;
-    let file = match without_links(path) {
-        Err(error) if error.raw_os_error() == Some(nix::libc::ELOOP) => return Ok(None),
-        file => file.map_err(failed)?,
-    };
+    let file = without_links(path).map_err(|error| match error.raw_os_error() {
+        Some(nix::libc::ELOOP) => led_elsewhere(),
+        _ => failed(error),
+    })?;
     readable(&file.metadata().map_err(failed)?)?;
     // On macOS the open has refused every link.
-    let there = cfg!(target_os = "macos") || is_at(&file, path)?;
-    Ok(there.then_some(file))
+    if cfg!(target_os = "macos") || is_at(&file, path)? {
+        Ok(file)
+    } else {
+        Err(led_elsewhere())
+    }
 }
 
 /// What makes opening a resolved path fail with `ELOOP` when a part of it is a symbolic link by now. Linux needs none,
@@ -72,20 +90,19 @@ fn without_links(path: &Path) -> io::Result<File> {
     })
 }
 
-/// The file that `path` leads to, or `None` when the path it was resolved to led to another place by the open.
+/// The file that `path` leads to.
 ///
 /// The system does not get to follow the links, because on ext4 Linux can read one that `rename` replaces as empty. It
 /// then goes on in the directory that holds the link, and opens another file there without an error:
 /// <https://github.com/kamui/code-review-bench/issues/723>.
-fn open_through_links(path: &PyPath) -> Py<Option<File>> {
+fn open_through_links(path: &PyPath) -> Py<File> {
     let resolved = pyfs::resolve_existing(path.as_bytes())
         .map_err(|unresolved| failed(path, &unresolved.error))?;
-    let resolved = PyPath::new(&resolved).to_path_buf();
-    open(path, &resolved)
+    open(path, &PyPath::new(&resolved).to_path_buf())
 }
 
 /// Whether `path` names `file`. The system gives the whole path of an open file at once, so no rename falls between
-/// two parts of it.
+/// two parts of it. Every read asks for it, so none works where `/proc` is not mounted.
 #[cfg(not(target_os = "macos"))]
 fn is_at(file: &File, path: &Path) -> Py<bool> {
     let open = format!("/proc/self/fd/{}", file.as_raw_fd());
@@ -146,34 +163,30 @@ impl Contents {
 pub(super) struct Files(RefCell<HashMap<Vec<u8>, Rc<Contents>>>);
 
 impl Files {
-    /// What the file that `path` leads to holds. An error is followed by another attempt as well, since the links may
-    /// have led to a file that was gone by the time it was opened.
+    /// What the file that `path` leads to holds.
     pub(super) fn read(&self, path: &PyPath) -> Py<Rc<Contents>> {
         if path.as_bytes().contains(&0) {
             return Err(Raised::Value("embedded null byte".into()));
         }
-        let mut refused = String::new();
-        for _ in 0..ATTEMPTS {
-            refused = match open_through_links(path) {
-                Ok(Some(file)) => return self.contents(path, &file),
-                Ok(None) => led_elsewhere(),
-                Err(Raised::Os(error)) => error,
-                Err(other) => return Err(other),
-            };
-        }
-        Err(Raised::Os(refused))
+        attempted(|| Ok(open_through_links(path).and_then(|file| self.contents(path, &file))))
     }
 
-    /// `read` for a resolved path, or `None` when the file that was read is not at that path: a part of it became a
-    /// symbolic link, or the file or a directory above it was moved or replaced. The bytes are then those of a file
-    /// with another name or none.
-    pub(super) fn read_resolved(&self, path: &PyPath) -> Py<Option<Rc<Contents>>> {
+    /// What the file at the resolved `path` holds. One that `path` only leads to through a link is refused.
+    pub(super) fn read_resolved(&self, path: &PyPath) -> Py<Rc<Contents>> {
+        self.contents(path, &open(path, &path.to_path_buf())?)
+    }
+
+    /// `read_resolved`, refused as well when the file is not at that path once it was read, because the file or a
+    /// directory above it was moved or replaced. The bytes are then those of a file with another name or none.
+    pub(super) fn read_in_place(&self, path: &PyPath) -> Py<Rc<Contents>> {
         let resolved = path.to_path_buf();
-        let Some(file) = open(path, &resolved)? else {
-            return Ok(None);
-        };
+        let file = open(path, &resolved)?;
         let contents = self.contents(path, &file)?;
-        Ok(is_at(&file, &resolved)?.then_some(contents))
+        if is_at(&file, &resolved)? {
+            Ok(contents)
+        } else {
+            Err(led_elsewhere())
+        }
     }
 
     fn contents(&self, path: &PyPath, mut file: &File) -> Py<Rc<Contents>> {
@@ -293,6 +306,13 @@ mod tests {
         })
     }
 
+    fn scratch(group: &str) -> std::path::PathBuf {
+        let directory = crate::test_scratch(group).join(std::process::id().to_string());
+        let _ = fs::remove_dir_all(&directory);
+        fs::create_dir_all(&directory).unwrap();
+        directory
+    }
+
     fn lead_to(link: &Path, target: &str) {
         let next = link.with_extension("next");
         std::os::unix::fs::symlink(target, &next).unwrap();
@@ -301,7 +321,7 @@ mod tests {
 
     #[test]
     fn a_replaced_link_never_leads_to_a_file_beside_it() {
-        let directory = crate::test_scratch("beside-link").join(std::process::id().to_string());
+        let directory = scratch("beside-link");
         let holds_link = directory.join("holds-link");
         for (name, contents) in [
             ("holds-link/record", "right"),
@@ -325,7 +345,7 @@ mod tests {
 
     #[test]
     fn a_resolved_path_is_not_opened_through_a_link() {
-        let directory = crate::test_scratch("resolved-path").join(std::process::id().to_string());
+        let directory = scratch("resolved-path");
         fs::create_dir_all(directory.join("record")).unwrap();
         let directory = directory.canonicalize().unwrap();
         fs::write(directory.join("record/file"), "").unwrap();
@@ -338,15 +358,16 @@ mod tests {
         ] {
             let path = directory.join(name);
             let found = open(&PyPath::new(path.as_os_str().as_encoded_bytes()), &path);
-            assert_eq!(found.unwrap().is_some(), opened, "{name}");
+            let found = found.map(drop);
+            let expected = if opened { Ok(()) } else { Err(led_elsewhere()) };
+            assert_eq!(found, expected, "{name}");
         }
         fs::remove_dir_all(directory).unwrap();
     }
 
     #[test]
     fn a_file_is_read_while_its_link_moves_on_and_the_old_directory_goes() {
-        let directory = crate::test_scratch("moving-link").join(std::process::id().to_string());
-        fs::create_dir_all(&directory).unwrap();
+        let directory = scratch("moving-link");
         let link = directory.join("link");
         let mut version = 0;
         let reads = reads_during(&link.join("file"), 5_000, || {
@@ -365,7 +386,7 @@ mod tests {
 
     #[test]
     fn a_path_that_cannot_be_read_is_refused_with_the_reason_and_the_name_it_was_given() {
-        let directory = crate::test_scratch("refused-read").join(std::process::id().to_string());
+        let directory = scratch("refused-read");
         fs::create_dir_all(directory.join("record")).unwrap();
         fs::write(directory.join("record/file"), "right").unwrap();
         lead_to(&directory.join("link"), "record");

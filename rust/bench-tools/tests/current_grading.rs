@@ -397,6 +397,11 @@ fn pins_during(
 ) -> Vec<Result<String, Failure>> {
     let path = PyPath::new(directory.join(name).as_os_str().as_encoded_bytes());
     let root = opened(directory);
+    results_during(swap, || root.pin_file(&path).map(|pin| pin.py_str()))
+}
+
+/// What `read` returned each time, while another thread, which has called `swap` once by then, keeps calling it.
+fn results_during<T>(swap: impl Fn() + Sync, read: impl Fn() -> T) -> Vec<T> {
     let finished = AtomicBool::new(false);
     std::thread::scope(|scope| {
         let _stop = SetOnDrop(&finished);
@@ -411,8 +416,7 @@ fn pins_during(
             }
         });
         swapped.recv().unwrap();
-        let pins = (0..2_000).map(|_| root.pin_file(&path).map(|pin| pin.py_str()));
-        pins.collect()
+        (0..2_000).map(|_| read()).collect()
     })
 }
 
@@ -491,6 +495,31 @@ fn a_pin_never_has_the_hash_of_a_file_in_a_directory_that_moved_away() {
     assert!(pins.iter().any(Result::is_ok));
     for pin in pins.into_iter().flatten() {
         assert!(expected.contains(&pin), "{pin}");
+    }
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn a_record_is_pinned_and_checked_while_its_link_moves_on_and_the_old_directory_goes() {
+    let directory = root("moving-link").canonicalize().unwrap();
+    let link = directory.join("link");
+    let path = PyPath::new(link.join("file").as_os_str().as_encoded_bytes());
+    let saved = json(&pin("link/file", "one"));
+    let version = std::sync::atomic::AtomicUsize::new(0);
+    let move_on = || {
+        let old = version.fetch_add(1, Ordering::Relaxed);
+        let next = (old + 1).to_string();
+        write(&directory, &format!("{next}/file"), "one");
+        lead_to(&link, &next);
+        let _ = std::fs::remove_dir_all(directory.join(old.to_string()));
+    };
+    let root = opened(&directory);
+    for read in results_during(move_on, || {
+        root.resolve_pin(&saved)?;
+        root.pin_file(&path)
+    }) {
+        let pinned = read.unwrap().py_str();
+        assert!(pinned.contains(&hex_digest(b"one")), "{pinned}");
     }
     std::fs::remove_dir_all(directory).unwrap();
 }
