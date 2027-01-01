@@ -119,15 +119,38 @@ fn is_at(file: &File, path: &Path) -> Py<bool> {
 fn is_at(file: &File, path: &Path) -> Py<bool> {
     use nix::fcntl::{FcntlArg, fcntl};
 
-    let called = |file: &File| {
+    let called = |file: &File| -> io::Result<std::path::PathBuf> {
         let mut name = std::path::PathBuf::new();
-        fcntl(file, FcntlArg::F_GETPATH(&mut name)).ok()?;
-        Some(name)
+        fcntl(file, FcntlArg::F_GETPATH(&mut name))?;
+        Ok(name)
     };
-    let named = called(file).is_some_and(|name| {
-        name == path || without_links(path).is_ok_and(|now| called(&now) == Some(name))
-    });
-    Ok(named && file.metadata().is_ok_and(|found| found.nlink() > 0))
+    let named = || {
+        let name = called(file)?;
+        if name == path {
+            return Ok(true);
+        }
+        // As in `open`: a FIFO that is at `path` by now must not be opened.
+        let now = past_replaced_links(|| std::fs::metadata(path))?;
+        Ok(readable(&now).is_ok() && called(&without_links(path)?)? == name)
+    };
+    match named().and_then(|named| Ok(named && file.metadata()?.nlink() > 0)) {
+        Err(error) if means_path_changed(&error) => Ok(false),
+        found => {
+            found.map_err(|error| failed(&PyPath::new(path.as_os_str().as_encoded_bytes()), &error))
+        }
+    }
+}
+
+/// Whether `error`, from a path that a file was just opened at, says that the path leads elsewhere by now: nothing, a
+/// symbolic link or a directory is at a part of it. `EINVAL` comes from a link that is being replaced.
+#[cfg(target_os = "macos")]
+fn means_path_changed(error: &io::Error) -> bool {
+    use nix::libc::{EINVAL, EISDIR, ELOOP, ENOENT, ENOTDIR};
+
+    matches!(
+        error.raw_os_error(),
+        Some(ENOENT | ENOTDIR | ELOOP | EISDIR | EINVAL)
+    )
 }
 
 fn failed(path: &PyPath, error: &io::Error) -> Raised {
@@ -177,16 +200,16 @@ impl Files {
     }
 
     /// `read_resolved`, refused as well when the file is not at that path once it was read, because the file or a
-    /// directory above it was moved or replaced. The bytes are then those of a file with another name or none.
-    pub(super) fn read_in_place(&self, path: &PyPath) -> Py<Rc<Contents>> {
+    /// directory above it was moved or replaced. The bytes are then those of a file with another name or none. The outer
+    /// error is one that kept the system from telling where the file is, which another attempt does not change.
+    pub(super) fn read_in_place(&self, path: &PyPath) -> Py<Py<Rc<Contents>>> {
         let resolved = path.to_path_buf();
-        let file = open(path, &resolved)?;
-        let contents = self.contents(path, &file)?;
-        if is_at(&file, &resolved)? {
-            Ok(contents)
-        } else {
-            Err(led_elsewhere())
-        }
+        let read = open(path, &resolved).and_then(|file| Ok((self.contents(path, &file)?, file)));
+        Ok(match read {
+            Ok((contents, file)) if is_at(&file, &resolved)? => Ok(contents),
+            Ok(_) => Err(led_elsewhere()),
+            Err(raised) => Err(raised),
+        })
     }
 
     fn contents(&self, path: &PyPath, mut file: &File) -> Py<Rc<Contents>> {
@@ -267,6 +290,101 @@ mod tests {
         let file = without_links(&path).unwrap();
         fs::remove_dir_all(&record).unwrap();
         assert!(!is_at(&file, &path).unwrap());
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn a_path_that_leads_elsewhere_by_now_does_not_name_an_open_file() {
+        let directory = scratch("led-elsewhere").canonicalize().unwrap();
+        let (path, aside) = (directory.join("record/file"), directory.join("aside"));
+        fs::create_dir(directory.join("record")).unwrap();
+        fs::write(&path, "").unwrap();
+        let file = without_links(&path).unwrap();
+        fs::rename(&path, &aside).unwrap();
+        let names = || is_at(&file, &path);
+
+        assert_eq!(names(), Ok(false), "missing");
+        for target in ["../aside", "file"] {
+            lead_to(&path, target);
+            assert_eq!(names(), Ok(false), "link to {target}");
+        }
+        fs::remove_file(&path).unwrap();
+        fs::create_dir(&path).unwrap();
+        assert_eq!(names(), Ok(false), "directory");
+        fs::remove_dir_all(directory.join("record")).unwrap();
+        fs::write(directory.join("record"), "").unwrap();
+        assert_eq!(names(), Ok(false), "below a file");
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn a_fifo_that_replaced_an_open_file_leaves_its_waiting_writer_alone() {
+        use std::sync::mpsc::{RecvTimeoutError, channel};
+        use std::time::Duration;
+
+        let directory = scratch("replaced-by-fifo").canonicalize().unwrap();
+        let path = directory.join("file");
+        fs::write(&path, "").unwrap();
+        let file = without_links(&path).unwrap();
+        fs::rename(&path, directory.join("aside")).unwrap();
+        nix::unistd::mkfifo(&path, nix::sys::stat::Mode::S_IRWXU).unwrap();
+        let (send, opened_for_writing) = channel();
+        let writer = {
+            let path = path.clone();
+            std::thread::spawn(move || {
+                send.send(()).unwrap();
+                let opened = File::options().write(true).open(path);
+                send.send(()).unwrap();
+                opened.map(drop)
+            })
+        };
+        opened_for_writing.recv().unwrap();
+        std::thread::sleep(Duration::from_millis(200));
+
+        assert_eq!(is_at(&file, &path), Ok(false));
+        let connected = opened_for_writing.recv_timeout(Duration::from_millis(500));
+        assert_eq!(connected, Err(RecvTimeoutError::Timeout));
+
+        drop(File::open(&path).unwrap());
+        writer.join().unwrap().unwrap();
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    /// macOS opens a path that it spells differently a second time. The one descriptor left here is taken by the first.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn an_error_of_the_second_open_is_reported_at_once_as_itself() {
+        use nix::sys::resource::{Resource, getrlimit, setrlimit};
+
+        const CHILD: &str = "BENCH_TEST_ONE_DESCRIPTOR_LEFT";
+        // The limit holds for the whole process, so the other tests must not share it.
+        if std::env::var_os(CHILD).is_none() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .arg("--exact")
+                .arg(std::thread::current().name().unwrap())
+                .env(CHILD, "1")
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+        let directory = scratch("one-descriptor").canonicalize().unwrap();
+        fs::write(directory.join("file"), "").unwrap();
+        let path = PyPath::new(directory.join("FILE").as_os_str().as_encoded_bytes());
+        let files = Files::default();
+        let read = || files.read_in_place(&path).map(|read| read.map(drop));
+        assert_eq!(read(), Ok(Ok(())));
+
+        let (_, most) = getrlimit(Resource::RLIMIT_NOFILE).unwrap();
+        setrlimit(Resource::RLIMIT_NOFILE, 64, most).unwrap();
+        let mut taken: Vec<File> = std::iter::repeat_with(|| File::open("/dev/null"))
+            .map_while(Result::ok)
+            .collect();
+        taken.pop();
+        let refused = read();
+        drop(taken);
+        let too_many = io::Error::from_raw_os_error(nix::libc::EMFILE);
+        assert_eq!(refused, Err(failed(&path, &too_many)));
         fs::remove_dir_all(directory).unwrap();
     }
 

@@ -496,7 +496,8 @@ impl Root {
     }
 
     /// `pin_file(path, root)`. The path is resolved again when the file there cannot be read or turns out not to be at
-    /// it, so the pin never gives one file's name with another file's hash.
+    /// it, so the pin never gives one file's name with another file's hash. An error that keeps the system from telling
+    /// whether it is there is returned at once.
     pub fn pin_file(&self, path: &PyPath) -> R<Value> {
         files::attempted(|| {
             let path = packet_selection::resolve(path)?;
@@ -509,8 +510,9 @@ impl Root {
                     ("sha256", s(contents.sha256())),
                 ])
             };
-            let read = self.files.read_in_place(&path);
-            Ok(read.map(pin).map_err(|raised| unhashed(&path, raised)))
+            let refused = |raised| unhashed(&path, raised);
+            let read = self.files.read_in_place(&path).map_err(refused)?;
+            Ok(read.map(pin).map_err(refused))
         })
     }
 
