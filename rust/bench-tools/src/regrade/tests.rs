@@ -1520,11 +1520,16 @@ fn fifo(path: &Path) {
     nix::unistd::mkfifo(path, nix::sys::stat::Mode::S_IRWXU).unwrap();
 }
 
-/// Removes a FIFO before its open end closes, so a failed assertion leaves no thread waiting to open it.
+/// Removes a FIFO so a failed assertion leaves no thread waiting on it. Opening both ends first releases a thread
+/// that is already waiting to open one.
 struct Unlink<'a>(&'a Path);
 
 impl Drop for Unlink<'_> {
     fn drop(&mut self) {
+        let _both = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(self.0);
         let _ = std::fs::remove_file(self.0);
     }
 }
@@ -1555,23 +1560,29 @@ fn paused_queue() -> Bench {
     bench
 }
 
-#[test]
-fn a_pause_saved_while_status_loads_is_not_reported_as_cleared() {
-    let bench = paused_queue();
-    let (path, marker) = (
+fn prepare_next(bench: &Bench, controller: &mut Controller<'_>) {
+    for (index, job) in controller.prefetch(None, 1).unwrap() {
+        let code = bench
+            .fake
+            .step(&job.args, &job.log, &controller.client_path);
+        controller.prepared_with(index, code).unwrap();
+    }
+}
+
+/// The report of a queue that saves `saved` and gains a pause while the report is reading `loading`.
+fn report_across_a_pause(bench: &Bench, loading: &str, saved: &str) -> String {
+    let (path, next) = (
         bench.directory.join("status.json"),
-        bench.directory.join(PAUSE_REQUEST),
+        bench.directory.join("status.next"),
     );
-    let saved = std::fs::read(&path).unwrap();
     std::fs::remove_file(&path).unwrap();
-    std::fs::remove_file(&marker).unwrap();
     fifo(&path);
     std::thread::scope(|scope| {
         let _unlink = Unlink(&path);
         let reporting = scope.spawn(|| report(&bench.directory));
         // The FIFO has a writer only once the report has started loading the saved status.
         let started = Instant::now();
-        let mut loading = loop {
+        let mut writer = loop {
             match nonblocking().write(true).open(&path) {
                 Ok(writer) => break writer,
                 Err(error) => assert!(
@@ -1581,13 +1592,47 @@ fn a_pause_saved_while_status_loads_is_not_reported_as_cleared() {
             }
             std::thread::sleep(Duration::from_millis(1));
         };
-        write(&marker, "");
-        loading.write_all(&saved).unwrap();
-        drop(loading);
-        let line = reporting.join().unwrap().unwrap();
-        assert!(line.contains(" | pause requested"), "{line}");
-        assert!(!line.contains("pause since cleared"), "{line}");
-    });
+        write(&next, saved);
+        std::fs::rename(&next, &path).unwrap();
+        write(&bench.directory.join(PAUSE_REQUEST), "");
+        writer.write_all(loading.as_bytes()).unwrap();
+        drop(writer);
+        reporting.join().unwrap().unwrap()
+    })
+}
+
+#[test]
+fn a_pause_saved_while_status_loads_is_not_reported_as_cleared() {
+    let bench = paused_queue();
+    std::fs::remove_file(bench.directory.join(PAUSE_REQUEST)).unwrap();
+    let saved = std::fs::read_to_string(bench.directory.join("status.json")).unwrap();
+    let line = report_across_a_pause(&bench, &saved, &saved);
+    assert!(line.contains(" | pause requested"), "{line}");
+    assert!(!line.contains("pause since cleared"), "{line}");
+}
+
+#[test]
+fn a_pause_acknowledged_while_status_loads_is_reported_with_its_reserved_session() {
+    let bench = Bench::new(&["t1"], CLAUDE);
+    let run = bench.configuration(None, 1, None).unwrap();
+    let mut controller = Controller::new(&bench.fake, &run).unwrap();
+    controller.resume(None, 1).unwrap();
+    prepare_next(&bench, &mut controller);
+    controller.save_running().unwrap();
+    let status = bench.directory.join("status.json");
+    let before = std::fs::read_to_string(&status).unwrap();
+    assert!(report(&bench.directory).unwrap().contains("in flight 0"));
+    let (_sender, events) = mpsc::channel();
+    assert!(
+        controller
+            .next_dispatch(None, 1, &events)
+            .unwrap()
+            .is_some()
+    );
+    let reserved = std::fs::read_to_string(&status).unwrap();
+    let line = report_across_a_pause(&bench, &before, &reserved);
+    assert!(line.contains(" | pause requested"), "{line}");
+    assert!(line.contains("in flight 1"), "{line}");
 }
 
 #[test]
@@ -1714,12 +1759,7 @@ fn a_pause_is_acknowledged_only_once_the_status_counts_the_reserved_session() {
     let run = bench.configuration(None, 1, None).unwrap();
     let mut controller = Controller::new(&bench.fake, &run).unwrap();
     controller.resume(None, 1).unwrap();
-    for (index, job) in controller.prefetch(None, 1).unwrap() {
-        let code = bench
-            .fake
-            .step(&job.args, &job.log, &controller.client_path);
-        controller.prepared_with(index, code).unwrap();
-    }
+    prepare_next(&bench, &mut controller);
     // A status larger than any pipe buffer holds its save in this FIFO until the test reads all of it.
     controller
         .invocation
@@ -1744,9 +1784,13 @@ fn a_pause_is_acknowledged_only_once_the_status_counts_the_reserved_session() {
             std::thread::sleep(Duration::from_millis(1));
         }
         assert_eq!(bench.reservations().len(), 1);
-        let second = std::fs::File::open(bench.directory.join(DISPATCH_LOCK)).unwrap();
+        let second = std::fs::OpenOptions::new()
+            .append(true)
+            .open(bench.directory.join(DISPATCH_LOCK))
+            .unwrap();
+        let second = nix::fcntl::Flock::lock(second, nix::fcntl::FlockArg::LockExclusiveNonblock);
         assert!(
-            nix::fcntl::Flock::lock(second, nix::fcntl::FlockArg::LockExclusiveNonblock).is_err(),
+            matches!(second, Err((_, nix::errno::Errno::EWOULDBLOCK))),
             "the launch released the dispatch lock before it saved the status"
         );
         let (sender, acknowledged) = mpsc::channel();
@@ -1824,12 +1868,7 @@ fn a_failed_pause_lookup_before_a_launch_reserves_nothing() {
     let run = bench.configuration(None, 1, None).unwrap();
     let mut controller = Controller::new(&bench.fake, &run).unwrap();
     controller.resume(None, 1).unwrap();
-    for (index, job) in controller.prefetch(None, 1).unwrap() {
-        let code = bench
-            .fake
-            .step(&job.args, &job.log, &controller.client_path);
-        controller.prepared_with(index, code).unwrap();
-    }
+    prepare_next(&bench, &mut controller);
     let marker = bench.directory.join(PAUSE_REQUEST);
     std::os::unix::fs::symlink(&marker, &marker).unwrap();
     let (_sender, events) = mpsc::channel();

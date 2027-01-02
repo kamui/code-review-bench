@@ -198,16 +198,18 @@ pub fn status(queues: &[Vec<u8>], out: &mut dyn Write) -> Result<()> {
     for argument in queues {
         let queue = PyPath::new(argument);
         let mut line = queue.as_bytes().to_vec();
-        let saved = if exists(&queue.join(b"status.json")) {
-            Some(read(&queue.join(b"status.json"))?)
-        } else {
-            None
+        let load = || -> Result<Option<Value>> {
+            let path = queue.join(b"status.json");
+            exists(&path).then(|| read(&path)).transpose()
         };
+        let mut saved = load()?;
         // A pause can arrive during this report. The controller saves `paused` only while the marker exists, so a
-        // marker missing after that state was read has been cleared.
+        // marker missing after that state was read has been cleared. It saves every reservation before a pause can
+        // create the marker, so a status read after finding the marker counts each session the pause drains.
         let pause = if crate::regrade::pause_requested(&queue.to_path_buf())
             .map_err(|message| Failure::new("OSError", message))?
         {
+            saved = load()?;
             " | pause requested"
         } else {
             ""
