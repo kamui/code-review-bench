@@ -348,6 +348,14 @@ impl Bench {
         self.dispatch_as(MODEL, Some("5"), extra)
     }
 
+    fn astra_history(&self) -> PathBuf {
+        let history = self.root.join("history");
+        fs::create_dir(&history).unwrap();
+        fs::write(self.key.with_file_name("reservation.json"), "{}").unwrap();
+        fs::write(history.join("reservation.sha256"), hex_digest(b"{}")).unwrap();
+        history
+    }
+
     fn codex_argv<'a>(&'a self, extra_argv: &[&'a str], version: &'a str) -> Vec<&'a str> {
         let (work, key) = (self.work.to_str().unwrap(), self.key.to_str().unwrap());
         let run = self.run_dir.to_str().unwrap();
@@ -765,6 +773,30 @@ fn an_effort_the_claude_client_does_not_offer_is_refused_before_the_session() {
 }
 
 #[test]
+fn astra_dispatch_records_a_queued_preflight_refusal_outside_the_workspace() {
+    let bench = bench("astra-refusal");
+    let history = bench.astra_history();
+    let mut argv = bench.codex_argv(
+        &["--astra-queue-history", history.to_str().unwrap()],
+        "0.180.0",
+    );
+    let model = argv.iter().position(|arg| *arg == CODEX_MODEL).unwrap();
+    argv[model] = "gpt-6.3-astra";
+    let done = bench.command(&argv, &[]);
+    assert!(!done.status.success());
+    assert!(
+        output_text(&done).contains("--allow-unbounded"),
+        "{}",
+        output_text(&done)
+    );
+    assert_eq!(
+        fs::read_to_string(history.join("preflight")).unwrap(),
+        format!("refused {}", hex_digest(b"{}"))
+    );
+    assert!(!bench.work.join("home").exists());
+}
+
+#[test]
 fn an_effort_the_codex_catalog_does_not_offer_the_model_is_refused_before_the_session() {
     let bench = bench("codex-effort");
     codex_stand_in(&bench, &[("mode", "version")]);
@@ -1124,7 +1156,10 @@ fn astra_dispatch_distinguishes_progress_inactivity_overall_timeout_and_malforme
     ] {
         let (bench, version) = codex_bench(mode, mode);
         assert_eq!(version, "0.180.0");
+        let history = bench.astra_history();
         let limits = [
+            "--astra-queue-history",
+            history.to_str().unwrap(),
             "--allow-unbounded",
             "--timeout",
             overall,
@@ -1136,6 +1171,10 @@ fn astra_dispatch_distinguishes_progress_inactivity_overall_timeout_and_malforme
         argv[model] = "gpt-6.3-astra";
         let done = bench.command(&argv, &[]);
         assert_eq!(done.status.success(), succeeds, "{}", output_text(&done));
+        assert_eq!(
+            fs::read_to_string(history.join("preflight")).unwrap(),
+            format!("launch {}", hex_digest(b"{}"))
+        );
         let record = bench.record();
         assert_eq!(
             record

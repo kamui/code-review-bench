@@ -302,6 +302,13 @@ impl Fake {
             write(&work.join("stdout.txt"), output);
             (code, verdicts) = (1, false);
         }
+        if args.iter().any(|arg| arg == "--astra-queue-history") {
+            let ready = !script.receiptless.contains(&target);
+            record_astra_preflight(&argument("--astra-queue-history"), &key, ready).unwrap();
+            if !ready {
+                return Ok(1);
+            }
+        }
         if !script.receiptless.contains(&target) {
             std::fs::create_dir_all(work.join("home")).unwrap();
             let session = if script.shared_session {
@@ -2305,6 +2312,19 @@ fn astra_rejects_a_zero_charge_proof_for_a_lost_predecessor_dispatch() {
         field(&bench.status(), "spentUpperUsd"),
         Ok(Value::Null)
     ));
+    let config = bench.configuration(None, 1, None).unwrap();
+    let controller = Controller::new(&bench.fake, &config).unwrap();
+    std::fs::rename(
+        controller.astra_history(&first).unwrap(),
+        bench.root.join("saved-history"),
+    )
+    .unwrap();
+    assert_eq!(bench.run(), Ok(2));
+    assert!(reason(&bench).contains("cannot verify previous Astra dispatch"));
+    assert!(matches!(
+        field(&bench.status(), "spentUpperUsd"),
+        Ok(Value::Null)
+    ));
     assert_eq!(bench.dispatched(), ["t1", "t1"]);
 }
 
@@ -2712,6 +2732,60 @@ fn a_failed_astra_replacement_counts_in_the_audit_and_exhausts_recovery() {
         assert_eq!(bench.run(), Ok(2));
         assert_eq!(bench.dispatched(), ["t1", "t1"]);
         assert_eq!(bench.fake.calls("map"), Vec::<Vec<String>>::new());
+    }
+}
+
+#[test]
+fn astra_cannot_release_a_started_replacement_before_the_controller_settles_it() {
+    let bench = pending_astra_recovery();
+    let config = bench.configuration(None, 1, None).unwrap();
+    let mut controller = Controller::new(&bench.fake, &config).unwrap();
+    controller.resume(None, 1).unwrap();
+    for (index, job) in controller.prefetch(None, 1).unwrap() {
+        let code = bench
+            .fake
+            .step(&job.args, &job.log, &controller.client_path);
+        controller.prepared_with(index, code).unwrap();
+    }
+    let (_sender, events) = mpsc::channel();
+    let job = controller.next_dispatch(None, 1, &events).unwrap().unwrap();
+    let history = controller.astra_history(&job.attempt).unwrap();
+    let work = job.attempt.join("work").canonicalize().unwrap();
+    bench
+        .script()
+        .astra_failures
+        .insert("t1".into(), (1, "overall-timeout"));
+    assert_eq!(
+        bench
+            .fake
+            .step(&job.args, &job.log, &controller.client_path)
+            .unwrap(),
+        1
+    );
+    drop(controller);
+    assert!(!history.join("dispatch.sha256").exists());
+    assert!(record_astra_preflight(&history, &job.attempt.join("key.json"), false).is_err());
+    std::fs::rename(&work, bench.root.join("paid")).unwrap();
+    std::fs::create_dir_all(work.join("reviews")).unwrap();
+    std::fs::copy(
+        bench.root.join("paid/reviews/review-1.md"),
+        work.join("reviews/review-1.md"),
+    )
+    .unwrap();
+    write(
+        &job.attempt.join("budget-resolution.json"),
+        r#"{"evidence":[],"chargeUpperUsd":0}"#,
+    );
+    std::fs::create_dir_all(bench.attempt("t1", 3)).unwrap();
+    for _ in 0..2 {
+        assert_eq!(bench.run(), Ok(2));
+        assert!(reason(&bench).contains("invalid zero-charge proof"));
+        assert!(matches!(
+            field(&bench.status(), "spentUpperUsd"),
+            Ok(Value::Null)
+        ));
+        assert_eq!(bench.dispatched(), ["t1", "t1"]);
+        std::fs::remove_file(history.join("preflight")).ok();
     }
 }
 

@@ -63,6 +63,7 @@ pub struct Dispatch {
     pub charge: Option<(PathBuf, String)>,
     pub timeout: u64,
     pub inactivity_timeout: Option<u64>,
+    pub astra_queue_history: Option<PathBuf>,
 }
 
 fn inconsistent<T>(message: impl Into<String>) -> R<T> {
@@ -554,6 +555,9 @@ pub fn dispatch(runner: &Runner, options: &Dispatch) -> R<Vec<u8>> {
         return inconsistent(
             "--inactivity-timeout must be positive and is only supported for Astra",
         );
+    }
+    if options.astra_queue_history.is_some() && options.client.model != client::ASTRA_63 {
+        return inconsistent("only Astra queues record preflight decisions");
     }
     let reasons_or_line = match Kind::of(&options.client.model) {
         kind @ (Kind::Codex | Kind::Antigravity) => dispatch_subscription(runner, options, kind)?,
@@ -1426,16 +1430,24 @@ fn dispatch_subscription(runner: &Runner, options: &Dispatch, kind: Kind) -> R<O
             "{label} cannot enforce --max-budget-usd; use explicitly authorized unbounded mode"
         ));
     }
-    let key = checked_batch(runner, &work, &options.key)?;
-    let version = client_preflight(runner, &options.client)?;
-    check_effort(runner, &options.client, &options.effort)?;
-    let mut enforcement = enforcement(
-        runner,
-        &work,
-        &options.key,
-        &options.client.model,
-        options.client.probe_cache.as_deref(),
-    )?;
+    let preflight = (|| -> R<_> {
+        let key = checked_batch(runner, &work, &options.key)?;
+        let version = client_preflight(runner, &options.client)?;
+        check_effort(runner, &options.client, &options.effort)?;
+        let enforcement = enforcement(
+            runner,
+            &work,
+            &options.key,
+            &options.client.model,
+            options.client.probe_cache.as_deref(),
+        )?;
+        Ok((key, version, enforcement))
+    })();
+    if let Some(history) = &options.astra_queue_history {
+        crate::regrade::record_astra_preflight(history, &options.key, preflight.is_ok())
+            .map_err(input)?;
+    }
+    let (key, version, mut enforcement) = preflight?;
     let dispatched_at = now();
     if kind == Kind::Codex {
         insert(&mut enforcement, "native_tools", text("mcp-metadata-only"));
