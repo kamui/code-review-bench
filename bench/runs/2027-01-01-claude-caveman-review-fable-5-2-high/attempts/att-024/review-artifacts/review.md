@@ -1,0 +1,9 @@
+`src/utils/body.ts:L126-127`: 🔴 bug: regression — `c.req.formData()` then `c.req.parseBody()` now breaks. `request.arrayBuffer()` hits `#cachedBody`'s fallback, which re-serializes the cached `FormData` as multipart with a fresh boundary, then `bufferToFormData` parses it with the original header: multipart throws `TypeError: Failed to parse body as FormData.`, urlencoded returns garbage keys (`"------formdata-undici-…"`). Both returned `{ a: 'b' }` on `main`. Reuse `request.bodyCache.formData` when set (as `validator.ts:L115` does) before falling back to `arrayBuffer()`.
+
+`src/utils/body.ts:L126-130`: 🟡 risk: body now retained twice per `HonoRequest` — `bodyCache.arrayBuffer` plus the parsed `FormData` — and re-parsed on every `parseBody()` call (`main` reused the cached `FormData`). Doubles memory on large uploads. Return cached `bodyCache.formData` first; skip the buffer path when native `formData()` works.
+
+`src/utils/body.ts:L126`: ❓ q: which runtime needs the `arrayBuffer()` + `bufferToFormData` detour? Native `Request.formData()` already parses `Multipart/Form-Data` and `Application/X-WWW-Form-Urlencoded` on Node 24; `main` only failed at the `startsWith` guard. If none, keep `request.formData()` and ship only L104-106 — also makes the `buffer.ts:L113` lowercasing unnecessary.
+
+`src/utils/body.test.ts:L45-69`: 🟡 risk: new `HonoRequest` cache branch (`body.ts:L128-131`) untested — every new case passes a plain `Request`. Add `c.req.parseBody()` → `c.req.formData()` and `c.req.formData()` → `c.req.parseBody()` cases in `src/request.test.ts`; the second fails today.
+
+`src/middleware/method-override/index.ts:L74`: 🔵 nit: same case-sensitive `startsWith` guard left here and at L92 (not in diff), so `Multipart/Form-Data` still skips form method override. Normalize the media type the same way as `body.ts:L104`.

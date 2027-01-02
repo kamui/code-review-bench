@@ -1,0 +1,7 @@
+src/error/__tests__/GraphQLError-test.js:L58: 🟡 risk: `original` is now `new Error('original')`, which has `.stack`, so "creates new stack if original error has no stack" takes the `originalError.stack` branch (`src/error/GraphQLError.js:L195`) and duplicates the test above; the stackless-`originalError` fallback to `Error.captureStackTrace` is no longer covered, and `expect(e.stack).to.be.a('string')` passes either way. Keep a stackless original that still type-checks — `Object.defineProperty(original, 'stack', { value: undefined })` after construction, or `({ message: 'original' }: any)` — and assert `e.stack` differs from `original.stack`.
+
+src/error/GraphQLError.js:L25: 🔵 nit: `declare class` constructor now accepts `null` for `nodes`, but the implementation signature at L94 still says `$ReadOnlyArray<ASTNode> | ASTNode | void`. Add `| null` at L94 too so the two signatures match (body already handles `null` via `nodes ? [nodes] : undefined`).
+
+src/jsutils/__tests__/inspect-test.js:L31: 🔵 nit: bare `// $FlowFixMe` gives no reason and mutes every Flow error on L32, including a future `inspect` signature break. Replace `String.raw` with the plain literal `'"\\""'` (same value) and drop the suppression, or name the Flow limitation in the comment.
+
+src/error/__tests__/printError-test.js:L62: 🔵 nit: `opA` / `opB` (L76) hold `OBJECT_TYPE_DEFINITION` nodes, not operations. Rename to `typeA` / `typeB`.

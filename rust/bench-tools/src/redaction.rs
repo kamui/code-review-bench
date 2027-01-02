@@ -85,6 +85,11 @@ fn field(anchor: &'static [u8], pattern: &str, placeholder: &'static [u8]) -> Fi
 
 const QUOTE: &str = r#"\\*""#;
 
+/// An email address. Before the `@` it takes every character an unquoted local part may hold (RFC 5322 `atext`, `.`,
+/// and the non-ASCII characters of RFC 6531), plain or as its `\u` escape in a JSON string escaped any number of
+/// times, and `/` after backslashes. [`email_value`] accepts the plain characters.
+const ADDRESS: &str = r"(?:[A-Za-z0-9.!#$%&'*+/=?^_`{|}~\x80-\xff-]|\\+/|\\+u(?i:00(?:2[13-7abd-f]|3[0-9df]|4[1-9a-f]|5[0-9aef]|6[0-9a-f]|7[0-9a-e]|[89a-f][0-9a-f])|0[1-9a-f][0-9a-f]{2}|[1-9a-f][0-9a-f]{3})){1,128}@[A-Za-z0-9.-]{0,253}[A-Za-z0-9]";
+
 static FIELDS: LazyLock<[Field; 6]> = LazyLock::new(|| {
     let named =
         |names: &str, value: &str| format!(r#"((?:{names}){QUOTE}\s*:\s*{QUOTE})({value}){QUOTE}"#);
@@ -96,17 +101,17 @@ static FIELDS: LazyLock<[Field; 6]> = LazyLock::new(|| {
         ),
         field(
             b"The user",
-            r#"(The user(?:'|’|\\*\\u(?:0027|2019))s email address is )([A-Za-z0-9._%+-]{1,128}@[A-Za-z0-9.-]{0,253}[A-Za-z0-9])"#,
+            &format!(r"(The user(?:'|’|\\*\\u(?:0027|2019))s email address is )({ADDRESS})"),
             EMAIL,
         ),
         field(
             b"applyAuthResult: email=",
-            r#"(applyAuthResult: email=)([A-Za-z0-9._%+-]{1,128}@[A-Za-z0-9.-]{0,253}[A-Za-z0-9])"#,
+            &format!(r"(applyAuthResult: email=)({ADDRESS})"),
             EMAIL,
         ),
         field(
             b"OAuth: authenticated successfully as ",
-            r#"(OAuth: authenticated successfully as )([A-Za-z0-9._%+-]{1,128}@[A-Za-z0-9.-]{0,253}[A-Za-z0-9])"#,
+            &format!(r"(OAuth: authenticated successfully as )({ADDRESS})"),
             EMAIL,
         ),
         field(
@@ -651,9 +656,11 @@ fn email_value(before: &[u8], from: usize, to: usize) -> bool {
     };
     let (local, domain) = (&gap[..at], &gap[at + 1..]);
     (1..=128).contains(&local.len())
-        && local
-            .iter()
-            .all(|byte| id_byte(byte) || matches!(byte, b'%' | b'+'))
+        && local.iter().all(|byte| {
+            byte.is_ascii_alphanumeric()
+                || b".!#$%&'*+-/=?^_`{|}~".contains(byte)
+                || !byte.is_ascii()
+        })
         && (1..=254).contains(&domain.len())
         && domain
             .iter()

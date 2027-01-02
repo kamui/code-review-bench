@@ -1,0 +1,114 @@
+{
+  "status": "complete",
+  "verdict": "not applicable",
+  "findings": [
+    {
+      "title": "**1. `assertRaises` instead of `assertRaisesMessage`** (hard, minor)\n- File: `tests/backends/postgresql/tests.py`, line 261\n- Standard: `docs/internals/contributing/writing-code/coding-style.txt`, Python style: \"In tests, use `assertRaisesMessage` … instead of `assertRaises` so you can check the exception or warning message.\"\n- Quote: `with self.assertRaises(PoolTimeout):`\n- Why it matters: the test passes on any `PoolTimeout`, so it would not catch a different timeout path. Use `assertRaisesMessage(PoolTimeout, <message>)`.",
+      "file": "tests/backends/postgresql/tests.py",
+      "line": 261,
+      "severity": "hard violation (minor)",
+      "why_it_matters": "The test passes on any PoolTimeout, so it would not catch a different timeout path.",
+      "suggested_fix": "Use assertRaisesMessage(PoolTimeout, <message>).",
+      "axis": "Standards"
+    },
+    {
+      "title": "**2. \"we\" in comments** (hard, minor; the guide says \"avoid\", with an explicit example)\n- `django/db/backends/postgresql/base.py:225`: `# Ensure we run in autocommit, Django properly sets it later on.`\n- `django/db/backends/postgresql/base.py:236`: `# parallel. Since we do not open the pool during it's init above,` (also \"it's\" should be \"its\")\n- `tests/backends/postgresql/tests.py:28`: `# of a hack, but we cannot easily change the pool connections.`\n- Standard: coding-style.txt, Python style: \"Avoid use of 'we' in comments, e.g. 'Loop over' rather than 'We loop over'.\"",
+      "file": "django/db/backends/postgresql/base.py",
+      "line": 225,
+      "severity": "hard violation (minor)",
+      "why_it_matters": "Coding style says to avoid 'we' in comments; the report cites three occurrences.",
+      "suggested_fix": "Reword the comments without 'we' (also fix \"it's\" to \"its\" at base.py:236; tests.py:28 also applies).",
+      "axis": "Standards"
+    },
+    {
+      "title": "**3. Docs contradict the code for psycopg2** (judgement; the standards do not cover accuracy)\n- `docs/ref/databases.txt`, line 271: \"…and is ignored with ``psycopg2``.\"\n- `django/db/backends/postgresql/base.py`, lines 291–292: `if pool_options and not is_psycopg3: raise ImproperlyConfigured(\"Database pooling requires psycopg >= 3\")`\n- The test `test_connect_pool_setting_ignored_for_psycopg2` asserts that the connection raises, so its name contradicts what it checks (Mysterious Name).\n- Fix: document the `ImproperlyConfigured` error, and rename the test.",
+      "file": "docs/ref/databases.txt",
+      "line": 271,
+      "severity": "judgement call",
+      "why_it_matters": "Docs say the pool option is ignored with psycopg2, but the code raises ImproperlyConfigured; the test name contradicts what it asserts.",
+      "suggested_fix": "Document the ImproperlyConfigured error and rename test_connect_pool_setting_ignored_for_psycopg2.",
+      "axis": "Standards"
+    },
+    {
+      "title": "**4. `DatabaseWrapper.ensure_timezone` hides a pool close; its name collides with a module function** (Mysterious Name; also Middle Man)\n- `django/db/backends/postgresql/base.py`, lines 362–367: `def ensure_timezone(self): self.close_pool() …; return ensure_timezone(self.connection, self.ops, self.timezone_name)`\n- The method name reads as a pure check, but it closes the pool first. It is the hook that `django/test/signals.py:82` calls on `TIME_ZONE` changes. It also shares its name with the module-level `ensure_timezone(connection, ops, timezone_name)` at line 89, and it is now mostly a delegate.\n- Fix: move the `close_pool()` call to the signal path, or give it a name that says it closes the pool. Rename the module-level helper (for example, `_set_session_timezone`).",
+      "file": "django/db/backends/postgresql/base.py",
+      "line": 362,
+      "severity": "judgement call",
+      "why_it_matters": "ensure_timezone reads as a pure check but closes the pool first; its name also collides with the module-level helper at line 89.",
+      "suggested_fix": "Move close_pool() to the signal path or rename the method; rename the module-level helper (e.g. _set_session_timezone).",
+      "axis": "Standards"
+    },
+    {
+      "title": "**5. Pooled-vs-direct branching repeated, and the pool option is looked up in two places** (Repeated Switches; Duplicated Code)\n- `if self.pool` appears at `postgresql/base.py:244` (`close_pool`), `:345` (`connect`), `:391` (`_close`) and `:502` (`close_if_health_check_failed`). `init_connection_state` (line 401) has `not self.pool` in its body.\n- Pool detection is duplicated: `postgresql/base.py:204` `self.settings_dict[\"OPTIONS\"].get(\"pool\")` and `postgresql/features.py:97` `self.connection.settings_dict[\"OPTIONS\"].get(\"pool\")`.\n- `close_pool` (line 243) also builds a pool object just to close it when none exists, because `self.pool` is a property that constructs on access.\n- Fix: one `is_pool_enabled` check (or a single `pool` accessor) shared by all five sites and by `features.py`.",
+      "file": "django/db/backends/postgresql/base.py",
+      "line": 244,
+      "severity": "judgement call",
+      "why_it_matters": "Pooled-vs-direct branching is repeated at several sites, and pool detection is duplicated between base.py and features.py.",
+      "suggested_fix": "Introduce one is_pool_enabled check (or a single pool accessor) shared by all sites and features.py.",
+      "axis": "Standards"
+    },
+    {
+      "title": "**6. Pool lifecycle is mixed into `postgresql/base.py`** (Divergent Change)\n- The same class now changes for pool creation and lifecycle, connection configuration, timezone and role setup, connection state, and health checks. The pool logic (`pool`, `close_pool`, `_close`) could live in its own module, with the wrapper delegating.",
+      "file": "django/db/backends/postgresql/base.py",
+      "line": null,
+      "severity": "judgement call",
+      "why_it_matters": "The wrapper class now changes for pool lifecycle, connection config, timezone/role setup, state, and health checks (Divergent Change).",
+      "suggested_fix": "Move the pool logic (pool, close_pool, _close) into its own module, with the wrapper delegating.",
+      "axis": "Standards"
+    },
+    {
+      "title": "**7. Module helpers share a `(connection, ops)` clump and reach into it** (Feature Envy; Data Clumps)\n- `postgresql/base.py`, lines 89 and 98: `ensure_timezone(connection, ops, timezone_name)` and `ensure_role(connection, ops, role_name)` both take `(connection, ops)` and call `connection.info`, `connection.cursor()`, `ops.set_time_zone_sql()` and `ops.compose_sql()`.\n- The extraction exists because the pool's `configure` callback must not touch `self`, which is a real constraint. Still, a small object (or a function on `ops`) would carry the clump.",
+      "file": "django/db/backends/postgresql/base.py",
+      "line": 89,
+      "severity": "judgement call",
+      "why_it_matters": "ensure_timezone and ensure_role share a (connection, ops) clump and reach into it (Feature Envy / Data Clumps).",
+      "suggested_fix": "Bundle the clump into a small object, or move the functions onto ops.",
+      "axis": "Standards"
+    },
+    {
+      "title": "**8. `_configure_connection`'s return value and its comment** (Mysterious Name)\n- `postgresql/base.py`, line 383: `return commit_role or commit_tz`. The name does not say that the boolean means \"the caller must commit\". `init_connection_state` branches on it.\n- The comment at lines 370–372 says the function \"does not access anything on self aside from variables\". Lines 376 and 380 read `self.timezone_name`, `self.ops` and `self.settings_dict`, so the comment is inaccurate.",
+      "file": "django/db/backends/postgresql/base.py",
+      "line": 383,
+      "severity": "judgement call",
+      "why_it_matters": "'return commit_role or commit_tz' does not say the boolean means 'caller must commit'; the comment at 370-372 is also inaccurate about touching self.",
+      "suggested_fix": "Rename the return meaning (e.g. needs_commit) and correct the comment.",
+      "axis": "Standards"
+    },
+    {
+      "title": "**9. Private psycopg_pool internals reached through a chain** (Message Chain)\n- `postgresql/base.py`, line 395: `self.connection._pool.putconn(self.connection)`. This depends on a private attribute of psycopg_pool. The test `test_pooling_health_checks` similarly asserts on `new_connection.pool._check`.",
+      "file": "django/db/backends/postgresql/base.py",
+      "line": 395,
+      "severity": "judgement call",
+      "why_it_matters": "Depends on a private psycopg_pool attribute (_pool) through a message chain; the test also asserts on pool._check.",
+      "suggested_fix": "Hide the walk behind one method on the first object, or use a public API.",
+      "axis": "Standards"
+    },
+    {
+      "title": "**10. Pool option is a bool, a dict, or a falsy value** (Primitive Obsession; a real bug, outside my axis)\n- `postgresql/base.py`, line 205 (`if self.alias == NO_DB_ALIAS or not pool_options: return None`) and line 291 (`if pool_options and not is_psycopg3`) both test truthiness.\n- Failure: `\"pool\": {}` is a dict, which the docs say is \"passed to ConnectionPool\", but it is falsy, so pooling is silently disabled and the psycopg2 error is skipped. Checking `is None` or `is False` would fix it.",
+      "file": "django/db/backends/postgresql/base.py",
+      "line": 205,
+      "severity": "judgement call",
+      "why_it_matters": "Pool option is tested by truthiness, so \"pool\": {} (a dict that the docs describe as passed to ConnectionPool) silently disables pooling and skips the psycopg2 error.",
+      "suggested_fix": "Check 'is None' / 'is False' instead of truthiness.",
+      "axis": "Standards"
+    },
+    {
+      "title": "**11. Backend-agnostic guard added to `BaseDatabaseWrapper`, motivated only by pooling** (Divergent Change)\n- `django/db/backends/base/base.py`, line 274: `if self.in_atomic_block and self.closed_in_transaction: raise ProgrammingError(\"Cannot open a new connection in an atomic block.\")`\n- It is not gated on pool, and the only test is PostgreSQL-with-pool. On non-pooled backends, `close()` inside an atomic block leaves `self.connection` set (`base.py:352–359`), so the guard is normally unreachable there. Risk is low, but the base-class change should carry a base-level test or be gated.",
+      "file": "django/db/backends/base/base.py",
+      "line": 274,
+      "severity": "judgement call",
+      "why_it_matters": "A backend-agnostic guard was added to BaseDatabaseWrapper for a pooling-only motivation, and only a PostgreSQL-with-pool test covers it.",
+      "suggested_fix": "Gate the guard on pooling or add a base-level test.",
+      "axis": "Standards"
+    },
+    {
+      "title": "**12. Test helper churn and repeated setup** (Duplicated Code)\n- `tests/backends/postgresql/tests.py`, lines 24–31: `no_pool_connection()` replaces `connection.copy()` at 12 existing call sites. Its comment calls it \"kind of a hack\". Nothing in this diff enables pooling for the suite, so the need for the helper in pre-existing tests is not shown.\n- The `new_connection = no_pool_connection(alias=\"default_pool\")` / set `OPTIONS[\"pool\"]` / `try … finally: close_pool()` pattern repeats about six times in the new tests. A context manager or fixture would remove the repetition.",
+      "file": "tests/backends/postgresql/tests.py",
+      "line": 24,
+      "severity": "judgement call",
+      "why_it_matters": "no_pool_connection() replaces connection.copy() at 12 call sites, and the pool-setup try/finally pattern repeats about six times in the new tests.",
+      "suggested_fix": "Add a context manager or fixture for the repeated pool setup; justify or narrow the helper.",
+      "axis": "Standards"
+    }
+  ]
+}

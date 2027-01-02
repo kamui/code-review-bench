@@ -1,0 +1,54 @@
+{
+  "status": "complete",
+  "verdict": "approve",
+  "findings": [
+    {
+      "title": "**Consider:** `clientconn.go:983-996`. This change introduces the problem. `updateAddrs` now spawns `go ac.resetTransportAndUnlock()` at line 996 and returns while still holding `ac.mu`. Its deferred `ac.transport.GracefulClose()` (line 986) therefore runs with the mutex still locked. `GracefulClose` calls `onClose` (line 1352), which takes `ac.mu`. The comment at line 983 says the defer exists so that `onClose` runs without `ac.mu` held. That invariant is now false. The code works only because `resetTransportAndUnlock` releases the mutex on every path. The deferred `onClose` blocks until the spawned goroutine's first unlock. Any later edit in which the spawned goroutine waits on the `updateAddrs` caller, or on `onClose`, before unlocking would deadlock. Suggested fix: capture the transport, set `ac.transport = nil`, unlock, spawn the goroutine, then call `GracefulClose()` after the unlock. Alternatively, update the comment to describe the handoff.",
+      "file": "clientconn.go",
+      "line": 983,
+      "severity": "Consider",
+      "why_it_matters": "The deferred onClose now blocks on ac.mu until the spawned goroutine unlocks. The comment that documents the ordering is false, and a future edit could deadlock.",
+      "suggested_fix": "Capture the transport, set ac.transport to nil, unlock, spawn the goroutine, then call GracefulClose() after the unlock. Alternatively, update the comment to describe the handoff."
+    },
+    {
+      "title": "**Consider:** `clientconn.go:1231-1234`. The lock handoff crosses goroutines. `resetTransportAndUnlock` requires the caller to hold `ac.mu`, and the function releases it, sometimes from a goroutine started by the caller. The contract lives only in a doc comment and in the discipline of every path. Structural remedy: split the function in two. A `*Locked` helper would do the `Idle`→`Connecting` transition and snapshot `addrs`, `ctx`, and the connect deadline while the caller holds the lock. The caller would then unlock in the same function that locked. A second, unlocked method would perform the dial. This removes the cross-goroutine unlock and the ordering issue in item 1. It also avoids the deadlock risk the PR discussion raised against re-locking inside `resetTransport`, because the caller owns the lock for its whole critical section.",
+      "file": "clientconn.go",
+      "line": 1231,
+      "severity": "Consider",
+      "why_it_matters": "The mutex is released by a different goroutine than the one that acquired it, so the locking contract is enforced only by convention and every path must unlock.",
+      "suggested_fix": "Split into a Locked helper that performs the Idle to Connecting transition and snapshots addrs, ctx, and deadline under the lock, and an unlocked dial method that runs after the caller unlocks."
+    },
+    {
+      "title": "**Consider:** `clientconn.go:906`. No regression test. The only evidence is the PR body's flake run (100000 attempts). That run is not reproducible from the repo. Codecov's \"all modified lines covered\" shows the lines execute, not that the race is exercised. A deterministic test would start several goroutines calling `ac.connect()` (or `acbw.Connect()`) on a freshly idle addrConn whose dial blocks. It would then assert that exactly one transport attempt is made, for example by counting accepted connections on a listener. I expect this test to fail on the pre-change code, but I did not verify that.",
+      "file": "clientconn.go",
+      "line": 906,
+      "severity": "Consider",
+      "why_it_matters": "Nothing in the repository exercises the concurrent connect race this change fixes, so a future revert would go unnoticed.",
+      "suggested_fix": "Add a deterministic test that starts several goroutines calling ac.connect() on a freshly idle addrConn with a blocking dial, and asserts exactly one transport attempt."
+    },
+    {
+      "title": "**Nit:** `clientconn.go:1231-1238`. The doc comment \"unconditionally connects the addrConn\" overstates the behavior. The function returns without dialing when `ac.ctx` is already canceled (lines 1235-1238), and it relies on callers for state checks. Suggested wording: \"resetTransportAndUnlock starts a connection attempt for ac. ac.mu must be held on entry, and the function releases it on every return path. It returns without dialing if ac.ctx is already canceled.\"",
+      "file": "clientconn.go",
+      "line": 1231,
+      "severity": "Nit",
+      "why_it_matters": "The comment claims an unconditional connect, but the function returns early when the context is canceled, which misleads readers.",
+      "suggested_fix": "Reword the doc comment to: resetTransportAndUnlock starts a connection attempt for ac. ac.mu must be held on entry, and the function releases it on every return path. It returns without dialing if ac.ctx is already canceled."
+    },
+    {
+      "title": "**Nit:** `clientconn.go:1234`. The codebase marks lock-held helpers with a `Locked` suffix, for example `buildAndUpdateLocked`, `closeListenersLocked`, and `retryLocked`. The new `...AndUnlock` suffix adds a second convention for the same precondition. The name does describe the contract more precisely, so this is a style choice and not a required change.",
+      "file": "clientconn.go",
+      "line": 1234,
+      "severity": "Nit",
+      "why_it_matters": "Two naming conventions now describe the same caller-holds-lock precondition.",
+      "suggested_fix": null
+    },
+    {
+      "title": "**FYI:** Change description, clientconn.go (PR body and release note, not a line in the file). The release note says that only one transport is closed and the others are orphaned, and that orphaned transports \"may get closed if the server returns an error\". It does not say what a user would observe. The reviewer asked this directly (dfawley, 2024-07-08). The answer, given in a comment, is that the extra transports stay open until the server closes them. That answer belongs in the PR body or commit message.",
+      "file": "clientconn.go",
+      "line": null,
+      "severity": "FYI",
+      "why_it_matters": "The user-visible impact is not stated in the release note or PR body, so readers of the history cannot tell whether extra connections persist.",
+      "suggested_fix": "State the user-visible impact in the PR body or commit message: the extra transports stay open until the server closes them."
+    }
+  ]
+}
