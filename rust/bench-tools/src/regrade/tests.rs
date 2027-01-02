@@ -2078,6 +2078,137 @@ fn astra_rejects_a_zero_charge_proof_when_only_the_archive_records_dispatch() {
 }
 
 #[test]
+fn astra_refuses_a_remap_without_its_original_even_with_a_zero_charge_proof() {
+    let bench = pending_astra_recovery();
+    bench.script().map_code = 1;
+    assert_eq!(bench.run(), Ok(1));
+    assert_eq!(bench.run(), Ok(1));
+    let archives = bench.root.join("queue/archives");
+    assert!(
+        archives
+            .join("remaps/retry-1/r1/t1/attempt-2/evidence.json")
+            .is_file()
+    );
+    std::fs::rename(
+        archives.join("r1/t1/attempt-2"),
+        bench.root.join("original"),
+    )
+    .unwrap();
+    let attempt = bench.attempt("t1", 2);
+    for name in ["dispatch.json", "home"] {
+        std::fs::rename(attempt.join("work").join(name), bench.root.join(name)).unwrap();
+    }
+    write(
+        &attempt.join("budget-resolution.json"),
+        r#"{"evidence": [], "chargeUpperUsd": 0}"#,
+    );
+    std::fs::create_dir_all(bench.attempt("t1", 3)).unwrap();
+    assert_eq!(bench.run(), Ok(2));
+    assert!(matches!(
+        field(&bench.status(), "spentUpperUsd"),
+        Ok(Value::Null)
+    ));
+    assert_eq!(bench.dispatched(), ["t1", "t1"]);
+}
+
+#[test]
+fn astra_refuses_an_orphaned_archive_before_recreating_an_attempt() {
+    let bench = pending_astra_recovery();
+    bench.script().map_code = 1;
+    assert_eq!(bench.run(), Ok(1));
+    let archive = bench.root.join("queue/archives/r1/t1/attempt-2");
+    std::fs::rename(bench.attempt("t1", 2), bench.root.join("missing")).unwrap();
+    for name in ["reservation.json", "evidence.json"] {
+        std::fs::remove_file(archive.join(name)).unwrap();
+    }
+    assert!(archive.join("evidence.tar.gz").is_file());
+    assert_eq!(bench.run(), Ok(2));
+    assert!(reason(&bench).contains("archive without evidence receipt"));
+    assert!(!bench.attempt("t1", 2).exists());
+    assert_eq!(bench.dispatched(), ["t1", "t1"]);
+}
+
+#[test]
+fn astra_numbers_remaps_above_all_archived_logs_even_when_local_logs_are_lost() {
+    let bench = pending_astra_recovery();
+    let attempt = bench.attempt("t1", 2);
+    bench.script().map_code = 1;
+    for name in ["map.log", "map.retry-1.log"] {
+        assert_eq!(bench.run(), Ok(1));
+        std::fs::remove_file(attempt.join(name)).unwrap();
+    }
+    let snapshot = bench
+        .root
+        .join("queue/archives/remaps/retry-1/r1/t1/attempt-2/evidence.tar.gz");
+    let bytes = std::fs::read(&snapshot).unwrap();
+    write(&snapshot, "damaged remap");
+    bench.script().map_code = 0;
+    assert_eq!(bench.run(), Ok(2));
+    assert_eq!(bench.fake.calls("map").len(), 2);
+    std::fs::write(&snapshot, &bytes).unwrap();
+    assert_eq!(bench.run(), Ok(0));
+    let status = bench.status();
+    let row = &list(&status, "batches").unwrap()[0];
+    let saved = read_json(&checked(&bench.root, field(row, "evidence").unwrap()).unwrap()).unwrap();
+    assert!(
+        list(&saved, "files")
+            .unwrap()
+            .iter()
+            .any(|file| text(file, "path") == Ok("map.retry-2.log"))
+    );
+    assert_eq!(std::fs::read(snapshot).unwrap(), bytes);
+    assert_eq!(bench.run(), Ok(0));
+    assert_eq!(count(&astra_audit(&bench), "sessions"), Ok(2));
+}
+
+#[test]
+fn astra_requires_the_pinned_dispatch_before_rebuilding_a_mapped_archive() {
+    let bench = pending_astra_recovery();
+    let archive = bench
+        .root
+        .join("queue/archives/r1/t1/attempt-2/evidence.tar.gz");
+    bench.script().rewrite_after = Some(("map", archive.clone(), "interrupted"));
+    assert_eq!(bench.run(), Ok(2));
+    assert_eq!(bench.rows(), states(&[("t1", "mapped")]));
+    std::fs::remove_file(&archive).unwrap();
+    let dispatch = bench.attempt("t1", 2).join("work/dispatch.json");
+    let saved = std::fs::read(&dispatch).unwrap();
+    std::fs::remove_file(&dispatch).unwrap();
+    assert_eq!(bench.run(), Ok(2));
+    assert!(!archive.exists());
+    std::fs::copy(bench.attempt("t1", 1).join("work/dispatch.json"), &dispatch).unwrap();
+    assert_eq!(bench.run(), Ok(2));
+    assert!(reason(&bench).contains("changed mapped dispatch"));
+    assert!(matches!(
+        field(&bench.status(), "spentUpperUsd"),
+        Ok(Value::Null)
+    ));
+    assert!(!archive.exists());
+    std::fs::write(dispatch, saved).unwrap();
+    assert_eq!(bench.run(), Ok(0));
+    assert_eq!(count(&astra_audit(&bench), "sessions"), Ok(2));
+    assert_eq!(bench.fake.calls("map").len(), 1);
+}
+
+#[test]
+fn astra_rejects_a_conflicting_price_before_remapping() {
+    let bench = pending_astra_recovery();
+    bench.script().map_code = 1;
+    assert_eq!(bench.run(), Ok(1));
+    let dispatch = bench.attempt("t1", 2).join("work/dispatch.json");
+    let content = std::fs::read_to_string(&dispatch).unwrap();
+    write(&dispatch, &content.replace("1.0", "7.0"));
+    bench.script().map_code = 0;
+    assert_eq!(bench.run(), Ok(2));
+    assert!(reason(&bench).contains("archived dispatch differs"));
+    assert!(matches!(
+        field(&bench.status(), "spentUpperUsd"),
+        Ok(Value::Null)
+    ));
+    assert_eq!(bench.fake.calls("map").len(), 1);
+}
+
+#[test]
 fn astra_restores_a_mapped_row_only_with_both_archives() {
     let bench = pending_astra_recovery();
     assert_eq!(bench.run(), Ok(0));
@@ -2087,7 +2218,10 @@ fn astra_restores_a_mapped_row_only_with_both_archives() {
     assert_eq!(bench.run(), Ok(2));
     assert_eq!(state(&bench), "failed");
     std::fs::rename(&missing, &archive).unwrap();
+    let failed = archive.join("r1/t1/attempt-1");
+    std::fs::rename(&failed, bench.root.join("saved-failure")).unwrap();
     assert_eq!(bench.run(), Ok(0));
+    assert!(failed.join("evidence.tar.gz").is_file());
     assert_eq!(bench.fake.calls("map").len(), 1);
     assert_eq!(bench.dispatched(), ["t1", "t1"]);
     assert_eq!(count(&astra_audit(&bench), "sessions"), Ok(2));
@@ -2200,12 +2334,13 @@ fn astra_drains_other_paid_sessions_when_a_failed_map_cannot_be_archived() {
     let mut bench = astra_round(&["t1", "t2", "t3", "t4"]);
     bench.fake.together = 4;
     bench.script().map_code = 1;
-    write(
-        &bench
+    bench.script().rewrite_after = Some((
+        "dispatch",
+        bench
             .root
             .join("queue/archives/r1/t1/attempt-1/evidence.tar.gz"),
         "interrupted",
-    );
+    ));
     assert_eq!(bench.run_with(None, 4, None), Ok(1));
     assert_eq!(bench.fake.calls("map").len(), 4);
     assert!(reason(&bench).contains("Mapping failed"));
@@ -2356,8 +2491,9 @@ fn an_astra_replacement_waits_for_the_failed_archive_even_after_restart() {
     let leftover = bench
         .root
         .join("queue/archives/r1/t1/attempt-1/evidence.tar.gz");
-    write(&leftover, "interrupted");
+    bench.script().rewrite_after = Some(("dispatch", leftover.clone(), "interrupted"));
     assert_eq!(bench.run(), Ok(2));
+    bench.script().rewrite_after = None;
     std::fs::create_dir_all(bench.attempt("t1", 2)).unwrap();
     assert_eq!(bench.run(), Ok(2));
     assert_eq!(bench.dispatched(), ["t1"]);
