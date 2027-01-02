@@ -229,7 +229,10 @@ pub fn status(queues: &[Vec<u8>], out: &mut dyn Write) -> Result<()> {
             "not pinned".to_string()
         };
         let spent = match at(&saved, "spentUpperUsd")? {
-            Value::Null => "unknown".to_string(),
+            Value::Null => match get(&saved, "knownSpentUpperUsd")? {
+                Some(known) => format!("unknown (priced subtotal ${})", format_value(known, 2)?),
+                None => "unknown".to_string(),
+            },
             value => format!("${}", format_value(value, 2)?),
         };
         let planned = at(&saved, "plannedBatches")?.py_str();
@@ -1300,7 +1303,9 @@ fn summarize(rows: &[Value], charges: &[Value], grading: &[Value]) -> Result<Val
                 zero()
             });
             let cost = at(row, "cost_usd")?;
-            costs.push(if cost.truthy() { cost.clone() } else { zero() });
+            if !matches!(cost, Value::Null) {
+                costs.push(cost.clone());
+            }
             if !matches!(elapsed, Value::Null) {
                 timed.push(as_number(elapsed));
             }
@@ -1311,7 +1316,14 @@ fn summarize(rows: &[Value], charges: &[Value], grading: &[Value]) -> Result<Val
             ("sessions", Value::Int(group.len().to_string())),
             ("reviews", number_value(sum(&reviews)?)?),
             ("total_seconds", number_value(sum(&seconds)?)?),
-            ("total_cost_usd", round_value(sum(&costs)?, 6)?),
+            (
+                "total_cost_usd",
+                if costs.len() == group.len() {
+                    round_value(sum(&costs)?, 6)?
+                } else {
+                    Value::Null
+                },
+            ),
             (
                 "median_session_seconds",
                 number_value(median(&timed)?.round_integer()?)?,
@@ -1344,6 +1356,9 @@ fn money(value: &Value) -> Result<String> {
 
 /// `total / reviews` for the cost per review, where `reviews` counts archive members.
 fn per_review(total: &Value, reviews: &Value) -> Result<Value> {
+    if matches!(total, Value::Null) {
+        return Ok(Value::Null);
+    }
     match reviews.py_str().parse::<u64>() {
         Ok(0) | Err(_) => Err(Failure::new("ZeroDivisionError", "division by zero")),
         Ok(count) => Ok(Value::Float(as_number(total).divide(count)?)),
@@ -1409,6 +1424,7 @@ fn markdown(summary: &Value) -> Result<String> {
             "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |".into(),
         ]);
         for row in grading {
+            let total = at(row, "total_cost_usd")?;
             lines.push(format!(
                 "| {} | {} | {} | {} | {} | {} | {} | {} |",
                 field(row, "model")?,
@@ -1416,12 +1432,13 @@ fn markdown(summary: &Value) -> Result<String> {
                 field(row, "sessions")?,
                 field(row, "reviews")?,
                 minutes(at(row, "total_seconds")?)?,
-                money(at(row, "total_cost_usd")?)?,
+                if matches!(total, Value::Null) {
+                    "unknown".into()
+                } else {
+                    money(total)?
+                },
                 minutes(at(row, "median_session_seconds")?)?,
-                money(&per_review(
-                    at(row, "total_cost_usd")?,
-                    at(row, "reviews")?
-                )?)?,
+                money(&per_review(total, at(row, "reviews")?)?)?,
             ));
         }
     }
@@ -1441,6 +1458,25 @@ fn markdown(summary: &Value) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn grading_cost_stays_unknown_when_one_attempt_has_no_settled_cost() {
+        let reading = |cost| {
+            loads(&format!(
+                r#"{{"model":"gpt-6.3-astra","effort":"high","reviews":1,"seconds":30,"cost_usd":{cost}}}"#
+            )).unwrap()
+        };
+        let priced = reading("2.0");
+        let full = summarize(&[], &[], std::slice::from_ref(&priced)).unwrap();
+        let mixed = summarize(&[], &[], &[priced, reading("null")]).unwrap();
+        let total = |summary: &Value| {
+            let grading = at(summary, "grading").unwrap().as_array().unwrap();
+            at(&grading[0], "total_cost_usd").unwrap().clone()
+        };
+        assert_eq!(total(&full).py_str(), "2.0");
+        assert!(matches!(total(&mixed), Value::Null));
+        assert!(markdown(&mixed).unwrap().contains("| unknown |"));
+    }
 
     fn attempt(session: &str) -> (PyPath, PyPath) {
         let base = crate::test_scratch("grading-archive").join(crate::evidence::random_name("g-"));

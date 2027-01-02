@@ -240,12 +240,8 @@ fn verdict_edits_replace_unique_text_and_apply_together_or_not_at_all() {
         arguments.insert("edits".into(), edits);
         tools.call("edit_verdicts", &Value::Object(arguments))
     };
-    let pair = |old: &str, new: &str| {
-        let mut object = Object::default();
-        object.insert("old".into(), Value::Str(old.into()));
-        object.insert("new".into(), Value::Str(new.into()));
-        Value::Object(object)
-    };
+    let pair =
+        |old: &str, new: &str| Value::Array(vec![Value::Str(old.into()), Value::Str(new.into())]);
     assert!(denial(edit(Value::Array(vec![pair("x", "y")]))).contains("no saved verdicts.json"));
     let mut arguments = Object::default();
     arguments.insert("text".into(), Value::Str(saved.into()));
@@ -274,31 +270,40 @@ fn verdict_edits_replace_unique_text_and_apply_together_or_not_at_all() {
                 pair(r#""outcome": "refuted""#, r#""outcome": "x""#),
                 pair("absent", "y"),
             ],
-            "edit 3: old occurs 0 times",
+            "edit 3: old text was not found",
         ),
         (
             vec![pair(r#""outcome""#, r#""label""#)],
-            "edit 1: old occurs 2 times",
+            "edit 1: old text occurs more than once",
         ),
         (
             vec![pair(r#""notes": "second"}"#, r#""notes": "second""#)],
             "unparseable",
         ),
-        (vec![pair("", "y")], "edit 1: needs exactly old"),
-        (vec![Value::Str("old".into())], "edit 1: needs exactly old"),
+        (vec![pair("", "y")], "edit 1: expected"),
+        (vec![Value::Str("old".into())], "edit 1: expected"),
+        (vec![json(r#"["old"]"#)], "edit 1: expected"),
+        (vec![json(r#"["old", 123]"#)], "edit 1: expected"),
+        (vec![json(r#"["old", "", "extra"]"#)], "edit 1: expected"),
         (Vec::new(), "non-empty list"),
     ] {
         let message = denial(edit(Value::Array(edits)));
         assert!(message.contains(reason), "{message}");
         assert_eq!(fs::read_to_string(&path).unwrap(), before);
     }
+    let saved = "{\r\n  \"notes\": \"aaa\"\r\n}\r\n";
+    fs::write(&path, saved).unwrap();
+    assert!(denial(edit(Value::Array(vec![pair("aa", "b")]))).contains("more than once"));
+    assert_eq!(fs::read_to_string(&path).unwrap(), saved);
+    edit(Value::Array(vec![pair("aaa", "")])).unwrap();
+    assert_eq!(fs::read_to_string(&path).unwrap(), saved.replace("aaa", ""));
     let mut arguments = Object::default();
     arguments.insert("text".into(), Value::Str("{".into()));
     assert!(matches!(
         tools.call("write_verdicts", &Value::Object(arguments)),
         Err(Refusal::Failed)
     ));
-    assert_eq!(fs::read_to_string(&path).unwrap(), before);
+    assert_eq!(fs::read_to_string(&path).unwrap(), saved.replace("aaa", ""));
     assert!(!fixture.work.join("verdicts.json.tmp").exists());
     fs::remove_file(&path).unwrap();
     std::os::unix::fs::symlink(&fixture.private, &path).unwrap();

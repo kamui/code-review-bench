@@ -1750,6 +1750,9 @@ enum GradeCommand {
         step: Option<String>,
         #[arg(long, default_value_t = 5400, allow_negative_numbers = true)]
         timeout: u64,
+        /// Seconds without visible client progress before stopping an Astra grading session.
+        #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
+        inactivity_timeout: Option<u64>,
     },
     /// Check a prepared workspace against its key.
     #[command(infer_long_args = true)]
@@ -6318,6 +6321,7 @@ fn run_grade(command: GradeCommand) -> Result<ExitCode, ExitCode> {
                 run,
                 step,
                 timeout,
+                inactivity_timeout,
             } => grade::dispatch::dispatch(
                 &runner,
                 &grade::dispatch::Dispatch {
@@ -6328,6 +6332,7 @@ fn run_grade(command: GradeCommand) -> Result<ExitCode, ExitCode> {
                     max_budget_usd,
                     charge: run.zip(step),
                     timeout,
+                    inactivity_timeout,
                 },
             ),
             GradeCommand::CheckPrepared {

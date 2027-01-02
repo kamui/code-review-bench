@@ -1048,7 +1048,43 @@ fn window(text: &str, start: i128, length: i128) -> String {
         .collect()
 }
 
+pub(crate) const VERDICT_EDIT_EXAMPLE: &str =
+    r#"{"edits":[["The review has no items.","The review holds no items."]]}"#;
+
+pub(crate) fn verdict_edits(arguments: &Value) -> Result<Vec<(&str, &str)>, String> {
+    let Some(edits) = get(arguments, "edits")
+        .and_then(Value::as_array)
+        .filter(|edits| !edits.is_empty())
+        .filter(|_| {
+            arguments
+                .as_object()
+                .is_some_and(|object| object.len() == 1)
+        })
+    else {
+        return Err(
+            "expected only edits, a non-empty list of [old text, replacement text] pairs".into(),
+        );
+    };
+    edits
+        .iter()
+        .enumerate()
+        .map(|(index, edit)| {
+            if let Some([old, replacement]) = edit.as_array()
+                && let (Some(old), Some(replacement)) = (old.as_str(), replacement.as_str())
+                && !old.is_empty()
+            {
+                return Ok((old, replacement));
+            }
+            Err(format!(
+                "edit {}: expected [non-empty old text, replacement text]; nothing was saved",
+                index + 1
+            ))
+        })
+        .collect()
+}
+
 fn edit_verdicts(work: &Path, arguments: &Value) -> T<String> {
+    let edits = verdict_edits(arguments).map_err(Refusal::Denied)?;
     let path = work.join("verdicts.json");
     if is_symlink(&path) {
         return denied("verdicts cannot be a symlink");
@@ -1056,33 +1092,22 @@ fn edit_verdicts(work: &Path, arguments: &Value) -> T<String> {
     if !path.is_file() {
         return denied("no saved verdicts.json to edit; save it with write_verdicts first");
     }
-    let edits = match get(arguments, "edits").ok_or(Refusal::Failed)? {
-        Value::Array(edits) if !edits.is_empty() => edits,
-        _ => return denied("edits must be a non-empty list of {old, new}"),
-    };
     let raw = fs::read(&path).map_err(failed)?;
-    let mut text = pytext::universal_newlines(&String::from_utf8(raw).map_err(failed)?);
-    for (index, edit) in edits.iter().enumerate() {
+    let mut text = String::from_utf8(raw).map_err(failed)?;
+    for (index, &(old, replacement)) in edits.iter().enumerate() {
         let number = index + 1;
-        let pair = edit.as_object().and_then(|edit| {
-            let names: BTreeSet<&str> = edit.iter().map(|(name, _)| name.as_str()).collect();
-            let old = edit.get("old")?.as_str()?;
-            let new = edit.get("new")?.as_str()?;
-            (names == BTreeSet::from(["new", "old"]) && !old.is_empty()).then_some((old, new))
-        });
-        let Some((old, new)) = pair else {
+        let Some(start) = text.find(old) else {
             return denied(format!(
-                "edit {number}: needs exactly old, a non-empty string, and new, a string; nothing was saved"
+                "edit {number}: old text was not found in verdicts.json; nothing was saved"
             ));
         };
-        let found = text.matches(old).count();
-        if found != 1 {
+        let first_char = old.chars().next().unwrap();
+        if text[start + first_char.len_utf8()..].contains(old) {
             return denied(format!(
-                "edit {number}: old occurs {found} times in the saved verdicts.json and must occur exactly once; \
-                 nothing was saved"
+                "edit {number}: old text occurs more than once in verdicts.json; nothing was saved"
             ));
         }
-        text = text.replace(old, new);
+        text.replace_range(start..start + old.len(), replacement);
     }
     if !parses(&text) {
         return denied(
@@ -1361,16 +1386,10 @@ fn schema(kind: &str) -> Value {
 /// The `tools/list` result.
 pub fn catalog() -> Value {
     let edit = object(vec![
-        ("type", Value::Str("object".into())),
-        (
-            "properties",
-            object(vec![("old", schema("string")), ("new", schema("string"))]),
-        ),
-        (
-            "required",
-            Value::Array(vec![Value::Str("old".into()), Value::Str("new".into())]),
-        ),
-        ("additionalProperties", Value::Bool(false)),
+        ("type", Value::Str("array".into())),
+        ("items", schema("string")),
+        ("minItems", Value::Int("2".into())),
+        ("maxItems", Value::Int("2".into())),
     ]);
     let tools = TOOLS
         .iter()
@@ -1416,8 +1435,8 @@ pub fn catalog() -> Value {
                         &["text"],
                     ),
                     "edit_verdicts" => (
-                        "Change the saved verdicts.json in place: each edit replaces one exact, unique piece of \
-                         its text; all edits apply or none",
+                        "Replace exact, unique text in saved verdicts.json. Each edit is a pair of strings \
+                         [old text, replacement text]. All edits apply in order or none.",
                         vec![(
                             "edits",
                             object(vec![
@@ -1434,9 +1453,14 @@ pub fn catalog() -> Value {
                         &[],
                     ),
                 };
+            let description = if *name == "edit_verdicts" {
+                format!("{description} Example: {VERDICT_EDIT_EXAMPLE}")
+            } else {
+                description.to_string()
+            };
             object(vec![
                 ("name", Value::Str((*name).to_string())),
-                ("description", Value::Str(description.into())),
+                ("description", Value::Str(description)),
                 (
                     "inputSchema",
                     object(vec![

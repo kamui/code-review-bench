@@ -171,6 +171,39 @@ fn codex_evidence_without_transcripts_records_no_charge_rather_than_zero() {
 }
 
 #[test]
+fn astra_evidence_distinguishes_a_malformed_edit_from_a_later_well_formed_edit() {
+    let scratch = Scratch::new("client-test-").unwrap();
+    let path = scratch.0.join("home/.codex/sessions/rollout-root.jsonl");
+    rollout(&path, "mcp__grading__edit_verdicts", None, 100);
+    let malformed = std::fs::read_to_string(&path)
+        .unwrap()
+        .replace("gpt-6.1-sol", r#"gpt-6.3-astra","effort":"high"#);
+    let rate = parse(
+        br#"{"model":"gpt-6.3-astra","input":8,"output":40,"cache_read":0.4,"cache_write_5m":10}"#,
+    )
+    .unwrap();
+    std::fs::write(&path, &malformed).unwrap();
+    let evidence = codex_evidence(&scratch.0, &rate).unwrap();
+    assert!(get(&evidence, "malformed_verdict_edit").unwrap().truthy());
+    assert!(!get(&evidence, "audit_violations").unwrap().truthy());
+
+    let edit = malformed
+        .lines()
+        .find(|line| line.contains("mcp__grading__edit_verdicts"))
+        .unwrap()
+        .replace(
+            r#""arguments":"{}""#,
+            &format!(
+                r#""arguments":{}"#,
+                json(&text(grading_tools::VERDICT_EDIT_EXAMPLE))
+            ),
+        );
+    std::fs::write(&path, malformed + &edit + "\n").unwrap();
+    let evidence = codex_evidence(&scratch.0, &rate).unwrap();
+    assert!(!get(&evidence, "malformed_verdict_edit").unwrap().truthy());
+}
+
+#[test]
 fn a_damaged_transcript_is_an_error_not_an_empty_session() {
     let scratch = Scratch::new("client-test-").expect("scratch");
     let path = scratch.0.join("home/.codex/sessions/rollout-root.jsonl");

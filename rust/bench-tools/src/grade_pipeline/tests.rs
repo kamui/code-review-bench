@@ -319,6 +319,21 @@ fn astra_round_reports_chatgpt_usage_outside_the_adjudication_budget() -> R<()> 
         auth,
         executable: tool,
     };
+    let status = queue.join("queue/status.json");
+    let settled = read(&status)?;
+    save(
+        &status,
+        r#"{"state":"mapped","outstandingReservations":1,"knownSpentUpperUsd":2,"spentUpperUsd":null}"#,
+    )?;
+    assert_eq!(
+        pipeline.queue("initial", false),
+        Err("queue has unfinished reservations or batches".into()),
+    );
+    assert_eq!(
+        Usd::of(field(&pipeline.state, "gradingListPriceUsd")?)?,
+        Usd::default()
+    );
+    save(&status, &settled)?;
     pipeline.queue("initial", false)?;
     pipeline.queue("initial", false)?;
     assert_eq!(pipeline.remaining()?, Usd::ONE);

@@ -1079,6 +1079,71 @@ fn a_failed_or_interrupted_codex_session_removes_the_sign_in_and_proves_no_charg
 }
 
 #[test]
+#[ignore = "needs bubblewrap, git, ripgrep and Codex CLI 0.180.0"]
+fn astra_dispatch_distinguishes_progress_inactivity_overall_timeout_and_malformed_edits() {
+    for (mode, inactivity, overall, termination, malformed, succeeds) in [
+        ("astra-progress", "2", "10", None, false, true),
+        (
+            "astra-inactive",
+            "1",
+            "10",
+            Some("inactivity-timeout"),
+            false,
+            false,
+        ),
+        (
+            "astra-overall",
+            "10",
+            "1",
+            Some("overall-timeout"),
+            false,
+            false,
+        ),
+        ("astra-malformed", "10", "10", None, true, false),
+    ] {
+        let (bench, version) = codex_bench(mode, mode);
+        assert_eq!(version, "0.180.0");
+        let limits = [
+            "--allow-unbounded",
+            "--timeout",
+            overall,
+            "--inactivity-timeout",
+            inactivity,
+        ];
+        let mut argv = bench.codex_argv(&limits, &version);
+        let model = argv.iter().position(|arg| *arg == CODEX_MODEL).unwrap();
+        argv[model] = "gpt-6.3-astra";
+        let done = bench.command(&argv, &[]);
+        assert_eq!(done.status.success(), succeeds, "{}", output_text(&done));
+        let record = bench.record();
+        assert_eq!(
+            record
+                .as_object()
+                .unwrap()
+                .get("termination")
+                .and_then(Value::as_str),
+            termination,
+        );
+        assert_eq!(get(&record, "malformed_verdict_edit").truthy(), malformed);
+        let usage = get(&record, "usage");
+        assert_eq!(
+            matches!(get(usage, "high"), Value::Null),
+            termination.is_some()
+        );
+        assert_eq!(
+            matches!(get(usage, "priced_total_usd"), Value::Null),
+            termination.is_some()
+        );
+        assert!(!matches!(get(usage, "low"), Value::Null));
+        assert_eq!(
+            bench.charges().len(),
+            if termination.is_some() { 1 } else { 2 }
+        );
+        assert!(!bench.work.join("home/.codex/auth.json").exists());
+    }
+}
+
+#[test]
 #[ignore = "needs bubblewrap, git and ripgrep"]
 fn an_interrupted_claude_session_is_stopped_and_its_sign_in_removed() {
     let mut bench = bench("claude-interrupt");

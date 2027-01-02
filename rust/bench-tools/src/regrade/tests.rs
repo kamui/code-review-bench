@@ -52,6 +52,7 @@ struct Script {
     rewrite_after: Option<(&'static str, PathBuf, &'static str)>,
     /// Targets whose next sessions exit 1 with this output and no verdicts, and how many of them do.
     session_errors: HashMap<String, (usize, &'static str)>,
+    astra_failures: HashMap<String, (usize, &'static str)>,
     /// After this many sleeps, the stored Claude sign-in expires at this moment instead.
     renewed_after: Option<(usize, f64)>,
     /// A preparation that fails while the coordinator waits for sign-in.
@@ -85,6 +86,7 @@ impl Default for Script {
             prepared_manifest: None,
             rewrite_after: None,
             session_errors: HashMap::new(),
+            astra_failures: HashMap::new(),
             renewed_after: None,
             panic_during_wait: None,
             panic_during_read: None,
@@ -278,6 +280,17 @@ impl Fake {
         *self.clock.lock().unwrap() += script.tick;
         let mut code = script.failing.get(&target).copied().unwrap_or(0);
         let mut verdicts = true;
+        let astra_failure = script
+            .astra_failures
+            .get_mut(&target)
+            .and_then(|(left, reason)| {
+                if *left == 0 {
+                    return None;
+                }
+                *left -= 1;
+                code = 1;
+                Some(*reason)
+            });
         if let Some((left, output)) = script.session_errors.get_mut(&target)
             && *left > 0
         {
@@ -292,12 +305,24 @@ impl Fake {
             } else {
                 format!("session-{tag}")
             };
+            let (termination, malformed, exit_code, cost) = match astra_failure {
+                Some(astra::INACTIVITY) => {
+                    (r#""inactivity-timeout""#, false, "null".into(), "null")
+                }
+                Some(astra::MALFORMED_EDIT) => ("null", true, "0".into(), script.cost),
+                _ => ("null", false, code.to_string(), script.cost),
+            };
+            let model = if self::argument(args, "--model") == client::ASTRA_63 {
+                client::ASTRA_63
+            } else {
+                "m"
+            };
             write(
                 &work.join("dispatch.json"),
                 &format!(
-                    r#"{{"exit_code": {code}, "verdicts_present": {verdicts}, "audit_violations": [],
-                        "usage": {{"high": {}}}, "session_id": "{session}", "models_observed": ["m"]}}"#,
-                    script.cost
+                    r#"{{"exit_code": {exit_code}, "verdicts_present": {verdicts}, "audit_violations": [],
+                        "termination": {termination}, "malformed_verdict_edit": {malformed},
+                        "usage": {{"high": {cost}}}, "session_id": "{session}", "models_observed": ["{model}"]}}"#
                 ),
             );
             write(
@@ -1710,6 +1735,19 @@ fn astra_calibration_rejects_unsafe_settings_before_pinning_the_client() {
             1,
             None,
         ),
+        (
+            format!(r#"{ASTRA_CALIBRATION}, "astraRecoveryRetriesPerBatch": 2"#),
+            1,
+            None,
+        ),
+        (
+            ASTRA_CALIBRATION.replace(
+                r#""cliVersion": "0.180.0""#,
+                r#""cliVersion": "0.180.0", "inactivityTimeoutSeconds": 0"#,
+            ),
+            1,
+            None,
+        ),
     ] {
         let bench = Bench::new(&["t1"], &grants);
         bench.script().version = "0.180.0";
@@ -1757,6 +1795,125 @@ fn astra_calibration_never_retries_a_transient_failure_even_on_resume() {
     assert_eq!(bench.run(), Ok(1));
     assert_eq!(bench.dispatched(), ["t1"]);
     assert!(!bench.attempt("t1", 2).exists());
+}
+
+fn astra_recovery_queue(retries: usize) -> Bench {
+    let auth = format!(r#"{ASTRA_CALIBRATION}, "astraRecoveryRetriesPerBatch": {retries}"#)
+        .replace(
+            r#""cliVersion": "0.180.0""#,
+            r#""cliVersion": "0.180.0", "inactivityTimeoutSeconds": 33"#,
+        );
+    let bench = Bench::new(&["t1"], &auth);
+    bench.script().version = client::ASTRA_63_CLI;
+    bench
+}
+
+#[test]
+fn astra_recovery_is_opt_in_and_never_maps_the_failed_attempt() {
+    let bench = Bench::new(&["t1"], ASTRA_CALIBRATION);
+    bench.script().version = client::ASTRA_63_CLI;
+    bench
+        .script()
+        .astra_failures
+        .insert("t1".into(), (1, astra::INACTIVITY));
+    assert_eq!(bench.run(), Ok(1));
+    assert_eq!(
+        argument(&bench.fake.calls("dispatch")[0], "--inactivity-timeout"),
+        "600"
+    );
+    assert_eq!(bench.fake.calls("map"), Vec::<Vec<String>>::new());
+    assert!(!bench.attempt("t1", 2).exists());
+    std::fs::create_dir_all(bench.attempt("t1", 2)).unwrap();
+    assert_eq!(bench.run(), Ok(2));
+    assert_eq!(bench.dispatched(), ["t1"]);
+}
+
+#[test]
+fn astra_recovery_uses_a_fresh_session_and_keeps_both_attempts_in_accounting() {
+    for failure in [astra::INACTIVITY, astra::MALFORMED_EDIT] {
+        let bench = astra_recovery_queue(1);
+        bench
+            .script()
+            .astra_failures
+            .insert("t1".into(), (1, failure));
+        assert_eq!(bench.run(), Ok(0));
+        let dispatches = bench.fake.calls("dispatch");
+        assert_eq!(dispatches.len(), 2);
+        assert_eq!(argument(&dispatches[0], "--inactivity-timeout"), "33");
+        assert_ne!(
+            argument(&dispatches[0], "--work"),
+            argument(&dispatches[1], "--work")
+        );
+        assert_eq!(bench.fake.calls("map").len(), 1);
+        let record =
+            |number| read_json(&bench.attempt("t1", number).join("work/dispatch.json")).unwrap();
+        assert_ne!(
+            text(&record(1), "session_id"),
+            text(&record(2), "session_id")
+        );
+        let disposition = read_json(&bench.attempt("t1", 1).join("disposition.json")).unwrap();
+        assert_eq!(text(&disposition, "kind"), Ok(failure));
+        for number in [1, 2] {
+            assert!(
+                bench
+                    .root
+                    .join(format!(
+                        "queue/archives/r1/t1/attempt-{number}/evidence.tar.gz"
+                    ))
+                    .is_file()
+            );
+        }
+        let status = bench.status();
+        if failure == astra::INACTIVITY {
+            assert!(matches!(
+                field(&status, "spentUpperUsd").unwrap(),
+                Value::Null
+            ));
+            assert_eq!(count(&status, "outstandingReservations"), Ok(1));
+            assert_eq!(count(&status, "unknownReservations"), Ok(1));
+            assert_eq!(
+                Usd::of(field(&status, "knownSpentUpperUsd").unwrap()).unwrap(),
+                Usd::ONE
+            );
+        } else {
+            assert_eq!(count(&status, "outstandingReservations"), Ok(0));
+            assert_eq!(
+                Usd::of(field(&status, "spentUpperUsd").unwrap()).unwrap(),
+                Usd::ONE.times(2)
+            );
+        }
+        assert_eq!(bench.run(), Ok(0));
+        assert_eq!(bench.fake.calls("dispatch").len(), 2);
+    }
+}
+
+#[test]
+fn astra_recovery_rechecks_quota_and_cannot_be_reset_by_restart() {
+    let bench = astra_recovery_queue(1);
+    bench
+        .script()
+        .astra_failures
+        .insert("t1".into(), (2, astra::INACTIVITY));
+    bench.script().raise_after = Some(("t1".into(), 95.0));
+    assert_eq!(bench.run(), Ok(4));
+    assert_eq!(reason(&bench), "ChatGPT usage reached the quota stop");
+    assert!(bench.attempt("t1", 1).join("disposition.json").exists());
+    assert!(!bench.attempt("t1", 2).join("reservation.json").exists());
+    bench.script().raise_after = None;
+    bench.script().usage = Ok(10.0);
+    bench.script().codex_expires = Some(bench.fake.now());
+    assert_eq!(bench.run(), Ok(4));
+    assert!(reason(&bench).contains("stored ChatGPT sign-in"));
+    assert_eq!(bench.dispatched(), ["t1"]);
+    bench.script().codex_expires = Some(1e9);
+    assert_eq!(bench.run(), Ok(1));
+    assert_eq!(bench.run(), Ok(1));
+    assert!(!bench.attempt("t1", 3).exists());
+    std::fs::create_dir_all(bench.attempt("t1", 3)).unwrap();
+    assert_eq!(bench.run(), Ok(2));
+    assert_eq!(bench.dispatched(), ["t1", "t1"]);
+    assert_eq!(bench.fake.calls("map"), Vec::<Vec<String>>::new());
+    assert_eq!(count(&bench.status(), "unknownReservations"), Ok(2));
 }
 
 #[test]
