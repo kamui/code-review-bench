@@ -192,7 +192,7 @@ Each mapped or blocked-check batch records its session and context ids in `statu
 
 ### Pause a queue
 
-Use the directory passed to `regrade run --directory`. For `grade-pipeline`, use the active queue directory under the round. The table below lists the paths and the commands that continue them.
+Use the directory passed to `regrade run --directory`. For `grade-pipeline`, use the active queue directory under `<pipeline-dir>`, the `.local/...` work directory passed to `grade-pipeline run --dir`.
 
 ```sh
 bench/tools/bench-tools regrade pause --directory <queue-directory>
@@ -203,12 +203,12 @@ The controller's pinned runtime must support `regrade pause`. The command acknow
 
 After the controller exits and continuation is authorized, run `bench/tools/bench-tools regrade unpause --directory <queue-directory>`. That command only clears the hold. For a standalone queue, rerun the original `regrade run` or queue-driver command with the same authorization and directory. For a pipeline queue, continue the operation that opened it.
 
-| Pipeline operation | Queue directory under `<round>` | Command after unpause |
+| Pipeline operation | Queue directory under `<pipeline-dir>` | Command after unpause |
 | --- | --- | --- |
-| Initial grading or regrade after invalidation | `initial/queue`, `invalidated/queue` or `invalidated-<wave>/queue` | `grade-pipeline resume --dir <round>` |
+| Initial grading or regrade after invalidation | `initial/queue`, `invalidated/queue` or `invalidated-<wave>/queue` | `grade-pipeline resume --dir <pipeline-dir>` |
 | Veto | `veto-<ruling>/queue` | Repeat `grade-pipeline --veto` with the original arguments |
 | Ratification | `file-<ruling>/queue` or `ratified/queue` | Repeat `grade-pipeline ratify` with the original arguments |
-| Filing late answers after ratification | `file-<ruling>/queue` or `ratified/queue` | `grade-pipeline resume --dir <round>` |
+| Filing late answers after ratification | `file-<ruling>/queue` | `grade-pipeline resume --dir <pipeline-dir>` |
 
 The usual restart checks apply. Mapped batches are skipped, prepared work is reused, and failed attempts and their charges or reservations stay in the queue.
 
