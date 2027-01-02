@@ -181,7 +181,9 @@ pub(crate) fn inspect_optional<T>(
             .open(path)
             .map_err(io::Error::other)?;
         // An error setting up the watch (for example, a missing /proc) is never a missing record.
-        let watch = movement::Watch::new(&file).map_err(io::Error::other)?;
+        let watch = movement::Watch::new(&file).map_err(|error| {
+            io::Error::other(format!("cannot watch {}: {error}", path.display()))
+        })?;
         held.push((path.to_owned(), file, watch, link));
         Ok(())
     };
@@ -214,6 +216,9 @@ pub(crate) enum Steps {
     /// Those the system takes: to a part that exists, and a `..`, a `.` or the end of `name/` only from a directory. The
     /// first other step ends the walk, so that nothing is looked up below a part that was not found.
     AsTheSystem,
+    /// AsTheSystem, but a final file link may switch between ordinary siblings. The caller
+    /// reads the resolved file without following any further links.
+    Attempt,
 }
 
 /// `resolve`, with the first part that kept the path from being resolved.
@@ -259,7 +264,7 @@ fn walk_observed(
             Part::Name(name) => name,
         };
         let stays = name.is_empty() || name == b".";
-        if steps == Steps::AsTheSystem
+        if matches!(steps, Steps::AsTheSystem | Steps::Attempt)
             && (stays || name == b"..")
             && let Err(error) = std::fs::metadata(os(&current).join("."))
         {
@@ -290,6 +295,16 @@ fn walk_observed(
         let target = past_replaced_links(|| {
             let link = os(&next);
             let found = std::fs::symlink_metadata(link)?;
+            if steps == Steps::Attempt && rest.is_empty() && found.is_symlink() {
+                // A single file name stays in the directory already under watch. For any
+                // other target, read the link again under watch before taking another step.
+                let target = read_link(link)?;
+                if target.file_name() == Some(target.as_os_str())
+                    && link.with_file_name(&target).symlink_metadata()?.is_file()
+                {
+                    return Ok(Some(target));
+                }
+            }
             if found.is_dir() || found.is_symlink() {
                 observe(link, found.is_symlink())?;
             }
@@ -299,7 +314,7 @@ fn walk_observed(
             Ok(target) => target,
             Err(error) => {
                 let path = next.clone();
-                if steps == Steps::AsTheSystem
+                if matches!(steps, Steps::AsTheSystem | Steps::Attempt)
                     || (steps == Steps::AllowMissing && error.kind() != io::ErrorKind::NotFound)
                 {
                     return (next, Some(Unresolved { path, error }));

@@ -501,19 +501,24 @@ impl Root {
     pub fn pin_file(&self, path: &PyPath) -> R<Value> {
         files::attempted(|| {
             let path = packet_selection::resolve(path)?;
-            let relative = pyfs::relative_to(path.as_bytes(), self.path.as_bytes())
-                .map_err(|message| Failure::Crash(format!("ValueError: {message}")))?;
-            let relative = text_of(&relative)?;
-            let pin = |contents: Rc<files::Contents>| {
-                obj(vec![
-                    ("path", Value::Str(relative)),
-                    ("sha256", s(contents.sha256())),
-                ])
-            };
-            let refused = |raised| unhashed(&path, raised);
-            let read = self.files.read_in_place(&path).map_err(refused)?;
-            Ok(read.map(pin).map_err(refused))
+            self.pin_resolved(&path)
         })
+    }
+
+    /// Pin the name we checked. Resolving it again could take a newly introduced link.
+    fn pin_resolved(&self, path: &PyPath) -> R<R<Value>> {
+        let relative = pyfs::relative_to(path.as_bytes(), self.path.as_bytes())
+            .map_err(|message| Failure::Crash(format!("ValueError: {message}")))?;
+        let relative = text_of(&relative)?;
+        let pin = |contents: Rc<files::Contents>| {
+            obj(vec![
+                ("path", Value::Str(relative)),
+                ("sha256", s(contents.sha256())),
+            ])
+        };
+        let refused = |raised| unhashed(path, raised);
+        let read = self.files.read_in_place(path).map_err(refused)?;
+        Ok(read.map(pin).map_err(refused))
     }
 
     /// `resolve_pin(pin, root)`: the pinned file, refused when its bytes changed.
@@ -973,14 +978,13 @@ fn checked_usage(root: &Root, usage: &PyPath) -> R<Option<Value>> {
     pin.flatten().transpose()
 }
 
-/// An attempt directory can become inactive after discovery, even if it still has an
-/// attempt.json. Check the directory again around each read. The record reader handles
-/// replacement of the final file link itself.
-fn in_attempt<T>(path: &PyPath, read: impl Fn() -> R<T>) -> R<T> {
-    inspect(&parent_of(path), path, pyfs::Steps::AsTheSystem, |_| {
-        Ok(read())
+/// A directory link can occur in the target of attempt.json itself. Keep it under
+/// watch until the read or pin finishes, and keep the listed name for identity.
+fn in_attempt<T>(path: &PyPath, read: impl Fn(&PyPath) -> R<T>) -> R<T> {
+    inspect(path, path, pyfs::Steps::Attempt, |resolved| {
+        Ok(read(&PyPath::new(resolved.as_os_str().as_encoded_bytes())))
     })?
-    .ok_or_else(|| cannot_read(path.as_bytes(), "listed attempt directory is missing"))?
+    .ok_or_else(|| cannot_read(path.as_bytes(), "listed attempt is missing"))?
 }
 
 /// `attempt_facts(path, record, root)`: an attempt's pins, admission and completion. A voided attempt is excluded
@@ -1038,7 +1042,10 @@ fn attempt_facts(
     let identifier = concat_text(&prefix, item(record, "attempt_id")?)?;
     let mut facts = Object::default();
     facts.insert("id".into(), Value::Str(identifier));
-    facts.insert("record".into(), in_attempt(path, || root.pin_file(path))?);
+    facts.insert(
+        "record".into(),
+        in_attempt(path, |resolved| root.pin_resolved(resolved)?)?,
+    );
     facts.insert("review".into(), review);
     facts.insert("usage".into(), usage.unwrap_or(Value::Null));
     facts.insert(
@@ -1254,7 +1261,14 @@ pub fn inventory_from(root: &Root, registry_name: &[u8]) -> R<Value> {
             )?;
             let mut records = Vec::new();
             for path in attempt_paths(&run_dir)? {
-                let record = in_attempt(&path, || root.json(&path))?;
+                let contents = in_attempt(&path, |resolved| {
+                    root.files
+                        .read_resolved(resolved)
+                        .map_err(|raised| unreadable(&path, raised))
+                })?;
+                let record = contents
+                    .document()
+                    .map_err(|raised| unreadable(&path, raised))?;
                 let problems = root.problems("attempt", &record)?;
                 require(problems.is_empty(), about(&path, &problems.join("; ")))?;
                 let directory = name_of(parent_of(&path).as_bytes()).to_vec();
@@ -4746,6 +4760,31 @@ mod tests {
     }
 
     #[test]
+    fn inventory_retries_a_directory_link_inside_the_attempt_file_target() {
+        let root = repository(
+            "attempt-target",
+            &[("a/saved/record", "true"), ("b/saved/record", "true")],
+        );
+        let directory = root.path.to_path_buf();
+        let path = root.path.join(b"attempt.json");
+        let link = directory.join("current");
+        replace_link(&path.to_path_buf(), "current/saved/record");
+        replace_link(&link, "a");
+        let result = in_attempt(&path, |resolved| {
+            if resolved == &root.path.join(b"a/saved/record") {
+                replace_link(&link, "b");
+                std::fs::write(resolved.to_path_buf(), "false").unwrap();
+            }
+            let contents = root.files.read_resolved(resolved)?;
+            Ok((contents.document()?, root.pin_resolved(resolved)??))
+        });
+        let (read, pinned) = result.unwrap();
+        assert!(eq(&read, &Value::Bool(true)));
+        assert!(eq(&pinned, &pin("b/saved/record", "true")));
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
     fn inventory_retries_an_attempt_directory_exchanged_for_a_link() {
         let root = repository(
             "directory-to-link",
@@ -4754,14 +4793,14 @@ mod tests {
         let directory = root.path.to_path_buf();
         let path = root.path.join(b"a/attempt.json");
         let checks = std::cell::Cell::new(0);
-        let result = in_attempt(&path, || {
+        let result = in_attempt(&path, |resolved| {
             if checks.replace(checks.get() + 1) == 0 {
                 // Simulate a lookup that had already opened the old directory.
                 std::fs::rename(directory.join("a"), directory.join("old")).unwrap();
                 replace_link(&directory.join("a"), "b");
                 return Ok("inactive".to_owned());
             }
-            Ok(std::fs::read_to_string(path.to_path_buf()).unwrap())
+            Ok(std::fs::read_to_string(resolved.to_path_buf()).unwrap())
         });
         assert_eq!(result.as_deref(), Ok("live"));
         assert_eq!(checks.get(), 2);
@@ -4832,6 +4871,29 @@ mod tests {
         assert_eq!(found, Ok(Some(true)));
         assert_eq!(checks.get(), 2);
         std::fs::remove_dir_all(root.path.to_path_buf()).unwrap();
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn inventory_names_the_ancestor_it_cannot_watch() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = repository(
+            "search-only",
+            &[("private/run/attempts/a/attempt.json", "{}")],
+        );
+        let ancestor = root.path.join(b"private").to_path_buf();
+        let run = root.path.join(b"private/run");
+        std::fs::set_permissions(&ancestor, std::fs::Permissions::from_mode(0o111)).unwrap();
+        let denied = std::fs::read_dir(&ancestor).is_err();
+        assert!(std::fs::read_dir(ancestor.join("run/attempts")).is_ok());
+        let result = attempt_paths(&run);
+        std::fs::set_permissions(&ancestor, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::remove_dir_all(root.path.to_path_buf()).unwrap();
+        if denied {
+            let expected = format!("cannot watch {}:", ancestor.display());
+            assert!(matches!(result, Err(Failure::Input(message)) if message.contains(&expected)));
+        }
     }
 
     #[test]
