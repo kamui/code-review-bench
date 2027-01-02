@@ -1536,7 +1536,8 @@ fn allowed_call(payload: &Value) -> bool {
     get_str(payload, "type") == Some("function_call") && ((tool && grading) || helper)
 }
 
-/// The Codex session's root id, models, subagents, tool audit and priced usage from its saved rollouts.
+/// The Codex session's root id, models, subagents, tool audit and priced usage from its saved rollouts. The price
+/// covers only the requests logged so far, so a caller that settles a cost must check the log's coverage itself.
 pub fn codex_evidence(work: &Path, rate: &Value) -> S<Value> {
     codex_evidence_from(work, rate, false, false)
 }

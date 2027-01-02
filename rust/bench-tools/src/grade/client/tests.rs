@@ -258,6 +258,35 @@ fn astra_interrupted_rollout_keeps_complete_usage_and_leaves_the_original_intact
 }
 
 #[test]
+fn astra_settles_usage_only_after_the_rollout_records_completion() {
+    let scratch = Scratch::new("client-test-").unwrap();
+    let path = scratch.0.join("home/.codex/sessions/rollout-root.jsonl");
+    let rate = parse(
+        br#"{"model":"gpt-6.3-astra","input":8,"output":40,"cache_read":0.4,"cache_write_5m":10}"#,
+    )
+    .unwrap();
+    rollout(&path, "mcp__grading__inspect", None, 100);
+    let answered = std::fs::read_to_string(&path)
+        .unwrap()
+        .replace("gpt-6.1-sol", r#"gpt-6.3-astra","effort":"high"#)
+        + r#"{"type":"response_item","payload":{"type":"function_call_output","output":"read"}}
+"#;
+    std::fs::write(&path, &answered).unwrap();
+    let truncated = astra_dispatch_evidence(&scratch.0, &rate, false).unwrap();
+    let low = number(&usage_field(&truncated, "low"));
+    assert!(low > 0.0);
+    for field in ["high", "priced_total_usd"] {
+        assert!(matches!(usage_field(&truncated, field), Value::Null));
+    }
+    let complete = answered
+        + r#"{"type":"event_msg","payload":{"type":"task_complete"}}
+"#;
+    std::fs::write(&path, complete).unwrap();
+    let settled = astra_dispatch_evidence(&scratch.0, &rate, false).unwrap();
+    assert_eq!(number(&usage_field(&settled, "high")), low);
+}
+
+#[test]
 fn a_damaged_transcript_is_an_error_not_an_empty_session() {
     let scratch = Scratch::new("client-test-").expect("scratch");
     let path = scratch.0.join("home/.codex/sessions/rollout-root.jsonl");

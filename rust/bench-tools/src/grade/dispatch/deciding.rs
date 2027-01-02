@@ -1123,19 +1123,22 @@ struct Turns {
 }
 
 /// How far a Codex log's usage records cover what the model wrote. The client writes a request's record after its
-/// output and before it answers the tool calls in it.
+/// output and before it answers the tool calls in it, then a `token_count` event, also for a request whose stream
+/// dropped.
 #[derive(Default)]
 struct Coverage {
     /// Model output that no later record of another response prices.
     open: bool,
-    /// A tool answered such output, so one request ended unpriced whatever comes later.
+    /// Such output's request ended, so it stays unpriced whatever comes later.
     gap: bool,
+    /// The last event is the session's completion.
+    complete: bool,
 }
 
 pub(in crate::grade) fn fully_metered(raw: &str) -> S<bool> {
     let mut coverage = Coverage::default();
     coverage.add(raw)?;
-    Ok(!coverage.open && !coverage.gap)
+    Ok(coverage.complete && !coverage.open && !coverage.gap)
 }
 
 impl Coverage {
@@ -1172,6 +1175,10 @@ impl Coverage {
                     self.open |= item == "reasoning"
                         || item.ends_with("_call")
                         || (item == "message" && said("role") == Some("assistant"));
+                }
+                Some("event_msg") => {
+                    self.gap |= self.open && said("type") == Some("token_count");
+                    self.complete = said("type") == Some("task_complete");
                 }
                 _ => {}
             }
@@ -1990,6 +1997,8 @@ mod tests {
         r#"{"type":"response_item","payload":{"type":"message","role":"assistant"}}"#;
     const FIRST: &str = r#"{"type":"token_usage_record","payload":{"response_id":"r1"}}"#;
     const SECOND: &str = r#"{"type":"token_usage_record","payload":{"response_id":"r2"}}"#;
+    const ENDED: &str = r#"{"type":"event_msg","payload":{"type":"token_count"}}"#;
+    const COMPLETE: &str = r#"{"type":"event_msg","payload":{"type":"task_complete"}}"#;
 
     fn covered(rows: &[&str]) -> bool {
         let mut found = Coverage::default();
@@ -2006,6 +2015,19 @@ mod tests {
         assert!(!covered(&[CALL, FIRST, RESULT, REPLY]));
         assert!(!covered(&[CALL, RESULT, REPLY, SECOND]));
         assert!(!covered(&[CALL, FIRST, RESULT, REPLY, FIRST]));
+        assert!(covered(&[CALL, FIRST, RESULT, ENDED, REPLY, SECOND, ENDED]));
+        assert!(!covered(&[REPLY, ENDED, REPLY, SECOND, ENDED]));
+    }
+
+    #[test]
+    fn only_a_completed_session_with_every_request_priced_is_fully_metered() {
+        let metered = |rows: &[&str]| fully_metered(&rows.join("\n")).unwrap();
+        assert!(metered(&[
+            CALL, FIRST, RESULT, ENDED, REPLY, SECOND, ENDED, COMPLETE
+        ]));
+        assert!(!metered(&[CALL, FIRST, RESULT, ENDED]));
+        assert!(!metered(&[CALL, FIRST, RESULT, COMPLETE, ENDED]));
+        assert!(!metered(&[REPLY, ENDED, REPLY, SECOND, ENDED, COMPLETE]));
     }
 
     #[test]

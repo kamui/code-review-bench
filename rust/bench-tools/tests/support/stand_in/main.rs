@@ -358,7 +358,8 @@ fn codex(directory: &Path, argv: &[String]) -> i32 {
     ];
     let sessions = home.join("sessions");
     fs::create_dir_all(&sessions).unwrap();
-    write(&sessions.join("rollout-root.jsonl"), &json_lines(&rows));
+    let rollout = sessions.join("rollout-root.jsonl");
+    write(&rollout, &json_lines(&rows));
     match behavior {
         "astra-interrupt" => hang(&directory.join("codex.pids"), &cwd),
         "astra-inactive" | "astra-overall" => {
@@ -376,6 +377,8 @@ fn codex(directory: &Path, argv: &[String]) -> i32 {
         }
         _ => {}
     }
+    let completion = row("event_msg", object(vec![("type", text("task_complete"))]));
+    write(&rollout, &(json_lines(&rows) + &json_lines(&[completion])));
     0
 }
 
