@@ -319,6 +319,19 @@ fn astra_round_reports_chatgpt_usage_outside_the_adjudication_budget() -> R<()> 
         auth,
         executable: tool,
     };
+    let queue_dir = queue.join("queue");
+    save(&queue_dir.join("dispatch.lock"), "")?;
+    crate::regrade::pause(&queue_dir)?;
+    let calls = read(Path::new("calls"))?;
+    assert!(
+        pipeline
+            .queue("initial", false)
+            .unwrap_err()
+            .contains("is paused")
+    );
+    assert_eq!(read(Path::new("calls"))?, calls);
+    assert!(optional(&pipeline.state, "initial").is_none());
+    crate::regrade::unpause(&queue_dir)?;
     pipeline.queue("initial", false)?;
     pipeline.queue("initial", false)?;
     assert_eq!(pipeline.remaining()?, Usd::ONE);

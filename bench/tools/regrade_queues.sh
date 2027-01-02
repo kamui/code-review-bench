@@ -13,6 +13,7 @@
 # Run again with more WORKERS to raise concurrency on the batches left.
 # A rerun resumes every queue from its directory.
 # Exit 4 means the queue stopped launching at the plan's quota. A rerun resumes it once the meters allow.
+# Exit 6 means a queue was paused. Clear its pause explicitly before rerunning the driver.
 #
 # `status` calls no model. It prints each queue's mapped and planned batches, state, list-price spend, sessions
 # in flight, pinned client and the wall time of its runs, then the free space of the queue's filesystem.
@@ -46,6 +47,11 @@ run)
     echo "exit=$code" >> "$log"
     echo "$(date -u +%FT%TZ) end $queue exit=$code" >> "$logs/driver.log"
     [ $code -eq 4 ] && echo "$(date -u +%FT%TZ) $queue stopped at the plan's quota; run again to resume" >> "$logs/driver.log"
+    if [ -f "$queue/pause-requested" ]; then
+      echo "$(date -u +%FT%TZ) $queue paused; clear the pause before rerunning" >> "$logs/driver.log"
+      [ "$code" -eq 0 ] && code=6
+      exit "$code"
+    fi
     case "$code" in
       0) ;;
       5)

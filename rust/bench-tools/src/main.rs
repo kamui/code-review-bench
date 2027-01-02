@@ -2200,6 +2200,16 @@ enum RegradeCommand {
         )]
         queues: Vec<OsString>,
     },
+    /// Stop admitting new sessions and let reserved sessions finish and save.
+    Pause {
+        #[arg(long)]
+        directory: PathBuf,
+    },
+    /// Clear a drained queue's pause without starting any sessions.
+    Unpause {
+        #[arg(long)]
+        directory: PathBuf,
+    },
     /// Archive an attempt's evidence under ARCHIVE_DIR/<run>/<target>/<attempt>, beside its receipt.
     #[command(infer_long_args = true)]
     ArchiveAttempt {
@@ -2210,8 +2220,7 @@ enum RegradeCommand {
         #[arg(long, default_value = ".", allow_negative_numbers = true)]
         root: OsString,
     },
-    /// Grade the queue an authorization pins, in the bench-tools it pins; exit 3 at the budget and 4 at the
-    /// plan's quota, both resumable.
+    /// Grade the queue an authorization pins. Exit 3 at the budget, 4 at quota or 6 at an operator pause.
     #[command(infer_long_args = true)]
     Run {
         #[arg(long, allow_negative_numbers = true)]
@@ -6540,6 +6549,18 @@ fn main() -> ExitCode {
                 .and_then(|own| grade::client::pi::probe(&own, &model)),
         ),
         Cli::Regrade(RegradeCommand::Status { queues }) => regrade_status(&queues),
+        Cli::Regrade(RegradeCommand::Pause { directory }) => regrade::pause(&directory)
+            .map(|()| ExitCode::SUCCESS)
+            .map_err(|error| {
+                eprintln!("bench-tools regrade pause: {error}");
+                ExitCode::from(2)
+            }),
+        Cli::Regrade(RegradeCommand::Unpause { directory }) => regrade::unpause(&directory)
+            .map(|()| ExitCode::SUCCESS)
+            .map_err(|error| {
+                eprintln!("bench-tools regrade unpause: {error}");
+                ExitCode::from(2)
+            }),
         Cli::Regrade(RegradeCommand::ArchiveAttempt {
             attempt,
             archive_dir,

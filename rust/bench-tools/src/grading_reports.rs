@@ -198,8 +198,13 @@ pub fn status(queues: &[Vec<u8>], out: &mut dyn Write) -> Result<()> {
     for argument in queues {
         let queue = PyPath::new(argument);
         let mut line = queue.as_bytes().to_vec();
+        let pause = if exists(&queue.join(crate::regrade::PAUSE_REQUEST.as_bytes())) {
+            " | pause requested"
+        } else {
+            ""
+        };
         if !exists(&queue.join(b"status.json")) {
-            line.extend_from_slice(b": not started\n");
+            line.extend_from_slice(format!(": not started{pause}\n").as_bytes());
             emit(out, &line)?;
             continue;
         }
@@ -260,7 +265,7 @@ pub fn status(queues: &[Vec<u8>], out: &mut dyn Write) -> Result<()> {
         }
         line.extend_from_slice(
             format!(
-                ": mapped {mapped} of {planned} | {state}{reason}{also} | spent {spent} of ${budget} at list price | in flight {outstanding} | client {client} | {count} run(s), {hours} h, workers {}\n",
+                ": mapped {mapped} of {planned} | {state}{reason}{also}{pause} | spent {spent} of ${budget} at list price | in flight {outstanding} | client {client} | {count} run(s), {hours} h, workers {}\n",
                 workers.join("/")
             )
             .as_bytes(),

@@ -106,6 +106,7 @@ struct Fake {
     prepare_together: usize,
     archive_overlap: Option<(Mutex<[bool; 2]>, Condvar)>,
     dispatch_before_mapping: Option<PathBuf>,
+    dispatch_release: Option<(Mutex<bool>, Condvar)>,
     /// Panic in t2's step, optionally while t1's dispatch is running.
     panic_step: Option<(&'static str, bool)>,
     panic_injected: AtomicBool,
@@ -249,6 +250,14 @@ impl Fake {
             attempt.file_name().unwrap().to_str().unwrap()
         );
         self.panic_if_requested("dispatch", OsStr::new(&target));
+        if let Some((released, changed)) = &self.dispatch_release {
+            let (_released, waited) = changed
+                .wait_timeout_while(released.lock().unwrap(), Duration::from_secs(10), |ready| {
+                    !*ready
+                })
+                .unwrap();
+            assert!(!waited.timed_out(), "fake dispatch was never released");
+        }
         if self.panic_step.is_some() && target == "t1" {
             let start = Instant::now();
             let status = self.root.join("queue/q/status.json");
@@ -662,6 +671,7 @@ impl Bench {
                 prepare_together: 1,
                 archive_overlap: None,
                 dispatch_before_mapping: None,
+                dispatch_release: None,
                 panic_step: None,
                 panic_injected: AtomicBool::new(false),
                 step_started: Condvar::new(),
@@ -1496,6 +1506,100 @@ fn workers_dispatch_together_and_each_batch_once() {
     dispatched.sort();
     assert_eq!(dispatched, ["t1", "t2", "t3", "t4"]);
     assert_eq!(state(&bench), "mapped");
+}
+
+#[test]
+fn a_pause_drains_multiple_workers_and_persists_across_restart() {
+    for transient in [true, false] {
+        let mut bench = Bench::new(&["t1", "t2", "t3", "t4", "t5"], CLAUDE);
+        bench.fake.dispatch_release = Some(Default::default());
+        if transient {
+            bench
+                .script()
+                .session_errors
+                .insert("t2".into(), (1, OVERLOADED));
+        } else {
+            bench.script().failing.insert("t2".into(), 7);
+        }
+        std::thread::scope(|scope| {
+            let controller = scope.spawn(|| {
+                let run = bench.configuration(None, 2, None).unwrap();
+                let _held = lock_controller(&run.directory).unwrap();
+                execute(&bench.fake, &run)
+            });
+            let started = Instant::now();
+            while bench.dispatched().len() < 2 || !bench.attempt("t4", 1).join("key.json").exists()
+            {
+                assert!(
+                    started.elapsed() < Duration::from_secs(5),
+                    "two sessions and two prepared batches expected"
+                );
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            assert!(!bench.attempt("t5", 1).join("key.json").exists());
+            pause(&bench.directory).unwrap();
+            pause(&bench.directory).unwrap();
+            assert!(
+                unpause(&bench.directory)
+                    .unwrap_err()
+                    .contains("another controller holds")
+            );
+            let (released, changed) = bench.fake.dispatch_release.as_ref().unwrap();
+            *released.lock().unwrap() = true;
+            changed.notify_all();
+            assert_eq!(
+                controller.join().unwrap(),
+                Ok(if transient { PAUSED_EXIT } else { 7 })
+            );
+        });
+
+        assert_eq!(state(&bench), if transient { "paused" } else { "failed" });
+        let status = bench.status();
+        let rows = list(&status, "batches").unwrap();
+        assert_eq!(text(&rows[0], "state"), Ok("mapped"));
+        let receipt =
+            read_json(&checked(&bench.root, field(&rows[0], "evidence").unwrap()).unwrap())
+                .unwrap();
+        checked(&bench.root, field(&receipt, "archive").unwrap()).unwrap();
+        assert_eq!(
+            text(&rows[1], "state"),
+            Ok(if transient {
+                "pending"
+            } else {
+                "dispatch-failed"
+            })
+        );
+        assert_eq!(retry_recorded(&bench.attempt("t2", 1)), Ok(transient));
+        assert!(bench.attempt("t2", 1).join("work/dispatch.json").exists());
+        assert_eq!(bench.reservations().len(), 2);
+        assert_eq!(spent(&bench), usd("2"));
+
+        assert_eq!(bench.run(), Ok(PAUSED_EXIT));
+        assert_eq!(dumps(&bench.status()), dumps(&status));
+        assert_eq!(bench.dispatched().len(), 2);
+        unpause(&bench.directory).unwrap();
+        if !transient {
+            assert_eq!(bench.run(), Ok(1));
+            assert_eq!(bench.dispatched().len(), 2);
+            std::fs::create_dir(bench.attempt("t2", 2)).unwrap();
+            bench.script().failing.clear();
+        }
+        assert_eq!(bench.run(), Ok(0));
+        assert_eq!(&bench.dispatched()[2..], ["t2", "t3", "t4", "t5"]);
+        assert_eq!(bench.fake.calls("map").len(), 5);
+        assert_eq!(spent(&bench), usd("6"));
+        for target in ["t3", "t4"] {
+            assert_eq!(
+                bench
+                    .fake
+                    .calls("prepare")
+                    .iter()
+                    .filter(|args| argument(args, "--target") == target)
+                    .count(),
+                1
+            );
+        }
+    }
 }
 
 #[test]

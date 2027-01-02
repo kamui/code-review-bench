@@ -23,6 +23,11 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 pub const QUOTA_STOPPED: &str = "quota-stopped";
+pub const PAUSED_EXIT: u8 = 6;
+pub(crate) const PAUSE_REQUEST: &str = "pause-requested";
+const PAUSE_REASON: &str =
+    "Operator paused grading. Clear the pause before running the queue again";
+const DISPATCH_LOCK: &str = "dispatch.lock";
 const BLOCKED_CHECK: &str = "blocked-check";
 const DISPATCH_PANICKED: &str = "dispatch-panicked";
 const QUOTA_STOP_PERCENT: f64 = 95.0;
@@ -637,6 +642,10 @@ fn start(options: &Options) -> R<u8> {
     if options.workers < 1 {
         return Err("--workers must be at least 1".into());
     }
+    if pause_requested(&options.directory)? {
+        say(PAUSE_REASON);
+        return Ok(PAUSED_EXIT);
+    }
     let root = options
         .root
         .canonicalize()
@@ -649,18 +658,7 @@ fn start(options: &Options) -> R<u8> {
         .directory
         .canonicalize()
         .map_err(|error| format!("cannot resolve {}: {error}", shown(&options.directory)))?;
-    let lock = std::fs::OpenOptions::new()
-        .append(true)
-        .create(true)
-        .open(directory.join("controller.lock"))
-        .map_err(|error| format!("cannot open the controller lock: {error}"))?;
-    let _held = nix::fcntl::Flock::lock(lock, nix::fcntl::FlockArg::LockExclusiveNonblock)
-        .map_err(|(_, error)| {
-            format!(
-                "another controller holds {}: {error}",
-                shown(&directory.join("controller.lock"))
-            )
-        })?;
+    let _held = lock_controller(&directory)?;
     let host = Host {
         #[cfg(target_os = "linux")]
         bases: Default::default(),
@@ -679,6 +677,51 @@ fn start(options: &Options) -> R<u8> {
             expected_cli_version: options.expected_cli_version.clone(),
         },
     )
+}
+
+fn lock_controller(directory: &Path) -> R<nix::fcntl::Flock<std::fs::File>> {
+    let path = directory.join("controller.lock");
+    let lock = std::fs::OpenOptions::new()
+        .append(true)
+        .create(true)
+        .open(&path)
+        .map_err(|error| format!("cannot open the controller lock: {error}"))?;
+    nix::fcntl::Flock::lock(lock, nix::fcntl::FlockArg::LockExclusiveNonblock)
+        .map_err(|(_, error)| format!("another controller holds {}: {error}", shown(&path)))
+}
+
+fn lock_dispatch(directory: &Path) -> R<nix::fcntl::Flock<std::fs::File>> {
+    let path = directory.join(DISPATCH_LOCK);
+    let lock = std::fs::File::open(&path)
+        .map_err(|error| format!("cannot open {}: {error}", shown(&path)))?;
+    nix::fcntl::Flock::lock(lock, nix::fcntl::FlockArg::LockExclusive)
+        .map_err(|(_, error)| format!("cannot lock {}: {error}", shown(&path)))
+}
+
+pub(crate) fn pause_requested(directory: &Path) -> R<bool> {
+    exists(&directory.join(PAUSE_REQUEST))
+}
+
+pub fn pause(directory: &Path) -> R<()> {
+    let _dispatch = lock_dispatch(directory)?;
+    if !pause_requested(directory)? {
+        create_new(&directory.join(PAUSE_REQUEST), "")?;
+    }
+    say(
+        "Pause requested. Reserved sessions can finish and save. See `regrade status` for progress",
+    );
+    Ok(())
+}
+
+pub fn unpause(directory: &Path) -> R<()> {
+    let _controller = lock_controller(directory)?;
+    let _dispatch = lock_dispatch(directory)?;
+    if pause_requested(directory)? {
+        std::fs::remove_file(directory.join(PAUSE_REQUEST))
+            .map_err(|error| format!("cannot clear the pause: {error}"))?;
+    }
+    say("Pause cleared. Start the queue or resume its pipeline explicitly when authorized");
+    Ok(())
 }
 
 /// A locked queue directory and the authorization it runs under.
@@ -1147,8 +1190,12 @@ struct Controller<'e> {
 
 /// Grade the queue the authorization pins; the exit code: 0 once every batch is mapped or the limit is reached,
 /// 1 or a step's code after a failure, 2 after an error, 3 at the budget, 4 at the plan's quota,
-/// and 5 when batches wait on blocked checks.
+/// 5 when batches wait on blocked checks, and 6 after an operator pause.
 pub fn execute(effects: &dyn Effects, run: &Run) -> R<u8> {
+    if pause_requested(&run.directory)? {
+        say(PAUSE_REASON);
+        return Ok(PAUSED_EXIT);
+    }
     let mut controller = Controller::new(effects, run)?;
     controller.resume(run.limit, run.workers)?;
     controller.drive(run.limit, run.workers)
@@ -1156,6 +1203,11 @@ pub fn execute(effects: &dyn Effects, run: &Run) -> R<u8> {
 
 impl<'e> Controller<'e> {
     fn new(effects: &'e dyn Effects, run: &'e Run) -> R<Self> {
+        std::fs::OpenOptions::new()
+            .append(true)
+            .create(true)
+            .open(run.directory.join(DISPATCH_LOCK))
+            .map_err(|error| format!("cannot create the dispatch lock: {error}"))?;
         let root = run.root.clone();
         let authorization = &run.authorization;
         let value = &authorization.value;
@@ -1668,6 +1720,9 @@ impl<'e> Controller<'e> {
     /// With `signInWaitSeconds`, an expiring sign-in alone holds launches without stopping the queue.
     /// Once no session runs, check every five minutes until someone renews it or the wait runs out.
     fn within_quota(&mut self) -> R<Quota> {
+        if pause_requested(&self.directory)? {
+            return Ok(Quota::Blocked);
+        }
         let Some(mut reason) = self.quota() else {
             return Ok(Quota::Ready);
         };
@@ -1688,6 +1743,9 @@ impl<'e> Controller<'e> {
                 announced = true;
             }
             self.effects.sleep(SIGN_IN_POLL_SECONDS.min(remaining));
+            if pause_requested(&self.directory)? {
+                return Ok(Quota::Blocked);
+            }
             if self.effects.elapsed() >= deadline {
                 break;
             }
@@ -1990,7 +2048,7 @@ impl<'e> Controller<'e> {
                 self.gate.reading = None;
             }
             say(&format!(
-                "Retrying {label} ({kind}): {}",
+                "Queued retry for {label} ({kind}): {}",
                 transient::first_characters(&evidence, 200)
             ));
         }
@@ -2355,10 +2413,16 @@ impl<'e> Controller<'e> {
             }
             self.finish(event)?;
         }
+        // Reserving a session admits it to the in-flight work that a pause must drain.
+        let dispatch = lock_dispatch(&self.directory)?;
+        if pause_requested(&self.directory)? {
+            return Ok(Launched::Waits);
+        }
         create_new(
             &attempt.join("reservation.json"),
             &dumps(&Value::Object(reservation)),
         )?;
+        drop(dispatch);
         self.set(index, "state", string("dispatching"));
         self.active.insert(attempt.clone(), index);
         let peak = self
@@ -2506,7 +2570,11 @@ impl<'e> Controller<'e> {
                 self.map_next()?;
             }
         }
-        if self.queue.is_empty() || self.stopped.is_some() || self.limited(limit, 0) {
+        if self.queue.is_empty()
+            || self.stopped.is_some()
+            || self.limited(limit, 0)
+            || pause_requested(&self.directory)?
+        {
             return Ok(());
         }
         for &index in &self.queue {
@@ -2564,7 +2632,10 @@ impl<'e> Controller<'e> {
         let ahead: Vec<usize> = self.queue.iter().copied().take(workers.min(room)).collect();
         let mut jobs = Vec::new();
         for index in ahead {
-            if self.stopped.is_some() || self.preparing.len() >= prepare_width {
+            if self.stopped.is_some()
+                || self.preparing.len() >= prepare_width
+                || pause_requested(&self.directory)?
+            {
                 break;
             }
             if self.preparing.contains(&index) || self.prepared.contains(&index) {
@@ -2592,6 +2663,7 @@ impl<'e> Controller<'e> {
             if self.stopped.is_some()
                 || self.limited(limit, self.unfinished())
                 || !self.prepared.contains(&index)
+                || pause_requested(&self.directory)?
             {
                 break;
             }
@@ -2731,6 +2803,12 @@ impl<'e> Controller<'e> {
         if let Some(code) = self.stopped.as_ref().map(|stop| stop.code) {
             self.save_running()?;
             return Ok(code);
+        }
+        let _dispatch = lock_dispatch(&self.directory)?;
+        if pause_requested(&self.directory)? {
+            self.save("paused", Some(PAUSE_REASON))?;
+            say(PAUSE_REASON);
+            return Ok(PAUSED_EXIT);
         }
         if self
             .rows

@@ -190,6 +190,19 @@ To retry a failed batch, create the next `attempt-<N>` directory beside the earl
 
 Each mapped or blocked-check batch records its session and context ids in `status.json`. The coordinator refuses a batch whose session or context id repeats another's. The coordinator archives each blocked-check attempt the same way as each mapped attempt. Each attempt's archive holds the key, reservation, logs, prepared inputs, `validator/`, `evidence/`, reviews, verdicts, receipts and transcripts. `evidence.json` lists each file's SHA-256.
 
+### Pause a queue
+
+Use the directory passed to `regrade run --directory`. For `grade-pipeline`, use the active stage's `queue` directory under the round, such as `<round>/initial/queue` or `<round>/invalidated-1/queue`.
+
+```sh
+bench/tools/bench-tools regrade pause --directory <queue-directory>
+bench/tools/bench-tools regrade status <queue-directory>
+```
+
+The controller's pinned runtime must support `regrade pause`. The command acknowledges the pause once the queue stops accepting new reservations. Reserved sessions finish, and the controller maps and archives them as usual. A prepared batch or a pending retry waits for the next authorized run. Status shows `pause requested` while the hold is in effect. A successful drain saves `paused` and exits 6. A failure or a budget or quota stop during the drain keeps its state and exit code, and the pause stays in effect.
+
+After the controller exits and continuation is authorized, run `bench/tools/bench-tools regrade unpause --directory <queue-directory>`. That command only clears the hold. Then rerun the original `regrade run` or queue-driver command with the same authorization and directory, or run `bench/tools/bench-tools grade-pipeline resume --dir <round>` for a pipeline queue. The usual restart checks apply. Mapped batches are skipped, prepared work is reused, and failed attempts and their charges or reservations stay in the queue.
+
 ### Measure a run
 
 `status.json` appends one `invocations` entry per controller run with `workers`, `peakActive` and `wallSeconds`, the elapsed time of that run. When the controller runs preflight, `preflightSeconds` measures the input checks and concurrent preflight commands together. This interval is already included in `wallSeconds`. Report wall time from `wallSeconds`. The sum of the batches' session durations counts overlapping time twice and is not wall time. Report spend from `spentUpperUsd`, and report `reservedUsd` beside it as unsettled.

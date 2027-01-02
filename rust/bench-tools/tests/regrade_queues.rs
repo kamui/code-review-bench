@@ -12,6 +12,7 @@ fn blocked_queues_continue_and_other_stops_take_precedence() {
         ([5, 2, 0], 2, 2),
         ([5, 3, 0], 3, 2),
         ([5, 4, 0], 4, 2),
+        ([5, 6, 0], 6, 2),
     ] {
         let root = std::env::temp_dir().join(format!(
             "regrade-queues-{}-{}-{}",
