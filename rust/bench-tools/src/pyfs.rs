@@ -65,11 +65,51 @@ fn resolved(path: &[u8], steps: Steps) -> Result<Vec<u8>, Unresolved> {
     }
 }
 
+/// Inspect a path without asking the system to follow a link. A missing name is meaningful here, so check that
+/// the link we read was not replaced before the inspection finished: its old target may already be gone.
+pub(crate) fn inspect_optional<T>(
+    path: &[u8],
+    steps: Steps,
+    inspect: impl FnOnce(&Path) -> io::Result<T>,
+) -> io::Result<Option<T>> {
+    use std::os::unix::fs::MetadataExt;
+
+    let identity = |link: &Path| {
+        let metadata = std::fs::symlink_metadata(link)?;
+        Ok::<_, io::Error>((
+            metadata.dev(),
+            metadata.ino(),
+            metadata.ctime(),
+            metadata.ctime_nsec(),
+        ))
+    };
+    let mut links = Vec::new();
+    let (resolved, failure) = walk(path, steps, |link| {
+        let before = identity(link)?;
+        let target = std::fs::read_link(link)?;
+        links.push((link.to_owned(), before));
+        Ok(target)
+    });
+    let found = match failure {
+        Some(unresolved) if unresolved.error.kind() == io::ErrorKind::NotFound => None,
+        Some(unresolved) => return Err(unresolved.error),
+        None => Some(inspect(os(&resolved))?),
+    };
+    for (link, before) in links {
+        if identity(&link)? != before {
+            return Err(io::Error::other("a symbolic link changed during the check"));
+        }
+    }
+    Ok(found)
+}
+
 /// Which steps `walk` takes.
 #[derive(Clone, Copy, PartialEq)]
-enum Steps {
+pub(crate) enum Steps {
     /// Any, as Python does: also to a missing part, and from there to what would be its parent.
     Any,
+    /// As in `Any`, but only a missing component can be passed over. An unchecked link could lead elsewhere.
+    AllowMissing,
     /// Those the system takes: to a part that exists, and a `..`, a `.` or the end of `name/` only from a directory. The
     /// first other step ends the walk, so that nothing is looked up below a part that was not found.
     AsTheSystem,
@@ -130,6 +170,10 @@ fn walk(
         }
         next.extend_from_slice(&name);
         if let Some(known) = seen.get(&next) {
+            if steps != Steps::Any && known.is_none() {
+                let error = io::Error::from_raw_os_error(nix::libc::ELOOP);
+                return (next.clone(), Some(Unresolved { path: next, error }));
+            }
             current = known.clone().unwrap_or_else(|| next.clone());
             continue;
         }
@@ -146,7 +190,9 @@ fn walk(
             Ok(target) => target,
             Err(error) => {
                 let path = next.clone();
-                if steps == Steps::AsTheSystem {
+                if steps == Steps::AsTheSystem
+                    || (steps == Steps::AllowMissing && error.kind() != io::ErrorKind::NotFound)
+                {
                     return (next, Some(Unresolved { path, error }));
                 }
                 if unresolved.is_none() && is_invalid(&error) {
