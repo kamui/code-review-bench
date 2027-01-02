@@ -35,9 +35,7 @@ pub(super) fn attempted<T, E>(
 }
 
 fn led_elsewhere() -> Raised {
-    Raised::Os(format!(
-        "the path led to another file each of the {ATTEMPTS} times it was read"
-    ))
+    Raised::Os("the path led to another file on the last lookup".into())
 }
 
 fn readable(found: &Metadata) -> Py<()> {
