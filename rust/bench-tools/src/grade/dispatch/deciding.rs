@@ -1124,12 +1124,12 @@ struct Turns {
 
 /// How far a Codex log's usage records cover what the model wrote. The client writes a request's record after its
 /// output and before it answers the tool calls in it, then a `token_count` event, also for a request whose stream
-/// dropped.
+/// dropped. Such a request leaves no usage record, and no output either if the stream dropped early.
 #[derive(Default)]
 struct Coverage {
     /// Model output that no later record of another response prices.
     open: bool,
-    /// Such output's request ended, so it stays unpriced whatever comes later.
+    /// A request ended without a usage record, so it stays unpriced whatever comes later.
     gap: bool,
     /// The last event is the session's completion.
     complete: bool,
@@ -1153,6 +1153,7 @@ impl Coverage {
 
     fn add(&mut self, raw: &str) -> S<()> {
         let mut priced = HashSet::new();
+        let mut recorded = false;
         for line in raw.lines() {
             let row =
                 pyjson::loads(line, Duplicates::KeepLast).map_err(|error| error.to_string())?;
@@ -1167,6 +1168,7 @@ impl Coverage {
                         usage::codex::response_id(payload, optional(&row, "ordinal"), "log")?;
                     if priced.insert(response) {
                         self.open = false;
+                        recorded = true;
                     }
                 }
                 Some("response_item") => {
@@ -1177,7 +1179,10 @@ impl Coverage {
                         || (item == "message" && said("role") == Some("assistant"));
                 }
                 Some("event_msg") => {
-                    self.gap |= self.open && said("type") == Some("token_count");
+                    if said("type") == Some("token_count") {
+                        self.gap |= self.open || !recorded;
+                        recorded = false;
+                    }
                     self.complete = said("type") == Some("task_complete");
                 }
                 _ => {}
@@ -2017,6 +2022,10 @@ mod tests {
         assert!(!covered(&[CALL, FIRST, RESULT, REPLY, FIRST]));
         assert!(covered(&[CALL, FIRST, RESULT, ENDED, REPLY, SECOND, ENDED]));
         assert!(!covered(&[REPLY, ENDED, REPLY, SECOND, ENDED]));
+        assert!(!covered(&[ENDED, REPLY, SECOND, ENDED]));
+        assert!(!covered(&[
+            CALL, FIRST, RESULT, ENDED, ENDED, REPLY, SECOND, ENDED
+        ]));
     }
 
     #[test]

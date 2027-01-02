@@ -1185,6 +1185,14 @@ fn astra_dispatch_distinguishes_progress_inactivity_overall_timeout_and_malforme
             termination,
         );
         assert_eq!(get(&record, "malformed_verdict_edit").truthy(), malformed);
+        let rollout = "home/.codex/sessions/rollout-root.jsonl";
+        let pins = get(&record, "rollouts").as_array().unwrap();
+        assert_eq!(pins.len(), 1);
+        assert_eq!(get(&pins[0], "path").as_str(), Some(rollout));
+        assert_eq!(
+            get(&pins[0], "sha256").as_str(),
+            Some(hex_digest(&fs::read(bench.work.join(rollout)).unwrap()).as_str())
+        );
         let usage = get(&record, "usage");
         assert_eq!(
             matches!(get(usage, "high"), Value::Null),

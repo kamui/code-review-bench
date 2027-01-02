@@ -987,6 +987,25 @@ pub fn rollouts(directory: &Path) -> S<Vec<PathBuf>> {
     Ok(found)
 }
 
+/// Each saved rollout's path under `work` and the hash of its bytes.
+pub(crate) fn rollout_pins(work: &Path) -> S<Value> {
+    rollouts(&work.join("home/.codex/sessions"))?
+        .iter()
+        .map(|path| {
+            let name = path
+                .strip_prefix(work)
+                .map_err(|error| error.to_string())?
+                .to_str()
+                .ok_or_else(|| format!("{} is not UTF-8", path.display()))?;
+            Ok(object(vec![
+                ("path", text(name)),
+                ("sha256", text(&sha256::hex_digest(&read(path)?))),
+            ]))
+        })
+        .collect::<S<Vec<_>>>()
+        .map(Value::Array)
+}
+
 /// Run the installed `codex` against a local fake Responses API that calls each grading tool and native resource
 /// helper once, and check its tools, model, context and saved session. No model is called. With `evidence`, a
 /// new directory keeps the requests, logs and receipt.
@@ -1589,6 +1608,9 @@ fn codex_evidence_from(
             fully_metered &= super::dispatch::deciding::fully_metered(raw)?;
         }
         let mut corrections = std::collections::HashMap::<String, String>::new();
+        // Codex logs every call of a response before the first result, so a call made while a refusal is unanswered
+        // cannot correct it.
+        let mut unanswered = std::collections::HashSet::<Option<String>>::new();
         for line in raw.lines() {
             let record = parse(line.as_bytes())?;
             let payload = get(&record, "payload")
@@ -1612,12 +1634,15 @@ fn codex_evidence_from(
             if kind == Some("response_item")
                 && get_str(&payload, "type") == Some("function_call_output")
                 && let Some(id) = get_str(&payload, "call_id")
-                && let Some(expected) = corrections.remove(id)
-                && let Some(output) = get(&payload, "output")
-                && content_text(output, "\n").lines().last() == Some(expected.as_str())
             {
-                malformed_verdict_edit = false;
-                corrections.clear();
+                unanswered.remove(&Some(id.to_string()));
+                if let Some(expected) = corrections.remove(id)
+                    && let Some(output) = get(&payload, "output")
+                    && content_text(output, "\n").lines().last() == Some(expected.as_str())
+                {
+                    malformed_verdict_edit = false;
+                    corrections.clear();
+                }
             }
             if kind == Some("response_item")
                 && get_str(&payload, "type")
@@ -1645,6 +1670,7 @@ fn codex_evidence_from(
                             if count.is_none() {
                                 malformed_verdict_edit = true;
                                 corrections.clear();
+                                unanswered.insert(get_str(&payload, "call_id").map(str::to_string));
                             }
                             count.map(grading_tools::edits_applied)
                         }
@@ -1652,6 +1678,7 @@ fn codex_evidence_from(
                         _ => None,
                     };
                     if malformed_verdict_edit
+                        && unanswered.is_empty()
                         && let Some(message) = confirmation
                         && let Some(id) = get_str(&payload, "call_id")
                     {

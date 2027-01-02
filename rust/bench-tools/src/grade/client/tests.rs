@@ -177,7 +177,8 @@ fn astra_requires_a_successful_correction_after_a_malformed_edit() {
     rollout(&path, "mcp__grading__edit_verdicts", None, 100);
     let malformed = std::fs::read_to_string(&path)
         .unwrap()
-        .replace("gpt-6.1-sol", r#"gpt-6.3-astra","effort":"high"#);
+        .replace("gpt-6.1-sol", r#"gpt-6.3-astra","effort":"high"#)
+        .replace(r#""arguments":"{}""#, r#""call_id":"bad","arguments":"{}""#);
     let rate = parse(
         br#"{"model":"gpt-6.3-astra","input":8,"output":40,"cache_read":0.4,"cache_write_5m":10}"#,
     )
@@ -205,18 +206,19 @@ fn astra_requires_a_successful_correction_after_a_malformed_edit() {
         .find(|line| line.contains("mcp__grading__edit_verdicts"))
         .unwrap()
         .replace(
-            r#""arguments":"{}""#,
+            r#""call_id":"bad","arguments":"{}""#,
             &format!(
-                r#""arguments":{}"#,
+                r#""call_id":"fix","arguments":{}"#,
                 json(&text(grading_tools::VERDICT_EDIT_EXAMPLE))
             ),
         );
-    let edit = edit.replace(r#""arguments":"#, r#""call_id":"fix","arguments":"#);
-    let unresolved = |output: &str| {
-        std::fs::write(&path, format!("{malformed}{edit}\n{output}")).unwrap();
+    let refusal = r#"{"type":"response_item","payload":{"type":"function_call_output","call_id":"bad","output":"refused"}}"#;
+    let ends_malformed = |rows: &[&str]| {
+        std::fs::write(&path, format!("{malformed}{}", rows.join("\n"))).unwrap();
         let evidence = codex_evidence(&scratch.0, &rate).unwrap();
         get(&evidence, "malformed_verdict_edit").unwrap().truthy()
     };
+    let unresolved = |output: &str| ends_malformed(&[refusal, edit.as_str(), output]);
     let result = r#"{"type":"response_item","payload":{"type":"function_call_output","call_id":"fix","output":[{"type":"input_text","text":"Output:"},{"type":"input_text","text":"applied 1 edit(s) to verdicts.json; validate before exit"}]}}"#;
     assert!(unresolved(""));
     assert!(unresolved(&result.replace("fix", "other")));
@@ -225,6 +227,15 @@ fn astra_requires_a_successful_correction_after_a_malformed_edit() {
         "edit 1: old text was not found in verdicts.json; nothing was saved"
     )));
     assert!(!unresolved(result));
+
+    // Codex logs the calls of one response together, before it logs their results.
+    let sibling = [edit.as_str(), refusal, result];
+    assert!(ends_malformed(&sibling));
+    let later = edit.replace("fix", "later");
+    let corrected = result.replace("fix", "later");
+    assert!(!ends_malformed(
+        &[&sibling[..], &[later.as_str(), corrected.as_str()]].concat()
+    ));
 }
 
 #[test]

@@ -329,6 +329,15 @@ impl Fake {
             } else {
                 "m"
             };
+            let rollouts = if model == client::ASTRA_63 {
+                write(
+                    &work.join("home/.codex/sessions/rollout-fixture.jsonl"),
+                    "fixture rollout\n",
+                );
+                dumps(&client::rollout_pins(&work).unwrap())
+            } else {
+                "null".into()
+            };
             write(
                 &work.join("dispatch.json"),
                 &format!(
@@ -336,7 +345,7 @@ impl Fake {
                         "termination": {termination}, "malformed_verdict_edit": {malformed},
                         "model": "{model}", "effort": "high",
                         "dispatched_at": "2026-01-01T00:00:00Z", "completed_at": "2026-01-01T00:01:00Z",
-                        "usage": {{"high": {cost}, "priced_total_usd": {cost}}}, "session_id": "{session}", "models_observed": ["{model}"]}}"#
+                        "usage": {{"high": {cost}, "priced_total_usd": {cost}}}, "session_id": "{session}", "models_observed": ["{model}"], "rollouts": {rollouts}}}"#
                 ),
             );
             write(
@@ -2636,6 +2645,43 @@ fn the_audit_counts_a_launched_astra_session_that_left_no_receipt() {
 }
 
 #[test]
+fn the_audit_counts_an_astra_launch_whose_archive_directory_was_lost() {
+    let bench = astra_round(&["t1", "t2"]);
+    assert_eq!(bench.run(), Ok(0));
+    let archives = bench.root.join("queue/archives");
+    let lost = archives.join("r1/t2/attempt-1");
+    let hash = digest(&lost.join("reservation.json")).unwrap();
+    std::fs::remove_dir_all(&lost).unwrap();
+    let group = astra_audit(&bench);
+    assert_eq!(text(&group, "model"), Ok(client::ASTRA_63));
+    assert_eq!(count(&group, "sessions"), Ok(2));
+    assert!(matches!(field(&group, "total_cost_usd"), Ok(Value::Null)));
+
+    let history = archives
+        .join(".astra-queues")
+        .join(format!("{}.history", digest(&bench.authorization).unwrap()));
+    write(
+        &history.join("r1/t2/attempt-1/preflight"),
+        &format!("refused {hash}"),
+    );
+    let group = astra_audit(&bench);
+    assert_eq!(count(&group, "sessions"), Ok(1));
+    assert_eq!(
+        Usd::of(field(&group, "total_cost_usd").unwrap()).unwrap(),
+        Usd::ONE
+    );
+
+    // Another queue's lost launch for an attempt this queue archived later.
+    write(
+        &archives.join(".astra-queues/other.history/r1/t1/attempt-1/reservation.sha256"),
+        "other",
+    );
+    let group = astra_audit(&bench);
+    assert_eq!(count(&group, "sessions"), Ok(2));
+    assert!(matches!(field(&group, "total_cost_usd"), Ok(Value::Null)));
+}
+
+#[test]
 fn astra_rebuilds_a_lost_recovery_archive_only_from_the_same_evidence() {
     let bench = pending_astra_recovery();
     let archive = bench.root.join("queue/archives/r1/t1/attempt-1");
@@ -2771,6 +2817,59 @@ fn astra_recovers_a_panicked_dispatch_once_an_operator_opens_the_next_attempt() 
 }
 
 #[test]
+fn astra_refuses_a_panicked_recovery_whose_rollout_was_lost_before_its_pin() {
+    let bench = panicked_astra_dispatch(1);
+    let rollout = bench
+        .attempt("t1", 1)
+        .join("work/home/.codex/sessions/rollout-fixture.jsonl");
+    std::fs::remove_file(&rollout).unwrap();
+    std::fs::create_dir_all(bench.attempt("t1", 2)).unwrap();
+    for changed in [None, Some("another rollout\n")] {
+        if let Some(changed) = changed {
+            write(&rollout, changed);
+        }
+        assert_eq!(bench.run(), Ok(2));
+        assert!(
+            reason(&bench).contains("rollouts differ from its dispatch receipt"),
+            "{}",
+            reason(&bench)
+        );
+        assert!(!bench.attempt("t1", 1).join("disposition.json").exists());
+        assert_eq!(bench.dispatched(), ["t1"]);
+    }
+    write(&rollout, "fixture rollout\n");
+    assert_eq!(bench.run(), Ok(0), "{}", reason(&bench));
+    assert_eq!(bench.dispatched(), ["t1", "t1"]);
+}
+
+#[test]
+fn an_attempt_with_an_unreadable_evidence_tree_is_neither_pinned_nor_archived() {
+    use std::os::unix::fs::PermissionsExt;
+    let bench = astra_round(&["t1"]);
+    let attempt = bench.root.join("other/r1/t1/attempt-1");
+    let day = attempt.join("work/home/.codex/sessions/2026");
+    write(&day.join("rollout-1.jsonl"), "{}\n");
+    let path = PyPath::new(attempt.as_os_str().as_encoded_bytes());
+    let archives = bench.root.join("queue/archives");
+    let lock = |mode| {
+        std::fs::set_permissions(&day, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    lock(0o000);
+    let unreadable = std::fs::read_dir(&day).is_err();
+    let pinned = grading_reports::attempt_inventory(&path);
+    let archived = archive(&bench.root, &attempt, &archives);
+    lock(0o755);
+    if unreadable {
+        assert!(pinned.is_err());
+        assert!(archived.is_err());
+        assert!(!archives.join("r1/t1/attempt-1/evidence.json").exists());
+    }
+    std::fs::remove_dir_all(&archives).ok();
+    assert_eq!(grading_reports::attempt_inventory(&path).unwrap().len(), 1);
+    archive(&bench.root, &attempt, &archives).unwrap();
+}
+
+#[test]
 fn astra_never_maps_a_filed_batch_again_to_repair_its_evidence() {
     let bench = astra_round(&["t1"]);
     let pruning = bench.attempt("t1", 1).join("work/workspace-pruned.json");
@@ -2783,13 +2882,26 @@ fn astra_never_maps_a_filed_batch_again_to_repair_its_evidence() {
     assert_eq!(bench.fake.calls("map").len(), 1);
 
     std::fs::remove_dir_all(&pruning).unwrap();
+    write(&pruning, "{}");
+    let log = bench.attempt("t1", 1).join("map.log");
+    let mapped = std::fs::read(&log).unwrap();
+    write(&log, "another mapping\n");
+    assert_eq!(bench.run(), Ok(2));
+    assert!(
+        reason(&bench).contains("mapping evidence changed"),
+        "{}",
+        reason(&bench)
+    );
+    std::fs::write(&log, mapped).unwrap();
     assert_eq!(bench.run(), Ok(0), "{}", reason(&bench));
     assert_eq!(bench.fake.calls("map").len(), 1);
     assert_eq!(bench.dispatched(), ["t1"]);
     let status = bench.status();
     let row = &list(&status, "batches").unwrap()[0];
-    checked(&bench.root, field(row, "evidence").unwrap()).unwrap();
-    assert!(!list(row, "mapEvidence").unwrap().is_empty());
+    let receipt =
+        read_json(&checked(&bench.root, field(row, "evidence").unwrap()).unwrap()).unwrap();
+    assert_eq!(list(row, "mapEvidence").unwrap().len(), 2);
+    check_map_evidence(optional(row, "mapEvidence"), &receipt).unwrap();
     assert!(optional(row, "unpinnedMapLog").is_none());
 }
 

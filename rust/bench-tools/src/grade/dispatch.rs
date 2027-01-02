@@ -1503,6 +1503,10 @@ fn dispatch_subscription(runner: &Runner, options: &Dispatch, kind: Kind) -> R<O
     if let Some(termination) = termination {
         insert(&mut record, "termination", text(termination));
     }
+    if is_astra {
+        let pins = client::rollout_pins(&work).unwrap_or(Value::Null);
+        insert(&mut record, "rollouts", pins);
+    }
     for (name, value) in [
         ("cli_version", text(&version)),
         ("model", text(&options.client.model)),
