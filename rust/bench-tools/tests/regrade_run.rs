@@ -115,6 +115,37 @@ fn stopped(output: &Output) -> String {
 }
 
 #[test]
+fn pause_and_unpause_are_offline_and_a_paused_run_refuses_to_start() {
+    let (bench, _, _) = bench("pause");
+    let queue = bench.root.join("queue");
+    fs::create_dir(&queue).unwrap();
+    fs::write(queue.join("dispatch.lock"), "").unwrap();
+    let control = |action| {
+        Command::new(&bench.tools)
+            .args(["regrade", action, "--directory"])
+            .arg(&queue)
+            .output()
+            .unwrap()
+    };
+    let paused = control("pause");
+    assert!(paused.status.success(), "{}", output_text(&paused));
+    assert!(output_text(&paused).contains("Pause requested"));
+    let status = Command::new(&bench.tools)
+        .args(["regrade", "status", "--"])
+        .arg(&queue)
+        .output()
+        .unwrap();
+    assert!(status.status.success(), "{}", output_text(&status));
+    assert!(output_text(&status).contains("pause requested"));
+    let run = bench.regrade(&bench.tools, &bench.root.join("missing.json"), &[]);
+    assert_eq!(run.status.code(), Some(6), "{}", output_text(&run));
+    let unpaused = control("unpause");
+    assert!(unpaused.status.success(), "{}", output_text(&unpaused));
+    assert!(!queue.join("pause-requested").exists());
+    assert!(!queue.join("status.json").exists());
+}
+
+#[test]
 fn an_authorization_without_a_runtime_pin_is_refused() {
     let (bench, _, _) = bench("unpinned");
     let refused = stopped(&bench.regrade(&bench.tools, &bench.authorize(None), &[]));

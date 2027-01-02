@@ -1,4 +1,5 @@
 use super::*;
+use std::io::Read;
 use std::sync::{Condvar, Mutex};
 use std::time::Instant;
 
@@ -106,6 +107,7 @@ struct Fake {
     prepare_together: usize,
     archive_overlap: Option<(Mutex<[bool; 2]>, Condvar)>,
     dispatch_before_mapping: Option<PathBuf>,
+    dispatch_release: Option<(Mutex<bool>, Condvar)>,
     /// Panic in t2's step, optionally while t1's dispatch is running.
     panic_step: Option<(&'static str, bool)>,
     panic_injected: AtomicBool,
@@ -249,6 +251,14 @@ impl Fake {
             attempt.file_name().unwrap().to_str().unwrap()
         );
         self.panic_if_requested("dispatch", OsStr::new(&target));
+        if let Some((released, changed)) = &self.dispatch_release {
+            let (_released, waited) = changed
+                .wait_timeout_while(released.lock().unwrap(), Duration::from_secs(10), |ready| {
+                    !*ready
+                })
+                .unwrap();
+            assert!(!waited.timed_out(), "fake dispatch was never released");
+        }
         if self.panic_step.is_some() && target == "t1" {
             let start = Instant::now();
             let status = self.root.join("queue/q/status.json");
@@ -662,6 +672,7 @@ impl Bench {
                 prepare_together: 1,
                 archive_overlap: None,
                 dispatch_before_mapping: None,
+                dispatch_release: None,
                 panic_step: None,
                 panic_injected: AtomicBool::new(false),
                 step_started: Condvar::new(),
@@ -1496,6 +1507,411 @@ fn workers_dispatch_together_and_each_batch_once() {
     dispatched.sort();
     assert_eq!(dispatched, ["t1", "t2", "t3", "t4"]);
     assert_eq!(state(&bench), "mapped");
+}
+
+fn report(directory: &Path) -> Result<String, String> {
+    let mut out = Vec::new();
+    let queue = directory.as_os_str().as_encoded_bytes().to_vec();
+    grading_reports::status(&[queue], &mut out).map_err(|failure| failure.line())?;
+    Ok(String::from_utf8(out).unwrap())
+}
+
+fn fifo(path: &Path) {
+    nix::unistd::mkfifo(path, nix::sys::stat::Mode::S_IRWXU).unwrap();
+}
+
+/// Removes a FIFO so a failed assertion leaves no thread waiting on it. Opening both ends first releases a thread
+/// that is already waiting to open one.
+struct Unlink<'a>(&'a Path);
+
+impl Drop for Unlink<'_> {
+    fn drop(&mut self) {
+        let _both = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(self.0);
+        let _ = std::fs::remove_file(self.0);
+    }
+}
+
+fn nonblocking() -> std::fs::OpenOptions {
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut options = std::fs::OpenOptions::new();
+    options.custom_flags(nix::fcntl::OFlag::O_NONBLOCK.bits());
+    options
+}
+
+fn drain(reader: &mut std::fs::File, saved: &mut Vec<u8>) {
+    let mut chunk = [0; 1 << 16];
+    if let Ok(count) = reader.read(&mut chunk) {
+        saved.extend_from_slice(&chunk[..count]);
+    }
+}
+
+/// A queue whose controller has saved a pause, with the pause still in effect.
+fn paused_queue() -> Bench {
+    let bench = Bench::new(&["t1"], CLAUDE);
+    let run = bench.configuration(None, 1, None).unwrap();
+    let mut controller = Controller::new(&bench.fake, &run).unwrap();
+    controller.resume(None, 1).unwrap();
+    pause(&bench.directory).unwrap();
+    assert_eq!(controller.drive(None, 1), Ok(PAUSED_EXIT));
+    assert_eq!(state(&bench), PAUSED);
+    bench
+}
+
+fn prepare_next(bench: &Bench, controller: &mut Controller<'_>) {
+    for (index, job) in controller.prefetch(None, 1).unwrap() {
+        let code = bench
+            .fake
+            .step(&job.args, &job.log, &controller.client_path);
+        controller.prepared_with(index, code).unwrap();
+    }
+}
+
+/// The report of a queue that saves `saved` and gains a pause while the report is reading `loading`.
+fn report_across_a_pause(bench: &Bench, loading: &str, saved: &str) -> String {
+    let (path, next) = (
+        bench.directory.join("status.json"),
+        bench.directory.join("status.next"),
+    );
+    std::fs::remove_file(&path).unwrap();
+    fifo(&path);
+    std::thread::scope(|scope| {
+        let _unlink = Unlink(&path);
+        let reporting = scope.spawn(|| report(&bench.directory));
+        // The FIFO has a writer only once the report has started loading the saved status.
+        let started = Instant::now();
+        let mut writer = loop {
+            match nonblocking().write(true).open(&path) {
+                Ok(writer) => break writer,
+                Err(error) => assert!(
+                    started.elapsed() < Duration::from_secs(5),
+                    "the report never loaded the status: {error}"
+                ),
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        };
+        write(&next, saved);
+        std::fs::rename(&next, &path).unwrap();
+        write(&bench.directory.join(PAUSE_REQUEST), "");
+        writer.write_all(loading.as_bytes()).unwrap();
+        drop(writer);
+        reporting.join().unwrap().unwrap()
+    })
+}
+
+#[test]
+fn a_pause_saved_while_status_loads_is_not_reported_as_cleared() {
+    let bench = paused_queue();
+    std::fs::remove_file(bench.directory.join(PAUSE_REQUEST)).unwrap();
+    let saved = std::fs::read_to_string(bench.directory.join("status.json")).unwrap();
+    let line = report_across_a_pause(&bench, &saved, &saved);
+    assert!(line.contains(" | pause requested"), "{line}");
+    assert!(!line.contains("pause since cleared"), "{line}");
+}
+
+#[test]
+fn a_pause_acknowledged_while_status_loads_is_reported_with_its_reserved_session() {
+    let bench = Bench::new(&["t1"], CLAUDE);
+    let run = bench.configuration(None, 1, None).unwrap();
+    let mut controller = Controller::new(&bench.fake, &run).unwrap();
+    controller.resume(None, 1).unwrap();
+    prepare_next(&bench, &mut controller);
+    controller.save_running().unwrap();
+    let status = bench.directory.join("status.json");
+    let before = std::fs::read_to_string(&status).unwrap();
+    assert!(report(&bench.directory).unwrap().contains("in flight 0"));
+    let (_sender, events) = mpsc::channel();
+    assert!(
+        controller
+            .next_dispatch(None, 1, &events)
+            .unwrap()
+            .is_some()
+    );
+    let reserved = std::fs::read_to_string(&status).unwrap();
+    let line = report_across_a_pause(&bench, &before, &reserved);
+    assert!(line.contains(" | pause requested"), "{line}");
+    assert!(line.contains("in flight 1"), "{line}");
+}
+
+#[test]
+fn status_reports_a_failed_pause_lookup() {
+    let bench = paused_queue();
+    let marker = bench.directory.join(PAUSE_REQUEST);
+    std::fs::remove_file(&marker).unwrap();
+    std::os::unix::fs::symlink(&marker, &marker).unwrap();
+    let error = report(&bench.directory).unwrap_err();
+    assert!(error.starts_with("I/O error: cannot inspect"), "{error}");
+    std::fs::remove_file(bench.directory.join("status.json")).unwrap();
+    assert_eq!(report(&bench.directory), Err(error));
+}
+
+#[test]
+fn a_pause_drains_multiple_workers_and_persists_across_restart() {
+    for transient in [true, false] {
+        let mut bench = Bench::new(&["t1", "t2", "t3", "t4", "t5"], CLAUDE);
+        bench.fake.dispatch_release = Some(Default::default());
+        if transient {
+            bench
+                .script()
+                .session_errors
+                .insert("t2".into(), (1, OVERLOADED));
+        } else {
+            bench.script().failing.insert("t2".into(), 7);
+        }
+        std::thread::scope(|scope| {
+            let controller = scope.spawn(|| {
+                let run = bench.configuration(None, 2, None).unwrap();
+                let _held = lock_controller(&run.directory).unwrap();
+                execute(&bench.fake, &run)
+            });
+            let started = Instant::now();
+            while bench.dispatched().len() < 2 || !bench.attempt("t4", 1).join("key.json").exists()
+            {
+                assert!(
+                    started.elapsed() < Duration::from_secs(5),
+                    "two sessions and two prepared batches expected"
+                );
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            assert!(!bench.attempt("t5", 1).join("key.json").exists());
+            pause(&bench.directory).unwrap();
+            pause(&bench.directory).unwrap();
+            assert!(
+                unpause(&bench.directory)
+                    .unwrap_err()
+                    .contains("another controller holds")
+            );
+            let (released, changed) = bench.fake.dispatch_release.as_ref().unwrap();
+            *released.lock().unwrap() = true;
+            changed.notify_all();
+            assert_eq!(
+                controller.join().unwrap(),
+                Ok(if transient { PAUSED_EXIT } else { 7 })
+            );
+        });
+
+        assert_eq!(state(&bench), if transient { "paused" } else { "failed" });
+        let status = bench.status();
+        let rows = list(&status, "batches").unwrap();
+        assert_eq!(text(&rows[0], "state"), Ok("mapped"));
+        let receipt =
+            read_json(&checked(&bench.root, field(&rows[0], "evidence").unwrap()).unwrap())
+                .unwrap();
+        checked(&bench.root, field(&receipt, "archive").unwrap()).unwrap();
+        assert_eq!(
+            text(&rows[1], "state"),
+            Ok(if transient {
+                "pending"
+            } else {
+                "dispatch-failed"
+            })
+        );
+        assert_eq!(retry_recorded(&bench.attempt("t2", 1)), Ok(transient));
+        assert!(bench.attempt("t2", 1).join("work/dispatch.json").exists());
+        assert_eq!(bench.reservations().len(), 2);
+        assert_eq!(spent(&bench), usd("2"));
+
+        assert_eq!(bench.run(), Ok(PAUSED_EXIT));
+        assert_eq!(dumps(&bench.status()), dumps(&status));
+        assert_eq!(bench.dispatched().len(), 2);
+        let held = report(&bench.directory).unwrap();
+        assert!(held.contains(" | pause requested"));
+        assert_eq!(held.contains(PAUSE_REASON), transient);
+        unpause(&bench.directory).unwrap();
+        let cleared = report(&bench.directory).unwrap();
+        assert!(!cleared.contains("pause requested"));
+        assert!(!cleared.contains(PAUSE_REASON));
+        assert_eq!(
+            cleared.contains(
+                "(pause since cleared; start the queue or resume its pipeline when authorized)"
+            ),
+            transient
+        );
+        if !transient {
+            assert_eq!(bench.run(), Ok(1));
+            assert_eq!(bench.dispatched().len(), 2);
+            std::fs::create_dir(bench.attempt("t2", 2)).unwrap();
+            bench.script().failing.clear();
+        }
+        assert_eq!(bench.run(), Ok(0));
+        assert_eq!(&bench.dispatched()[2..], ["t2", "t3", "t4", "t5"]);
+        assert_eq!(bench.fake.calls("map").len(), 5);
+        assert_eq!(spent(&bench), usd("6"));
+        for target in ["t3", "t4"] {
+            assert_eq!(
+                bench
+                    .fake
+                    .calls("prepare")
+                    .iter()
+                    .filter(|args| argument(args, "--target") == target)
+                    .count(),
+                1
+            );
+        }
+    }
+}
+
+#[test]
+fn a_pause_is_acknowledged_only_once_the_status_counts_the_reserved_session() {
+    let bench = Bench::new(&["t1"], CLAUDE);
+    let run = bench.configuration(None, 1, None).unwrap();
+    let mut controller = Controller::new(&bench.fake, &run).unwrap();
+    controller.resume(None, 1).unwrap();
+    prepare_next(&bench, &mut controller);
+    // A status larger than any pipe buffer holds its save in this FIFO until the test reads all of it.
+    controller
+        .invocation
+        .insert("padding".into(), string("x".repeat(1 << 21)));
+    let saving = bench.directory.join("status.tmp");
+    fifo(&saving);
+    std::thread::scope(|scope| {
+        let mut reader = nonblocking().read(true).open(&saving).unwrap();
+        let _unlink = Unlink(&saving);
+        let launching = scope.spawn(|| {
+            let (_sender, events) = mpsc::channel();
+            controller.next_dispatch(None, 1, &events).unwrap()
+        });
+        let started = Instant::now();
+        let mut saved = Vec::new();
+        while saved.is_empty() {
+            drain(&mut reader, &mut saved);
+            assert!(
+                started.elapsed() < Duration::from_secs(5),
+                "the launch saved no status"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(bench.reservations().len(), 1);
+        let second = std::fs::OpenOptions::new()
+            .append(true)
+            .open(bench.directory.join(DISPATCH_LOCK))
+            .unwrap();
+        let second = nix::fcntl::Flock::lock(second, nix::fcntl::FlockArg::LockExclusiveNonblock);
+        assert!(
+            matches!(second, Err((_, nix::errno::Errno::EWOULDBLOCK))),
+            "the launch released the dispatch lock before it saved the status"
+        );
+        let (sender, acknowledged) = mpsc::channel();
+        let directory = &bench.directory;
+        scope.spawn(move || sender.send(pause(directory)).unwrap());
+        let early = acknowledged.recv_timeout(Duration::from_millis(300));
+        assert!(early.is_err(), "the pause did not wait for the status");
+        while !launching.is_finished() {
+            drain(&mut reader, &mut saved);
+            assert!(
+                started.elapsed() < Duration::from_secs(30),
+                "the launch never finished saving"
+            );
+        }
+        reader.read_to_end(&mut saved).unwrap();
+        let saved = json(std::str::from_utf8(&saved).unwrap());
+        assert_eq!(
+            dumps(field(&saved, "outstandingReservations").unwrap()),
+            "1"
+        );
+        assert!(launching.join().unwrap().is_some());
+        acknowledged
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap()
+            .unwrap();
+    });
+}
+
+#[test]
+fn a_failed_pause_lookup_stops_launches_and_drains_running_sessions() {
+    let mut bench = Bench::new(&["t1", "t2", "t3", "t4"], CLAUDE);
+    bench.fake.dispatch_release = Some(Default::default());
+    let marker = bench.directory.join(PAUSE_REQUEST);
+    std::thread::scope(|scope| {
+        let controller = scope.spawn(|| bench.run_with(None, 2, None));
+        let started = Instant::now();
+        while bench.dispatched().len() < 2 || !bench.attempt("t4", 1).join("key.json").exists() {
+            assert!(
+                started.elapsed() < Duration::from_secs(5),
+                "two sessions and two prepared batches expected"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        std::os::unix::fs::symlink(&marker, &marker).unwrap();
+        let (released, changed) = bench.fake.dispatch_release.as_ref().unwrap();
+        *released.lock().unwrap() = true;
+        changed.notify_all();
+        assert_eq!(controller.join().unwrap(), Ok(2));
+    });
+    assert_eq!(state(&bench), "failed");
+    assert!(reason(&bench).starts_with("Pause request: cannot inspect"));
+    assert_eq!(
+        bench.rows(),
+        states(&[
+            ("t1", "mapped"),
+            ("t2", "mapped"),
+            ("t3", "pending"),
+            ("t4", "pending")
+        ])
+    );
+    let status = bench.status();
+    for row in &list(&status, "batches").unwrap()[..2] {
+        checked(&bench.root, field(row, "evidence").unwrap()).unwrap();
+    }
+    assert_eq!(bench.reservations().len(), 2);
+
+    std::fs::remove_file(&marker).unwrap();
+    assert_eq!(bench.run(), Ok(0));
+    assert_eq!(&bench.dispatched()[2..], ["t3", "t4"]);
+}
+
+#[test]
+fn a_failed_pause_lookup_before_a_launch_reserves_nothing() {
+    let bench = Bench::new(&["t1"], CLAUDE);
+    let run = bench.configuration(None, 1, None).unwrap();
+    let mut controller = Controller::new(&bench.fake, &run).unwrap();
+    controller.resume(None, 1).unwrap();
+    prepare_next(&bench, &mut controller);
+    let marker = bench.directory.join(PAUSE_REQUEST);
+    std::os::unix::fs::symlink(&marker, &marker).unwrap();
+    let (_sender, events) = mpsc::channel();
+    assert!(matches!(
+        controller.next_dispatch(None, 1, &events),
+        Ok(None)
+    ));
+    assert_eq!(controller.stopped.as_ref().unwrap().code, 2);
+    assert_eq!(bench.reservations(), Vec::<PathBuf>::new());
+}
+
+#[test]
+fn a_pause_takes_precedence_over_a_blocked_check() {
+    let mut bench = Bench::new(&["t1", "t2"], CLAUDE);
+    bench.fake.dispatch_release = Some(Default::default());
+    bench.script().blocked.insert("t1".into());
+    std::thread::scope(|scope| {
+        let controller = scope.spawn(|| bench.run());
+        let started = Instant::now();
+        while bench.dispatched().is_empty() {
+            assert!(
+                started.elapsed() < Duration::from_secs(5),
+                "t1 never started"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        pause(&bench.directory).unwrap();
+        let (released, changed) = bench.fake.dispatch_release.as_ref().unwrap();
+        *released.lock().unwrap() = true;
+        changed.notify_all();
+        assert_eq!(controller.join().unwrap(), Ok(PAUSED_EXIT));
+    });
+    assert_eq!(state(&bench), "paused");
+    assert_eq!(
+        bench.rows(),
+        states(&[("t1", "blocked-check"), ("t2", "pending")])
+    );
+    unpause(&bench.directory).unwrap();
+    assert_eq!(bench.run(), Ok(5));
+    assert_eq!(
+        bench.rows(),
+        states(&[("t1", "blocked-check"), ("t2", "mapped")])
+    );
 }
 
 #[test]

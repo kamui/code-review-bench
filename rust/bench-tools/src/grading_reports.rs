@@ -198,12 +198,27 @@ pub fn status(queues: &[Vec<u8>], out: &mut dyn Write) -> Result<()> {
     for argument in queues {
         let queue = PyPath::new(argument);
         let mut line = queue.as_bytes().to_vec();
-        if !exists(&queue.join(b"status.json")) {
-            line.extend_from_slice(b": not started\n");
+        let load = || -> Result<Option<Value>> {
+            let path = queue.join(b"status.json");
+            exists(&path).then(|| read(&path)).transpose()
+        };
+        let mut saved = load()?;
+        // A pause can arrive during this report. The controller saves `paused` only while the marker exists, so a
+        // marker missing after that state was read has been cleared. It saves every reservation before a pause can
+        // create the marker, so a status read after finding the marker counts each session the pause drains.
+        let pause = if crate::regrade::pause_requested(&queue.to_path_buf())
+            .map_err(|message| Failure::new("OSError", message))?
+        {
+            saved = load()?;
+            " | pause requested"
+        } else {
+            ""
+        };
+        let Some(saved) = saved else {
+            line.extend_from_slice(format!(": not started{pause}\n").as_bytes());
             emit(out, &line)?;
             continue;
-        }
-        let saved = read(&queue.join(b"status.json"))?;
+        };
         let mut mapped = 0usize;
         for row in iterate(at(&saved, "batches")?)?.iter() {
             if at(row, "state")?.py_eq(&text("mapped")) {
@@ -234,7 +249,10 @@ pub fn status(queues: &[Vec<u8>], out: &mut dyn Write) -> Result<()> {
         };
         let planned = at(&saved, "plannedBatches")?.py_str();
         let state = at(&saved, "state")?.py_str();
-        let reason = if at(&saved, "reason")?.truthy() {
+        let reason = if state == crate::regrade::PAUSED && pause.is_empty() {
+            " (pause since cleared; start the queue or resume its pipeline when authorized)"
+                .to_string()
+        } else if at(&saved, "reason")?.truthy() {
             format!(" ({})", at(&saved, "reason")?.py_str())
         } else {
             String::new()
@@ -260,7 +278,7 @@ pub fn status(queues: &[Vec<u8>], out: &mut dyn Write) -> Result<()> {
         }
         line.extend_from_slice(
             format!(
-                ": mapped {mapped} of {planned} | {state}{reason}{also} | spent {spent} of ${budget} at list price | in flight {outstanding} | client {client} | {count} run(s), {hours} h, workers {}\n",
+                ": mapped {mapped} of {planned} | {state}{reason}{also}{pause} | spent {spent} of ${budget} at list price | in flight {outstanding} | client {client} | {count} run(s), {hours} h, workers {}\n",
                 workers.join("/")
             )
             .as_bytes(),

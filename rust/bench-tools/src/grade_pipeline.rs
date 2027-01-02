@@ -803,6 +803,16 @@ impl Pipeline {
         }
         let queue = dir.join("queue");
         let saved = queue.join("status.json");
+        let check_pause = || -> R<()> {
+            if crate::regrade::pause_requested(&queue)? {
+                return Err(format!(
+                    "grading queue {} is paused; clear its pause before resuming the pipeline",
+                    shown(&queue)
+                ));
+            }
+            Ok(())
+        };
+        check_pause()?;
         if !saved.exists() || text(&read_json(&saved)?, "state")? != "mapped" {
             self.tool(&[
                 "regrade",
@@ -815,6 +825,7 @@ impl Pipeline {
                 &PIPELINE_WORKERS.to_string(),
             ])?;
         }
+        check_pause()?;
         let status = read_json(&saved)?;
         if text(&status, "state")? != "mapped"
             || field(&status, "outstandingReservations")?.truthy()
