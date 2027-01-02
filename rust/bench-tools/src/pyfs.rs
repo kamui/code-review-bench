@@ -65,20 +65,175 @@ fn resolved(path: &[u8], steps: Steps) -> Result<Vec<u8>, Unresolved> {
     }
 }
 
+/// A link can move away and back while the check runs. Its inode still matches, but we may have
+/// looked for the record when its target was out of use and temporarily gone.
+#[cfg(target_os = "linux")]
+mod movement {
+    use nix::errno::Errno;
+    use nix::sys::inotify::{AddWatchFlags as Events, InitFlags, Inotify, WatchDescriptor};
+    use std::os::fd::AsRawFd;
+
+    // Closing an inotify instance can cost a grace period. Reuse one queue per thread. Only the
+    // watches for the current path are installed, and any event invalidates the whole check.
+    thread_local! {
+        static QUEUE: nix::Result<Inotify> = Inotify::init(InitFlags::IN_CLOEXEC | InitFlags::IN_NONBLOCK);
+    }
+
+    pub(super) struct Watch(WatchDescriptor);
+
+    impl Watch {
+        pub(super) fn new(link: &std::fs::File) -> nix::Result<Self> {
+            let held = format!("/proc/self/fd/{}", link.as_raw_fd());
+            QUEUE.with(|queue| {
+                let queue = queue.as_ref().map_err(|error| *error)?;
+                queue
+                    .add_watch(held.as_str(), Events::IN_MOVE_SELF | Events::IN_ONESHOT)
+                    .map(Self)
+            })
+        }
+
+        pub(super) fn moved(&self) -> bool {
+            QUEUE.with(|queue| {
+                !matches!(
+                    queue
+                        .as_ref()
+                        .map_err(|error| *error)
+                        .and_then(Inotify::read_events),
+                    Err(Errno::EAGAIN)
+                )
+            })
+        }
+    }
+
+    impl Drop for Watch {
+        fn drop(&mut self) {
+            QUEUE.with(|queue| {
+                if let Ok(queue) = queue {
+                    let _ = queue.rm_watch(self.0);
+                    // Discard IN_IGNORED from removing the watch.
+                    let _ = queue.read_events();
+                }
+            });
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+mod movement {
+    use nix::sys::event::{EvFlags, EventFilter, FilterFlag, KEvent, Kqueue};
+    use std::os::fd::AsRawFd;
+
+    pub(super) struct Watch(Kqueue, KEvent);
+
+    impl Watch {
+        pub(super) fn new(link: &std::fs::File) -> nix::Result<Self> {
+            let queue = Kqueue::new()?;
+            let change = KEvent::new(
+                link.as_raw_fd() as usize,
+                EventFilter::EVFILT_VNODE,
+                EvFlags::EV_ADD,
+                FilterFlag::NOTE_RENAME,
+                0,
+                0,
+            );
+            queue.kevent(&[change], &mut [], None)?;
+            Ok(Self(queue, change))
+        }
+
+        pub(super) fn moved(&self) -> bool {
+            let now = nix::libc::timespec {
+                tv_sec: 0,
+                tv_nsec: 0,
+            };
+            !matches!(self.0.kevent(&[], &mut [self.1], Some(now)), Ok(0))
+        }
+    }
+}
+
+/// Inspect a path without asking the system to follow a link. A missing name is meaningful here, so check that
+/// the link we read was not replaced before the inspection finished: its old target may already be gone.
+pub(crate) fn inspect_optional<T>(
+    path: &[u8],
+    steps: Steps,
+    inspect: impl FnOnce(&Path) -> io::Result<T>,
+) -> io::Result<Option<T>> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+
+    // An unlinked inode can be reused within the same timestamp tick. Hold the link itself open so a
+    // second replacement cannot appear to be the first link again.
+    #[cfg(target_os = "macos")]
+    const LINK: i32 = nix::libc::O_SYMLINK | nix::libc::O_EVTONLY | nix::libc::O_NONBLOCK;
+    #[cfg(not(target_os = "macos"))]
+    const LINK: i32 = nix::libc::O_PATH | nix::libc::O_NOFOLLOW;
+
+    #[cfg(target_os = "macos")]
+    const DIRECTORY: i32 = nix::libc::O_EVTONLY | nix::libc::O_DIRECTORY | nix::libc::O_NOFOLLOW;
+    #[cfg(not(target_os = "macos"))]
+    const DIRECTORY: i32 = LINK | nix::libc::O_DIRECTORY;
+
+    // Exchanging a parent can replace a link without moving the link itself. Start watching
+    // each directory before looking up its children, including the last directory we inspect.
+    let mut held = Vec::new();
+    let observe = |path: &Path, link: bool| -> io::Result<()> {
+        let file = std::fs::File::options()
+            .read(true)
+            .custom_flags(if link { LINK } else { DIRECTORY })
+            .open(path)
+            .map_err(io::Error::other)?;
+        // An error setting up the watch (for example, a missing /proc) is never a missing record.
+        let watch = movement::Watch::new(&file).map_err(|error| {
+            io::Error::other(format!("cannot watch {}: {error}", path.display()))
+        })?;
+        held.push((path.to_owned(), file, watch, link));
+        Ok(())
+    };
+    let (resolved, failure) = walk_observed(path, steps, observe, |link| std::fs::read_link(link));
+    let found = match failure {
+        Some(unresolved) if unresolved.error.kind() == io::ErrorKind::NotFound => None,
+        Some(unresolved) => return Err(unresolved.error),
+        None => Some(inspect(os(&resolved))?),
+    };
+    for (path, file, watch, link) in held.iter().rev() {
+        let before = file.metadata()?;
+        let after = std::fs::symlink_metadata(path)?;
+        if watch.moved()
+            || before.is_symlink() != *link
+            || (before.dev(), before.ino()) != (after.dev(), after.ino())
+        {
+            return Err(io::Error::other("a symbolic link changed during the check"));
+        }
+    }
+    Ok(found)
+}
+
 /// Which steps `walk` takes.
 #[derive(Clone, Copy, PartialEq)]
-enum Steps {
+pub(crate) enum Steps {
     /// Any, as Python does: also to a missing part, and from there to what would be its parent.
     Any,
+    /// As in `Any`, but only a missing component can be passed over. An unchecked link could lead elsewhere.
+    AllowMissing,
     /// Those the system takes: to a part that exists, and a `..`, a `.` or the end of `name/` only from a directory. The
     /// first other step ends the walk, so that nothing is looked up below a part that was not found.
     AsTheSystem,
+    /// AsTheSystem, but a final file link may switch between ordinary siblings. The caller
+    /// reads the resolved file without following any further links.
+    Attempt,
 }
 
 /// `resolve`, with the first part that kept the path from being resolved.
 fn walk(
     path: &[u8],
     steps: Steps,
+    read_link: impl FnMut(&Path) -> io::Result<PathBuf>,
+) -> (Vec<u8>, Option<Unresolved>) {
+    walk_observed(path, steps, |_, _| Ok(()), read_link)
+}
+
+fn walk_observed(
+    path: &[u8],
+    steps: Steps,
+    mut observe: impl FnMut(&Path, bool) -> io::Result<()>,
     mut read_link: impl FnMut(&Path) -> io::Result<PathBuf>,
 ) -> (Vec<u8>, Option<Unresolved>) {
     enum Part {
@@ -109,7 +264,7 @@ fn walk(
             Part::Name(name) => name,
         };
         let stays = name.is_empty() || name == b".";
-        if steps == Steps::AsTheSystem
+        if matches!(steps, Steps::AsTheSystem | Steps::Attempt)
             && (stays || name == b"..")
             && let Err(error) = std::fs::metadata(os(&current).join("."))
         {
@@ -130,23 +285,38 @@ fn walk(
         }
         next.extend_from_slice(&name);
         if let Some(known) = seen.get(&next) {
+            if steps != Steps::Any && known.is_none() {
+                let error = io::Error::from_raw_os_error(nix::libc::ELOOP);
+                return (next.clone(), Some(Unresolved { path: next, error }));
+            }
             current = known.clone().unwrap_or_else(|| next.clone());
             continue;
         }
         let target = past_replaced_links(|| {
             let link = os(&next);
             let found = std::fs::symlink_metadata(link)?;
-            found
-                .file_type()
-                .is_symlink()
-                .then(|| read_link(link))
-                .transpose()
+            if steps == Steps::Attempt && rest.is_empty() && found.is_symlink() {
+                // A single file name stays in the directory already under watch. For any
+                // other target, read the link again under watch before taking another step.
+                let target = read_link(link)?;
+                if target.file_name() == Some(target.as_os_str())
+                    && link.with_file_name(&target).symlink_metadata()?.is_file()
+                {
+                    return Ok(Some(target));
+                }
+            }
+            if found.is_dir() || found.is_symlink() {
+                observe(link, found.is_symlink())?;
+            }
+            found.is_symlink().then(|| read_link(link)).transpose()
         });
         let target = match target {
             Ok(target) => target,
             Err(error) => {
                 let path = next.clone();
-                if steps == Steps::AsTheSystem {
+                if matches!(steps, Steps::AsTheSystem | Steps::Attempt)
+                    || (steps == Steps::AllowMissing && error.kind() != io::ErrorKind::NotFound)
+                {
                     return (next, Some(Unresolved { path, error }));
                 }
                 if unresolved.is_none() && is_invalid(&error) {
