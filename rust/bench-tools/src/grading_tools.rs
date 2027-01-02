@@ -1174,7 +1174,12 @@ impl Tools<'_> {
                     return overlay::inspect(self, &path, offset);
                 }
                 let raw = fs::read(&path).map_err(failed)?;
-                let text = pytext::universal_newlines(&String::from_utf8(raw).map_err(failed)?);
+                let text = String::from_utf8(raw).map_err(failed)?;
+                let text = if path == work.join("verdicts.json") {
+                    text
+                } else {
+                    pytext::universal_newlines(&text)
+                };
                 Ok(Value::Str(window(&text, offset, 30000)))
             }
             "run" => execute(self, arguments),

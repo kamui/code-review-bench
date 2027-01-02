@@ -1448,7 +1448,12 @@ fn dispatch_subscription(runner: &Runner, options: &Dispatch, kind: Kind) -> R<O
         )
     } else {
         let (exit, termination) = run_codex(runner, &held, &work, options)?;
-        (exit, termination, client::codex_evidence(&work, &rate))
+        let evidence = if is_astra {
+            client::astra_dispatch_evidence(&work, &rate, termination.is_some())
+        } else {
+            client::codex_evidence(&work, &rate)
+        };
+        (exit, termination, evidence)
     };
     let mut result = subscription_result(kind, evidence, exit_code);
     if is_astra

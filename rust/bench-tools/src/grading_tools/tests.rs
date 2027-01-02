@@ -293,6 +293,10 @@ fn verdict_edits_replace_unique_text_and_apply_together_or_not_at_all() {
     }
     let saved = "{\r\n  \"notes\": \"aaa\"\r\n}\r\n";
     fs::write(&path, saved).unwrap();
+    let inspected = tools
+        .call("inspect", &json(r#"{"path":"verdicts.json"}"#))
+        .unwrap();
+    assert_eq!(inspected.as_str(), Some(saved));
     assert!(denial(edit(Value::Array(vec![pair("aa", "b")]))).contains("more than once"));
     assert_eq!(fs::read_to_string(&path).unwrap(), saved);
     edit(Value::Array(vec![pair("aaa", "")])).unwrap();

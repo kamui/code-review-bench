@@ -1156,7 +1156,7 @@ fn grading_rows(root: &PyPath) -> Result<Vec<Value>> {
         row.push(("ended_at", completed.clone()));
         row.push(("seconds", seconds(&dispatched, &completed)?));
         let usage = optional(get(&record, "usage")?);
-        let cost = if usage.truthy() {
+        let cost = if usage.truthy() && !matches!(get(&usage, "high")?, Some(Value::Null)) {
             optional(get(&usage, "priced_total_usd")?)
         } else {
             Value::Null

@@ -12,7 +12,7 @@ pub(crate) use review::known_problem;
 
 use crate::pyjson::{Object, Value};
 use crate::regrade::{
-    PIPELINE_WORKERS, Usd, check_astra, checked, digest, field, indented, list, optional,
+    PIPELINE_WORKERS, Usd, check_astra_settings, checked, digest, field, indented, list, optional,
     quota_stop_percent, read_json, shown, text,
 };
 use crate::{claims, clean_context, current_grading};
@@ -256,9 +256,7 @@ fn validate(auth: &Value, dir: &Path) -> R<()> {
         return Err("require a positive standing budget for adjudication".into());
     }
     quota_stop_percent(auth, f64::NAN)?;
-    if model == ASTRA_63 {
-        check_astra(auth)?;
-    }
+    check_astra_settings(auth)?;
     check_directory(auth, dir)?;
     local(text(auth, "round")?)?;
     field(auth, "runtimes")?;

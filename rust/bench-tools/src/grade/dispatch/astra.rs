@@ -12,6 +12,7 @@ const MAX_EVENT_BYTES: usize = 1024 * 1024;
 
 pub(super) struct Watchdog {
     stdout: File,
+    offset: u64,
     line: Vec<u8>,
     oversized: bool,
     start: Instant,
@@ -24,6 +25,7 @@ impl Watchdog {
     pub(super) fn new(stdout: File, now: Instant, inactivity: Duration, overall: Duration) -> Self {
         Self {
             stdout,
+            offset: 0,
             line: Vec::new(),
             oversized: false,
             start: now,
@@ -38,18 +40,29 @@ impl Watchdog {
             return Ok(Some(OVERALL_TIMEOUT));
         }
         let mut buffer = [0; 64 * 1024];
-        let read = self.stdout.read(&mut buffer)?;
-        for part in buffer[..read].split_inclusive(|byte| *byte == b'\n') {
-            self.oversized |= self.line.len() + part.len() > MAX_EVENT_BYTES;
-            if !self.oversized {
-                self.line.extend_from_slice(part);
+        let end = self.stdout.metadata()?.len();
+        while self.offset < end {
+            if self.start.elapsed() >= self.overall {
+                return Ok(Some(OVERALL_TIMEOUT));
             }
-            if part.ends_with(b"\n") {
-                if !self.oversized && progress(&self.line) {
-                    self.last_progress = now;
+            let length = (end - self.offset).min(buffer.len() as u64) as usize;
+            let read = self.stdout.read(&mut buffer[..length])?;
+            if read == 0 {
+                break;
+            }
+            self.offset += read as u64;
+            for part in buffer[..read].split_inclusive(|byte| *byte == b'\n') {
+                self.oversized |= self.line.len() + part.len() > MAX_EVENT_BYTES;
+                if !self.oversized {
+                    self.line.extend_from_slice(part);
                 }
-                self.line.clear();
-                self.oversized = false;
+                if part.ends_with(b"\n") {
+                    if !self.oversized && progress(&self.line) {
+                        self.last_progress = now;
+                    }
+                    self.line.clear();
+                    self.oversized = false;
+                }
             }
         }
         Ok((now.duration_since(self.last_progress) >= self.inactivity).then_some(INACTIVITY))
@@ -142,6 +155,25 @@ mod tests {
         assert_eq!(watchdog.termination(start + secs(9)).unwrap(), None);
         assert_eq!(
             watchdog.termination(start + secs(10)).unwrap(),
+            Some(INACTIVITY)
+        );
+    }
+
+    #[test]
+    fn a_complete_event_larger_than_one_read_extends_the_deadline() {
+        let (_dir, mut output, reader) = log();
+        let start = Instant::now();
+        let secs = Duration::from_secs;
+        let mut watchdog = Watchdog::new(reader, start, secs(10), secs(25));
+        writeln!(
+            output,
+            r#"{{"type":"item.completed","item":{{"type":"mcp_tool_call","arguments":"{}"}}}}"#,
+            "x".repeat(150 * 1024)
+        )
+        .unwrap();
+        assert_eq!(watchdog.termination(start + secs(10)).unwrap(), None);
+        assert_eq!(
+            watchdog.termination(start + secs(20)).unwrap(),
             Some(INACTIVITY)
         );
     }

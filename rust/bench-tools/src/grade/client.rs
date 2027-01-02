@@ -1538,15 +1538,50 @@ fn allowed_call(payload: &Value) -> bool {
 
 /// The Codex session's root id, models, subagents, tool audit and priced usage from its saved rollouts.
 pub fn codex_evidence(work: &Path, rate: &Value) -> S<Value> {
-    let paths = rollouts(&work.join("home/.codex/sessions"))?;
+    codex_evidence_from(work, rate, false, false)
+}
+
+pub(super) fn astra_dispatch_evidence(work: &Path, rate: &Value, interrupted: bool) -> S<Value> {
+    codex_evidence_from(work, rate, true, interrupted)
+}
+
+fn codex_evidence_from(
+    work: &Path,
+    rate: &Value,
+    allow_unpriced: bool,
+    interrupted: bool,
+) -> S<Value> {
+    let mut paths = rollouts(&work.join("home/.codex/sessions"))?;
     let mut problems = std::collections::BTreeSet::new();
     let mut metas = Vec::new();
     let mut saw_context = false;
     let mut malformed_verdict_edit = false;
     let astra = get_str(rate, "model") == Some(ASTRA_63);
-    for path in &paths {
+    let mut metering_snapshot = None;
+    for (index, path) in paths.iter_mut().enumerate() {
         let mut meta = Value::Object(Object::default());
-        let raw = String::from_utf8(read(path)?).map_err(|error| error.to_string())?;
+        let bytes = read(path)?;
+        // A killed writer can leave a partial last record. Meter the complete records without changing the evidence.
+        let raw = if interrupted && !bytes.ends_with(b"\n") {
+            let end = bytes
+                .iter()
+                .rposition(|&byte| byte == b'\n')
+                .map_or(0, |at| at + 1);
+            if metering_snapshot.is_none() {
+                metering_snapshot = Some(Scratch::new("codex-rollout-meter-")?);
+            }
+            let snapshot = metering_snapshot
+                .as_ref()
+                .unwrap()
+                .0
+                .join(format!("rollout-{index}.jsonl"));
+            write(&snapshot, &bytes[..end])?;
+            *path = snapshot;
+            &bytes[..end]
+        } else {
+            &bytes
+        };
+        let raw = std::str::from_utf8(raw).map_err(|error| error.to_string())?;
         for line in raw.lines() {
             let record = parse(line.as_bytes())?;
             let payload = get(&record, "payload")
@@ -1583,7 +1618,7 @@ pub fn codex_evidence(work: &Path, rate: &Value) -> S<Value> {
                     };
                     let arguments = || {
                         get_str(&payload, "arguments")
-                            .and_then(|raw| pyjson::loads(raw, Duplicates::Refuse).ok())
+                            .and_then(|raw| pyjson::loads(raw, Duplicates::KeepLast).ok())
                     };
                     match tool {
                         Some("edit_verdicts") => {
@@ -1671,7 +1706,7 @@ pub fn codex_evidence(work: &Path, rate: &Value) -> S<Value> {
             _ => return Err(String::from_utf8_lossy(&metered.stderr).trim().to_string()),
         }
     };
-    if matches!(amount, Value::Null) && !astra {
+    if matches!(amount, Value::Null) && !allow_unpriced {
         problems.insert("no billed Codex request usage found".to_string());
     }
     Ok(object(vec![

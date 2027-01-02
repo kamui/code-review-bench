@@ -738,9 +738,26 @@ pub(crate) fn quota_stop_percent(authorization: &Value, default: f64) -> R<f64> 
         .ok_or_else(|| "quotaStopPercent must be a number above 0 and at most 100".into())
 }
 
-/// Refuse an Astra 6.3 authorization that leaves out a limit its unbounded sessions need.
-pub(crate) fn check_astra(authorization: &Value) -> R<()> {
+/// Validate the authorization's Astra-only settings.
+pub(crate) fn check_astra_settings(authorization: &Value) -> R<()> {
     let grader = field(authorization, "grader")?;
+    if text(grader, "model")? != client::ASTRA_63 {
+        for (object, field) in [
+            (grader, "inactivityTimeoutSeconds"),
+            (authorization, "astraRecoveryRetriesPerBatch"),
+        ] {
+            if object
+                .as_object()
+                .is_some_and(|object| object.get(field).is_some())
+            {
+                return Err(format!(
+                    "{field} is only supported for {}",
+                    client::ASTRA_63
+                ));
+            }
+        }
+        return Ok(());
+    }
     if text(grader, "effort")? != client::PRODUCTION_EFFORT
         || optional(grader, "cliVersion").and_then(Value::as_str) != Some(client::ASTRA_63_CLI)
     {
@@ -1191,6 +1208,7 @@ impl<'e> Controller<'e> {
             );
         }
         let cap = authorized_cap(value)?;
+        check_astra_settings(value)?;
         let grader = Grader::of(value)?;
         let stop_percent = quota_stop_percent(value, QUOTA_STOP_PERCENT)?;
         if grader.kind() == Kind::Antigravity
@@ -1203,7 +1221,6 @@ impl<'e> Controller<'e> {
         }
         let expected = run.expected_cli_version.as_deref();
         let (retries_per_batch, max_retries) = if grader.model == client::ASTRA_63 {
-            check_astra(value)?;
             if expected.is_some_and(|version| version != client::ASTRA_63_CLI) {
                 return Err(format!(
                     "{} requires Codex CLI {}",
@@ -1979,9 +1996,12 @@ impl<'e> Controller<'e> {
             && list(record, "models_observed")?
                 .iter()
                 .all(|model| model.as_str() == Some(client::ASTRA_63));
+        if !eligible {
+            return Ok(false);
+        }
         let disposition = attempt.join("disposition.json");
         let receipt = attempt.join("work/dispatch.json");
-        if eligible && !exists(&disposition)? {
+        if !exists(&disposition)? {
             let decision: Object = [
                 ("decision", string("retry")),
                 ("kind", string(kind)),
@@ -1994,12 +2014,12 @@ impl<'e> Controller<'e> {
             .collect();
             create_new(&disposition, &indented(&Value::Object(decision)))?;
         }
+        if !astra_retry_recorded(attempt, kind)? {
+            return Ok(false);
+        }
         let evidence = self.effects.archive(&self.root, attempt, &self.archives)?;
         let archived = read_json(&checked(&self.root, &evidence)?)?;
         checked(&self.root, field(&archived, "archive")?)?;
-        if !eligible || !astra_retry_recorded(attempt, kind)? {
-            return Ok(false);
-        }
         say(&format!("Retrying {} ({kind})", self.label(index)));
         self.queue_replacement(index, attempt)?;
         Ok(true)
@@ -2026,21 +2046,25 @@ impl<'e> Controller<'e> {
             return Ok(());
         }
         let failures = self.prior_astra_failures(attempt)?;
-        match failures.as_slice() {
-            [] => Ok(()),
-            [(prior, kind)]
-                if self.astra_recovery
-                    && attempt_number(prior).and_then(|number| number.checked_add(1))
-                        == attempt_number(attempt)
-                    && astra_retry_recorded(prior, kind)? =>
-            {
-                Ok(())
-            }
-            _ => Err(format!(
-                "no Astra recovery authorization remains for {}",
-                shown(attempt)
-            )),
+        if failures.is_empty() {
+            return Ok(());
         }
+        if let [(prior, kind)] = failures.as_slice()
+            && self.astra_recovery
+            && astra_retry_recorded(prior, kind)?
+            && let Some(number) = attempt_number(prior).and_then(|number| number.checked_add(1))
+            && (attempt_number(attempt) == Some(number) || {
+                let replacement = prior.with_file_name(format!("attempt-{number}"));
+                exists(&replacement.join("reservation.json"))?
+                    && exists(&replacement.join("work/dispatch.json"))?
+            })
+        {
+            return Ok(());
+        }
+        Err(format!(
+            "no Astra recovery authorization remains for {}",
+            shown(attempt)
+        ))
     }
 
     /// Whether a failed session is one known to pass and gets its next attempt: the session exited with an error,
@@ -2916,9 +2940,10 @@ fn astra_retry_recorded(attempt: &Path, kind: &str) -> R<bool> {
         return Ok(false);
     }
     let disposition = read_json(&path)?;
-    Ok(text(&disposition, "decision")? == "retry"
-        && text(&disposition, "kind")? == kind
-        && text(&disposition, "dispatchSha256")? == digest(&attempt.join("work/dispatch.json"))?)
+    let saved = |name| optional(&disposition, name).and_then(Value::as_str);
+    Ok(saved("decision") == Some("retry")
+        && saved("kind") == Some(kind)
+        && saved("dispatchSha256") == Some(digest(&attempt.join("work/dispatch.json"))?.as_str()))
 }
 
 /// Archive an attempt's evidence under `archives`; the reference to its `evidence.json`.

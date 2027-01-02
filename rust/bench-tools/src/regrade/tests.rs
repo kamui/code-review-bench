@@ -1822,10 +1822,56 @@ fn astra_recovery_is_opt_in_and_never_maps_the_failed_attempt() {
         "600"
     );
     assert_eq!(bench.fake.calls("map"), Vec::<Vec<String>>::new());
+    assert!(
+        !bench
+            .root
+            .join("queue/archives/r1/t1/attempt-1/evidence.tar.gz")
+            .exists()
+    );
+    assert!(bench.attempt("t1", 1).join("work/dispatch.json").is_file());
     assert!(!bench.attempt("t1", 2).exists());
     std::fs::create_dir_all(bench.attempt("t1", 2)).unwrap();
     assert_eq!(bench.run(), Ok(2));
     assert_eq!(bench.dispatched(), ["t1"]);
+}
+
+#[test]
+fn a_successful_astra_recovery_does_not_block_a_later_command_check_retry() {
+    let bench = astra_recovery_queue(1);
+    bench
+        .script()
+        .astra_failures
+        .insert("t1".into(), (1, astra::MALFORMED_EDIT));
+    bench.script().blocked.insert("t1".into());
+    assert_eq!(bench.run(), Ok(5));
+    assert_eq!(bench.dispatched(), ["t1", "t1"]);
+    assert_eq!(bench.rows(), states(&[("t1", "blocked-check")]));
+    std::fs::create_dir_all(bench.attempt("t1", 3)).unwrap();
+    bench.script().blocked.clear();
+    assert_eq!(bench.run(), Ok(0));
+    assert_eq!(bench.dispatched(), ["t1", "t1", "t1"]);
+    assert_eq!(bench.rows(), states(&[("t1", "mapped")]));
+}
+
+#[test]
+fn queue_authorizations_reject_astra_only_fields_for_other_models() {
+    for (authorization, field) in [
+        (
+            format!(r#"{CLAUDE}, "astraRecoveryRetriesPerBatch": null"#),
+            "astraRecoveryRetriesPerBatch",
+        ),
+        (
+            CLAUDE.replace(
+                r#""effort": "high""#,
+                r#""effort": "high", "inactivityTimeoutSeconds": 600"#,
+            ),
+            "inactivityTimeoutSeconds",
+        ),
+    ] {
+        let bench = Bench::new(&["t1"], &authorization);
+        assert!(bench.run().unwrap_err().contains(field));
+        assert!(!bench.directory.join("client.json").exists());
+    }
 }
 
 #[test]
