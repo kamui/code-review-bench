@@ -166,27 +166,36 @@ pub(crate) fn inspect_optional<T>(
     #[cfg(not(target_os = "macos"))]
     const LINK: i32 = nix::libc::O_PATH | nix::libc::O_NOFOLLOW;
 
-    let mut links = Vec::new();
-    let (resolved, failure) = walk(path, steps, |link| {
-        let held = std::fs::File::options()
+    #[cfg(target_os = "macos")]
+    const DIRECTORY: i32 = nix::libc::O_EVTONLY | nix::libc::O_DIRECTORY | nix::libc::O_NOFOLLOW;
+    #[cfg(not(target_os = "macos"))]
+    const DIRECTORY: i32 = LINK | nix::libc::O_DIRECTORY;
+
+    // Exchanging a parent can replace a link without moving the link itself. Start watching
+    // each directory before looking up its children, including the last directory we inspect.
+    let mut held = Vec::new();
+    let observe = |path: &Path, link: bool| -> io::Result<()> {
+        let file = std::fs::File::options()
             .read(true)
-            .custom_flags(LINK)
-            .open(link)?;
+            .custom_flags(if link { LINK } else { DIRECTORY })
+            .open(path)
+            .map_err(io::Error::other)?;
         // An error setting up the watch (for example, a missing /proc) is never a missing record.
-        let watch = movement::Watch::new(&held).map_err(io::Error::other)?;
-        links.push((link.to_owned(), held, watch));
-        std::fs::read_link(link)
-    });
+        let watch = movement::Watch::new(&file).map_err(io::Error::other)?;
+        held.push((path.to_owned(), file, watch, link));
+        Ok(())
+    };
+    let (resolved, failure) = walk_observed(path, steps, observe, |link| std::fs::read_link(link));
     let found = match failure {
         Some(unresolved) if unresolved.error.kind() == io::ErrorKind::NotFound => None,
         Some(unresolved) => return Err(unresolved.error),
         None => Some(inspect(os(&resolved))?),
     };
-    for (link, held, watch) in &links {
-        let before = held.metadata()?;
-        let after = std::fs::symlink_metadata(link)?;
+    for (path, file, watch, link) in held.iter().rev() {
+        let before = file.metadata()?;
+        let after = std::fs::symlink_metadata(path)?;
         if watch.moved()
-            || !before.is_symlink()
+            || before.is_symlink() != *link
             || (before.dev(), before.ino()) != (after.dev(), after.ino())
         {
             return Err(io::Error::other("a symbolic link changed during the check"));
@@ -211,6 +220,15 @@ pub(crate) enum Steps {
 fn walk(
     path: &[u8],
     steps: Steps,
+    read_link: impl FnMut(&Path) -> io::Result<PathBuf>,
+) -> (Vec<u8>, Option<Unresolved>) {
+    walk_observed(path, steps, |_, _| Ok(()), read_link)
+}
+
+fn walk_observed(
+    path: &[u8],
+    steps: Steps,
+    mut observe: impl FnMut(&Path, bool) -> io::Result<()>,
     mut read_link: impl FnMut(&Path) -> io::Result<PathBuf>,
 ) -> (Vec<u8>, Option<Unresolved>) {
     enum Part {
@@ -272,11 +290,10 @@ fn walk(
         let target = past_replaced_links(|| {
             let link = os(&next);
             let found = std::fs::symlink_metadata(link)?;
-            found
-                .file_type()
-                .is_symlink()
-                .then(|| read_link(link))
-                .transpose()
+            if found.is_dir() || found.is_symlink() {
+                observe(link, found.is_symlink())?;
+            }
+            found.is_symlink().then(|| read_link(link)).transpose()
         });
         let target = match target {
             Ok(target) => target,

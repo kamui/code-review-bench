@@ -699,7 +699,12 @@ fn diagnosis_rows(run_dir: &PyPath) -> R<Vec<(PyPath, Object)>> {
     let files = files::Files::default();
     for name in names {
         let path = directory.join(&name);
-        let row = match files.read(&path).and_then(|contents| contents.document()) {
+        // Validate the links after reading, before treating invalid JSON as no diagnosis.
+        let read = inspect(&path, &path, pyfs::Steps::AsTheSystem, |resolved| {
+            Ok(files.read_resolved(&PyPath::new(resolved.as_os_str().as_encoded_bytes())))
+        })?
+        .ok_or_else(|| cannot_read(path.as_bytes(), "listed diagnosis is missing"))?;
+        let row = match read.and_then(|contents| contents.document()) {
             Ok(row) => row,
             Err(Raised::Value(_)) => continue,
             Err(other) => return Err(unreadable(&path, other)),
@@ -954,16 +959,28 @@ fn about(path: &PyPath, reason: &str) -> Vec<u8> {
 
 /// Check the path admitted by local(), including its treatment of missing/.., while watching the links
 /// that led there. Once a file has been found, even a missing file at pinning time is an error.
-fn checked_usage(root: &Root, usage: &PyPath) -> R<Option<PyPath>> {
+fn checked_usage(root: &Root, usage: &PyPath) -> R<Option<Value>> {
     let path = root.local(usage.as_bytes())?;
     let name = root.path.join(usage.as_bytes());
-    let present = inspect(&name, &name, pyfs::Steps::AllowMissing, |resolved| {
+    let pin = inspect(&name, &name, pyfs::Steps::AllowMissing, |resolved| {
         if resolved != path.to_path_buf() {
             return Err(std::io::Error::other("usage path changed"));
         }
-        Ok(resolved_entry(resolved)?.is_some_and(|file| file.is_file()))
+        Ok(resolved_entry(resolved)?
+            .is_some_and(|file| file.is_file())
+            .then(|| root.pin_file(&path)))
     })?;
-    Ok((present == Some(true)).then_some(path))
+    pin.flatten().transpose()
+}
+
+/// An attempt directory can become inactive after discovery, even if it still has an
+/// attempt.json. Check the directory again around each read. The record reader handles
+/// replacement of the final file link itself.
+fn in_attempt<T>(path: &PyPath, read: impl Fn() -> R<T>) -> R<T> {
+    inspect(&parent_of(path), path, pyfs::Steps::AsTheSystem, |_| {
+        Ok(read())
+    })?
+    .ok_or_else(|| cannot_read(path.as_bytes(), "listed attempt directory is missing"))?
 }
 
 /// `attempt_facts(path, record, root)`: an attempt's pins, admission and completion. A voided attempt is excluded
@@ -999,7 +1016,7 @@ fn attempt_facts(
         root.resolve_pin(&pin)?;
     }
     let usage = beside(root, path, item(item(record, "usage")?, "requests")?)?;
-    let usage_path = checked_usage(root, &usage)?;
+    let usage = checked_usage(root, &usage)?;
     let disposition = item(record, "disposition")?;
     let filed_valid = is(disposition, "valid completed");
     if filed_valid {
@@ -1021,15 +1038,9 @@ fn attempt_facts(
     let identifier = concat_text(&prefix, item(record, "attempt_id")?)?;
     let mut facts = Object::default();
     facts.insert("id".into(), Value::Str(identifier));
-    facts.insert("record".into(), root.pin_file(path)?);
+    facts.insert("record".into(), in_attempt(path, || root.pin_file(path))?);
     facts.insert("review".into(), review);
-    facts.insert(
-        "usage".into(),
-        match usage_path {
-            Some(usage) => root.pin_file(&usage)?,
-            None => Value::Null,
-        },
-    );
+    facts.insert("usage".into(), usage.unwrap_or(Value::Null));
     facts.insert(
         "admission".into(),
         obj(vec![
@@ -1110,8 +1121,18 @@ fn attempt_paths(run_dir: &PyPath) -> R<Vec<PyPath>> {
         let directory = attempts.join(&name);
         let path = directory.join(b"attempt.json");
         let present = inspect(&directory, &path, pyfs::Steps::AsTheSystem, |resolved| {
-            Ok(resolved_entry(resolved)?.is_some_and(|file| file.is_dir())
-                && entry(&resolved.join("attempt.json"))?.is_some())
+            use nix::fcntl::{AtFlags, OFlag, open};
+            use nix::sys::stat::{Mode, fstatat};
+            if !resolved_entry(resolved)?.is_some_and(|file| file.is_dir()) {
+                return Ok(false);
+            }
+            let flags = OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC;
+            let parent = open(resolved, flags, Mode::empty())?;
+            match fstatat(&parent, "attempt.json", AtFlags::AT_SYMLINK_NOFOLLOW) {
+                Ok(_) => Ok(true),
+                Err(nix::errno::Errno::ENOENT) => Ok(false),
+                Err(error) => Err(error.into()),
+            }
         })?;
         if present == Some(true) {
             found.push(path);
@@ -1233,7 +1254,7 @@ pub fn inventory_from(root: &Root, registry_name: &[u8]) -> R<Value> {
             )?;
             let mut records = Vec::new();
             for path in attempt_paths(&run_dir)? {
-                let record = root.json(&path)?;
+                let record = in_attempt(&path, || root.json(&path))?;
                 let problems = root.problems("attempt", &record)?;
                 require(problems.is_empty(), about(&path, &problems.join("; ")))?;
                 let directory = name_of(parent_of(&path).as_bytes()).to_vec();
@@ -4648,6 +4669,106 @@ mod tests {
     }
 
     #[test]
+    fn inventory_never_reads_an_inactive_diagnosis_or_usage() {
+        let void =
+            r#"{"predecessor":"a","cause":"owner-voided","reason":"void","ruled_by":"owner"}"#;
+        let root = repository("inactive-record", &[("a/d.json", void), ("b/d.json", void)]);
+        let directory = root.path.to_path_buf();
+        let link = directory.join("deviations");
+        let usage = PyPath::new(b"deviations/d.json");
+        let (mut current, mut next) = ("a", "b");
+        let hash = sha256::hex_digest(void.as_bytes());
+        during_replacement(
+            || {
+                std::fs::write(directory.join(next).join("d.json"), void).unwrap();
+                replace_link(&link, next);
+                std::fs::write(directory.join(current).join("d.json"), "{}").unwrap();
+                std::mem::swap(&mut current, &mut next);
+            },
+            || {
+                let (mut diagnoses, mut pins) = (0, 0);
+                for _ in 0..2_000 {
+                    match voided(&root.path, |_| true) {
+                        Ok(found) => {
+                            assert_eq!(found, [("a".into(), OWNER_VOIDED)]);
+                            diagnoses += 1;
+                        }
+                        Err(Failure::Input(message)) => assert!(message.contains("deviations")),
+                        Err(other) => panic!("{other:?}"),
+                    }
+                    match checked_usage(&root, &usage) {
+                        Ok(pin) => {
+                            assert!(is(item(&pin.unwrap(), "sha256").unwrap(), &hash));
+                            pins += 1;
+                        }
+                        Err(Failure::Input(message)) => assert!(message.contains("d.json")),
+                        Err(other) => panic!("{other:?}"),
+                    }
+                }
+                assert!(diagnoses > 0 && pins > 0);
+            },
+        );
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn inventory_detects_an_exchange_of_the_directory_holding_a_link() {
+        let root = repository(
+            "returning-parent",
+            &[
+                ("a/attempt.json", ""),
+                ("b/attempt.json", ""),
+                ("attempts/other", ""),
+                ("replacement/other", ""),
+            ],
+        );
+        let directory = root.path.to_path_buf();
+        let attempts = directory.join("attempts");
+        let replacement = directory.join("replacement");
+        replace_link(&attempts.join("item"), "../a");
+        replace_link(&replacement.join("item"), "../b");
+        let link = root.path.join(b"attempts/item");
+        let result = pyfs::inspect_optional(link.as_bytes(), pyfs::Steps::AsTheSystem, |target| {
+            let aside = directory.join("aside");
+            let inactive = directory.join("inactive");
+            std::fs::rename(&attempts, &aside)?;
+            std::fs::rename(&replacement, &attempts)?;
+            std::fs::rename(target, &inactive)?;
+            assert!(link.join(b"attempt.json").is_file());
+            let present = target.join("attempt.json").try_exists()?;
+            std::fs::rename(&inactive, target)?;
+            std::fs::rename(&attempts, &replacement)?;
+            std::fs::rename(&aside, &attempts)?;
+            Ok(present)
+        });
+        assert!(result.is_err(), "{result:?}");
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn inventory_retries_an_attempt_directory_exchanged_for_a_link() {
+        let root = repository(
+            "directory-to-link",
+            &[("a/attempt.json", "live"), ("b/attempt.json", "live")],
+        );
+        let directory = root.path.to_path_buf();
+        let path = root.path.join(b"a/attempt.json");
+        let checks = std::cell::Cell::new(0);
+        let result = in_attempt(&path, || {
+            if checks.replace(checks.get() + 1) == 0 {
+                // Simulate a lookup that had already opened the old directory.
+                std::fs::rename(directory.join("a"), directory.join("old")).unwrap();
+                replace_link(&directory.join("a"), "b");
+                return Ok("inactive".to_owned());
+            }
+            Ok(std::fs::read_to_string(path.to_path_buf()).unwrap())
+        });
+        assert_eq!(result.as_deref(), Ok("live"));
+        assert_eq!(checks.get(), 2);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
     fn inventory_refuses_a_miss_after_two_replacements_of_a_link() {
         let root = repository(
             "reused-link",
@@ -4737,13 +4858,14 @@ mod tests {
         );
         let directory = root.path.to_path_buf();
         let usage = PyPath::new(b"missing/../usage.json");
-        assert_eq!(
-            checked_usage(&root, &usage).unwrap(),
-            Some(root.path.join(b"usage.json"))
-        );
-        assert_eq!(
-            checked_usage(&root, &PyPath::new(b"missing")).unwrap(),
-            None
+        assert!(eq(
+            &checked_usage(&root, &usage).unwrap().unwrap(),
+            &pin("usage.json", "")
+        ));
+        assert!(
+            checked_usage(&root, &PyPath::new(b"missing"))
+                .unwrap()
+                .is_none()
         );
         assert!(matches!(
             checked_usage(&root, &PyPath::new(b"../other")),
