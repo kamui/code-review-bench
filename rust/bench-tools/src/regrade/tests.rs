@@ -2682,6 +2682,72 @@ fn the_audit_counts_an_astra_launch_whose_archive_directory_was_lost() {
 }
 
 #[test]
+fn the_audit_counts_an_astra_launch_from_any_surviving_history() {
+    for kept in [
+        &["preflight", "dispatch.sha256"][..],
+        &["preflight"],
+        &["dispatch.sha256"],
+    ] {
+        let bench = astra_round(&["t1", "t2"]);
+        assert_eq!(bench.run(), Ok(0));
+        let archives = bench.root.join("queue/archives");
+        std::fs::remove_dir_all(archives.join("r1/t2/attempt-1")).unwrap();
+        let history = archives
+            .join(".astra-queues")
+            .join(format!("{}.history", digest(&bench.authorization).unwrap()))
+            .join("r1/t2/attempt-1");
+        for path in entries(&history).unwrap() {
+            if !kept.contains(&path.file_name().unwrap().to_str().unwrap()) {
+                std::fs::remove_file(path).unwrap();
+            }
+        }
+        assert_eq!(entries(&history).unwrap().len(), kept.len());
+        let group = astra_audit(&bench);
+        assert_eq!(count(&group, "sessions"), Ok(2), "{kept:?}");
+        assert!(matches!(field(&group, "total_cost_usd"), Ok(Value::Null)));
+    }
+}
+
+#[test]
+fn the_audit_matches_an_archived_session_to_the_launch_it_reserved() {
+    let bench = astra_round(&["t1", "t2"]);
+    assert_eq!(bench.run(), Ok(0));
+    let archives = bench.root.join("queue/archives");
+
+    // Refused launches of other queues share the paid attempt's path, whatever order the histories are read in.
+    std::fs::remove_file(archives.join("r1/t1/attempt-1/reservation.json")).unwrap();
+    for queue in 0..8 {
+        let history = archives.join(format!(".astra-queues/{queue}.history/r1/t1/attempt-1"));
+        write(&history.join("reservation.sha256"), "other");
+        write(&history.join("preflight"), "refused other");
+    }
+    let group = astra_audit(&bench);
+    assert_eq!(count(&group, "sessions"), Ok(2));
+    assert_eq!(
+        Usd::of(field(&group, "total_cost_usd").unwrap()).unwrap(),
+        Usd::ONE.times(2)
+    );
+
+    // Another grader archives its own session where this queue's was lost.
+    std::fs::remove_dir_all(archives.join("r1/t2/attempt-1")).unwrap();
+    let other = bench.root.join("other/r1/t2/attempt-1");
+    write(
+        &other.join("reservation.json"),
+        r#"{"maxBudgetUsd": 3, "authorizationSha256": "other"}"#,
+    );
+    write(
+        &other.join("work/dispatch.json"),
+        r#"{"model": "m", "effort": "high", "usage": {"high": 1, "priced_total_usd": 1}}"#,
+    );
+    write(&other.join("work/reviews/review-1.md"), "review\n");
+    archive(&bench.root, &other, &archives).unwrap();
+    let group = astra_audit(&bench);
+    assert_eq!(text(&group, "model"), Ok(client::ASTRA_63));
+    assert_eq!(count(&group, "sessions"), Ok(2));
+    assert!(matches!(field(&group, "total_cost_usd"), Ok(Value::Null)));
+}
+
+#[test]
 fn astra_rebuilds_a_lost_recovery_archive_only_from_the_same_evidence() {
     let bench = pending_astra_recovery();
     let archive = bench.root.join("queue/archives/r1/t1/attempt-1");
@@ -2881,17 +2947,21 @@ fn astra_never_maps_a_filed_batch_again_to_repair_its_evidence() {
     assert_eq!(bench.run(), Ok(2));
     assert_eq!(bench.fake.calls("map").len(), 1);
 
+    let refused = || {
+        assert_eq!(bench.run(), Ok(2));
+        assert!(
+            reason(&bench).contains("mapping evidence is missing or changed"),
+            "{}",
+            reason(&bench)
+        );
+    };
     std::fs::remove_dir_all(&pruning).unwrap();
+    refused();
     write(&pruning, "{}");
     let log = bench.attempt("t1", 1).join("map.log");
     let mapped = std::fs::read(&log).unwrap();
     write(&log, "another mapping\n");
-    assert_eq!(bench.run(), Ok(2));
-    assert!(
-        reason(&bench).contains("mapping evidence changed"),
-        "{}",
-        reason(&bench)
-    );
+    refused();
     std::fs::write(&log, mapped).unwrap();
     assert_eq!(bench.run(), Ok(0), "{}", reason(&bench));
     assert_eq!(bench.fake.calls("map").len(), 1);

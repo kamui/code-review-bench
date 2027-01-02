@@ -26,7 +26,7 @@ use std::time::Duration;
 pub const QUOTA_STOPPED: &str = "quota-stopped";
 const BLOCKED_CHECK: &str = "blocked-check";
 const DISPATCH_PANICKED: &str = "dispatch-panicked";
-/// The row field naming a successful mapping's log until `mapEvidence` pins it.
+/// The row field naming a successful mapping's log until `mapEvidence` pins every file it lists.
 const UNPINNED_MAP_LOG: &str = "unpinnedMapLog";
 const QUOTA_STOP_PERCENT: f64 = 95.0;
 /// Where a reading holds when the stored ChatGPT sign-in expires, in Unix seconds.
@@ -2291,14 +2291,20 @@ impl<'e> Controller<'e> {
             let (pins, outcome) = map_evidence(&mapped, &mapped.join(unpinned));
             outcome?;
             let saved = self.rows[index].get("mapEvidence");
+            let kept = |saved: &Value| {
+                pins.iter().any(|pin| {
+                    text(pin, "path") == text(saved, "path")
+                        && (optional(saved, "sha256").is_none() || pin.py_eq(saved))
+                })
+            };
             if !saved
                 .and_then(Value::as_array)
                 .unwrap_or_default()
                 .iter()
-                .all(|saved| pins.iter().any(|pin| pin.py_eq(saved)))
+                .all(kept)
             {
                 return Err(format!(
-                    "mapping evidence changed since it was pinned: {}",
+                    "mapping evidence is missing or changed since the batch was mapped: {}",
                     shown(&mapped)
                 ));
             }
@@ -2585,6 +2591,16 @@ impl<'e> Controller<'e> {
         let disposition = attempt.join("disposition.json");
         let receipt = attempt.join("work/dispatch.json");
         if !exists(&disposition)? {
+            let pin = self.astra_evidence_pin(attempt)?;
+            // Listed before the rollouts are checked, so the pin can't omit one that is lost in between.
+            let files = if exists(&pin)? {
+                None
+            } else {
+                let path = PyPath::new(pytext::os_bytes(attempt.as_os_str()));
+                let files = grading_reports::attempt_inventory(&path)
+                    .map_err(|failure| format!("{}: {}", shown(attempt), failure.line()))?;
+                Some(files)
+            };
             let rollouts = client::rollout_pins(&attempt.join("work"))?;
             if !optional(record, "rollouts").is_some_and(|saved| saved.py_eq(&rollouts)) {
                 return Err(format!(
@@ -2593,11 +2609,7 @@ impl<'e> Controller<'e> {
                 ));
             }
             // The pin comes first, so no recorded recovery lacks one.
-            let pin = self.astra_evidence_pin(attempt)?;
-            if !exists(&pin)? {
-                let path = PyPath::new(pytext::os_bytes(attempt.as_os_str()));
-                let files = grading_reports::attempt_inventory(&path)
-                    .map_err(|failure| format!("{}: {}", shown(attempt), failure.line()))?;
+            if let Some(files) = files {
                 publish_new(&pin, &files_digest(&files))?;
             }
             let decision: Object = [
@@ -3682,45 +3694,46 @@ fn astra_retry_recorded(attempt: &Path, kind: &str) -> R<bool> {
         && saved("dispatchSha256") == Some(digest(&attempt.join("work/dispatch.json"))?.as_str()))
 }
 
-/// Pin the mapping log and any pruning receipt before the archive's background worker starts: the pins that could be
-/// made, and the first error.
+/// Pin the mapping log and any pruning receipt before the archive's background worker starts: the files found, and the
+/// first error. A file that could not be read has a null hash, so a restart still requires it.
 fn map_evidence(attempt: &Path, log: &Path) -> (Vec<Value>, R<()>) {
     let pruning = attempt.join("work/workspace-pruned.json");
-    let mut pins = vec![map_pin(attempt, log)];
+    let mut outcome = Ok(());
+    let mut files = vec![log];
     match exists(&pruning) {
         Ok(false) => {}
-        Ok(true) => pins.push(map_pin(attempt, &pruning)),
-        Err(error) => pins.push(Err(error)),
+        Ok(true) => files.push(&pruning),
+        Err(error) => outcome = Err(error),
     }
-    let mut outcome = Ok(());
-    let mut made = Vec::new();
-    for pin in pins {
-        match pin {
-            Ok(pin) => made.push(pin),
-            Err(error) => outcome = outcome.and(Err(error)),
-        }
+    let mut pins = Vec::new();
+    for path in files {
+        let hash = match redacted_digest(path) {
+            Ok(hash) => string(hash),
+            Err(error) => {
+                outcome = outcome.and(Err(error));
+                Value::Null
+            }
+        };
+        let name = path.strip_prefix(attempt).unwrap_or(path);
+        pins.push(Value::Object(
+            [
+                ("path".to_string(), path_value(name)),
+                ("sha256".to_string(), hash),
+            ]
+            .into_iter()
+            .collect(),
+        ));
     }
-    (made, outcome)
+    (pins, outcome)
 }
 
-/// Pin the same redacted bytes as the archive.
-fn map_pin(attempt: &Path, path: &Path) -> R<Value> {
+/// The hash of the redacted bytes the archive holds.
+fn redacted_digest(path: &Path) -> R<String> {
     let rules = crate::redaction::Rules::load().map_err(|error| error.0)?;
-    let name = path
-        .strip_prefix(attempt)
-        .map_err(|error| error.to_string())?;
     let raw =
         std::fs::read(path).map_err(|error| format!("cannot read {}: {error}", shown(path)))?;
     let redacted = crate::redaction::redact(&raw, &rules);
-    let hash = sha256::hex_digest(redacted.data.as_deref().unwrap_or(&raw));
-    Ok(Value::Object(
-        [
-            ("path".to_string(), path_value(name)),
-            ("sha256".to_string(), string(hash)),
-        ]
-        .into_iter()
-        .collect(),
-    ))
+    Ok(sha256::hex_digest(redacted.data.as_deref().unwrap_or(&raw)))
 }
 
 /// The digest of an archive's listed files, which a rebuild from the same evidence reproduces. The retry decision is

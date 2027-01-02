@@ -1096,18 +1096,25 @@ fn session_archives(root: &PyPath) -> Result<Vec<PyPath>> {
 /// `root.glob("*/*/attempt-*/NAME")`, sorted.
 fn attempt_files_named(root: &PyPath, name: &[u8]) -> Result<Vec<PyPath>> {
     let mut found = Vec::new();
-    for run in listed(root)? {
-        for task in listed(&run)? {
-            for attempt in listed(&task)? {
-                let file = attempt.join(name);
-                if name_bytes(&attempt).starts_with(b"attempt-")
-                    && present(&file, std::fs::symlink_metadata)?.is_some()
-                {
-                    found.push(file);
-                }
-            }
+    for attempt in attempts(root)? {
+        let file = attempt.join(name);
+        if present(&file, std::fs::symlink_metadata)?.is_some() {
+            found.push(file);
         }
     }
+    sort_paths(&mut found);
+    Ok(found)
+}
+
+/// `root.glob("*/*/attempt-*")`, sorted.
+fn attempts(root: &PyPath) -> Result<Vec<PyPath>> {
+    let mut found = Vec::new();
+    for run in listed(root)? {
+        for task in listed(&run)? {
+            found.extend(listed(&task)?);
+        }
+    }
+    found.retain(|path| name_bytes(path).starts_with(b"attempt-"));
     sort_paths(&mut found);
     Ok(found)
 }
@@ -1124,10 +1131,12 @@ fn archive_limits(compressed: u64) -> Limits {
     }
 }
 
-/// A session archive's member names, and its `work/dispatch.json`: absent, a directory, or a file's bytes.
+/// A session archive's member names, its `work/dispatch.json`: absent, a directory, or a file's bytes, and the bytes of
+/// its `reservation.json`.
 struct Session {
     names: Vec<Vec<u8>>,
     dispatch: Option<Option<Vec<u8>>>,
+    reservation: Option<Vec<u8>>,
 }
 
 fn session(archive: &PyPath) -> Result<Session> {
@@ -1146,16 +1155,20 @@ fn session(archive: &PyPath) -> Result<Session> {
     let mut names: Vec<Vec<u8>> = Vec::new();
     let mut directories: Vec<Vec<u8>> = Vec::new();
     let mut dispatch: Option<Option<Vec<u8>>> = None;
+    let mut reservation = None;
     let mut listed = |name: &[u8]| directories.push(name.to_vec());
     let outcome = archive::read_tar_gz_listing(
         io::BufReader::new(file),
         &archive_limits(size),
         &mut listed,
         |member, data| {
-            if member.name == b"work/dispatch.json" {
-                let mut bytes = Vec::new();
-                data.read_to_end(&mut bytes)?;
-                dispatch = Some(Some(bytes));
+            let saved = match member.name.as_slice() {
+                b"work/dispatch.json" => Some(dispatch.insert(None)),
+                b"reservation.json" => Some(&mut reservation),
+                _ => None,
+            };
+            if let Some(saved) = saved {
+                data.read_to_end(saved.insert(Vec::new()))?;
             }
             names.push(member.name.clone());
             Ok(())
@@ -1173,7 +1186,11 @@ fn session(archive: &PyPath) -> Result<Session> {
         dispatch = Some(None);
     }
     names.extend(directories);
-    Ok(Session { names, dispatch })
+    Ok(Session {
+        names,
+        dispatch,
+        reservation,
+    })
 }
 
 /// `json.load` of bytes: UTF-8 with or without its byte-order mark. Other encodings `json` detects are refused.
@@ -1195,59 +1212,61 @@ fn load_bytes(bytes: &[u8]) -> Result<Value> {
     loads(&decoded)
 }
 
-/// A row of unknown cost for each Astra reservation no archived dispatch record settles, from its archived copy or, once
-/// that is lost, from its pin in the queue history. A refused preflight started no session.
+/// The Astra queue history directory of `attempt`, reserved under an authorization with this digest.
+fn launch_history(root: &PyPath, attempt: &PyPath, authorization: &str) -> PyPath {
+    let task = parent(attempt);
+    root.join(b".astra-queues")
+        .join(format!("{authorization}.history").as_bytes())
+        .join(name_bytes(&parent(&task)))
+        .join(name_bytes(&task))
+        .join(name_bytes(attempt))
+}
+
+/// A row of unknown cost for each Astra launch whose session is not archived, from its archived reservation or, once
+/// that is lost, from whatever its queue history still holds. `settled` lists the history directories of the archived
+/// sessions. A refused preflight started no session.
 fn unsettled_rows(root: &PyPath, settled: &[PyPath]) -> Result<Vec<Value>> {
-    let queues = root.join(b".astra-queues");
     let mut launches = Vec::new();
     for reservation in attempt_files_named(root, b"reservation.json")? {
         let attempt = parent(&reservation);
         let record = read(&reservation)?;
         let authorization = at(&record, "authorizationSha256")?.py_str();
-        let history = queues
-            .join(format!("{authorization}.history").as_bytes())
-            .join(name_bytes(&parent(&parent(&attempt))))
-            .join(name_bytes(&parent(&attempt)))
-            .join(name_bytes(&attempt));
+        let history = launch_history(root, &attempt, &authorization);
         let model = optional(get(&record, "model")?);
         let effort = optional(get(&record, "effort")?);
-        let priced = settled.contains(&attempt);
-        launches.push((
-            attempt,
-            history,
-            digest(&reservation)?,
-            model,
-            effort,
-            priced,
-        ));
+        let hash = Some(digest(&reservation)?);
+        launches.push((attempt, history, hash, model, effort));
     }
-    for history in listed(&queues)? {
-        if !name_bytes(&history).ends_with(b".history") {
+    for queue in listed(&root.join(b".astra-queues"))? {
+        if !name_bytes(&queue).ends_with(b".history") {
             continue;
         }
-        for pin in attempt_files_named(&history, b"reservation.sha256")? {
-            let history = parent(&pin);
-            let attempt = root
-                .join(name_bytes(&parent(&parent(&history))))
-                .join(name_bytes(&parent(&history)))
-                .join(name_bytes(&history));
+        for history in attempts(&queue)? {
             if launches.iter().any(|(_, seen, ..)| *seen == history) {
                 continue;
             }
-            // A copy from another queue means the archived session is that queue's, not this one's.
-            let priced = settled.contains(&attempt)
-                && !launches.iter().any(|(copied, ..)| *copied == attempt);
+            let task = parent(&history);
+            let attempt = root
+                .join(name_bytes(&parent(&task)))
+                .join(name_bytes(&task))
+                .join(name_bytes(&history));
+            let pin = history.join(b"reservation.sha256");
+            let hash = holds_file(&pin)?.then(|| read_text(&pin)).transpose()?;
             // Only an Astra queue keeps this history, and it runs one model at one effort.
             let (model, effort) = (text(ASTRA_63), text(PRODUCTION_EFFORT));
-            launches.push((attempt, history, read_text(&pin)?, model, effort, priced));
+            launches.push((attempt, history, hash, model, effort));
         }
     }
     let mut rows = Vec::new();
-    for (attempt, history, reservation, model, effort, priced) in launches {
+    for (attempt, history, reservation, model, effort) in launches {
         let preflight = history.join(b"preflight");
-        if priced
-            || holds_file(&preflight)? && read_text(&preflight)? == format!("refused {reservation}")
-        {
+        let refused = match reservation {
+            Some(hash) if holds_file(&preflight)? => {
+                read_text(&preflight)? == format!("refused {hash}")
+            }
+            _ => false,
+        };
+        if refused || settled.contains(&history) {
             continue;
         }
         let task = parent(&attempt);
@@ -1273,7 +1292,11 @@ fn grading_rows(root: &PyPath) -> Result<Vec<Value>> {
     let mut rows = Vec::new();
     let mut settled = Vec::new();
     for archive in session_archives(root)? {
-        let Session { names, dispatch } = session(&archive)?;
+        let Session {
+            names,
+            dispatch,
+            reservation,
+        } = session(&archive)?;
         let Some(dispatch) = dispatch else {
             continue;
         };
@@ -1318,7 +1341,12 @@ fn grading_rows(root: &PyPath) -> Result<Vec<Value>> {
         row.push(("cost_usd", cost));
         row.push(("exit_code", optional(get(&record, "exit_code")?)));
         rows.push(object(row));
-        settled.push(attempt);
+        // An archive without a readable reservation settles no launch, so that launch's cost stays unknown.
+        if let Some(record) = reservation.and_then(|bytes| load_bytes(&bytes).ok())
+            && let Ok(Some(authorization)) = get(&record, "authorizationSha256")
+        {
+            settled.push(launch_history(root, &attempt, &authorization.py_str()));
+        }
     }
     rows.extend(unsettled_rows(root, &settled)?);
     Ok(rows)

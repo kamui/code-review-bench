@@ -266,6 +266,17 @@ fn astra_interrupted_rollout_keeps_complete_usage_and_leaves_the_original_intact
     assert!(!get(&saved, "audit_violations").unwrap().truthy());
     assert!(number(&usage_field(&saved, "low")) > 0.0);
     assert_eq!(std::fs::read(&path).unwrap(), interrupted);
+    // The audit pins the bytes it read, not the complete records it metered.
+    let pins = get(&saved, "rollouts").and_then(Value::as_array).unwrap();
+    assert_eq!(pins.len(), 1);
+    assert_eq!(
+        get_str(&pins[0], "sha256"),
+        Some(sha256::hex_digest(&interrupted).as_str())
+    );
+    assert_eq!(
+        json(&Value::Array(pins.to_vec())),
+        json(&rollout_pins(&scratch.0).unwrap())
+    );
 }
 
 #[test]

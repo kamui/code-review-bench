@@ -991,19 +991,21 @@ pub fn rollouts(directory: &Path) -> S<Vec<PathBuf>> {
 pub(crate) fn rollout_pins(work: &Path) -> S<Value> {
     rollouts(&work.join("home/.codex/sessions"))?
         .iter()
-        .map(|path| {
-            let name = path
-                .strip_prefix(work)
-                .map_err(|error| error.to_string())?
-                .to_str()
-                .ok_or_else(|| format!("{} is not UTF-8", path.display()))?;
-            Ok(object(vec![
-                ("path", text(name)),
-                ("sha256", text(&sha256::hex_digest(&read(path)?))),
-            ]))
-        })
+        .map(|path| rollout_pin(work, path, &read(path)?))
         .collect::<S<Vec<_>>>()
         .map(Value::Array)
+}
+
+fn rollout_pin(work: &Path, path: &Path, bytes: &[u8]) -> S<Value> {
+    let name = path
+        .strip_prefix(work)
+        .map_err(|error| error.to_string())?
+        .to_str()
+        .ok_or_else(|| format!("{} is not UTF-8", path.display()))?;
+    Ok(object(vec![
+        ("path", text(name)),
+        ("sha256", text(&sha256::hex_digest(bytes))),
+    ]))
 }
 
 /// Run the installed `codex` against a local fake Responses API that calls each grading tool and native resource
@@ -1561,6 +1563,8 @@ pub fn codex_evidence(work: &Path, rate: &Value) -> S<Value> {
     codex_evidence_from(work, rate, false, false)
 }
 
+/// The evidence with an unknown upper cost where the log doesn't cover every request, and a pin of each rollout's bytes
+/// as this audit read them.
 pub(super) fn astra_dispatch_evidence(work: &Path, rate: &Value, interrupted: bool) -> S<Value> {
     codex_evidence_from(work, rate, true, interrupted)
 }
@@ -1579,9 +1583,11 @@ fn codex_evidence_from(
     let astra = get_str(rate, "model") == Some(ASTRA_63);
     let mut metering_snapshot = None;
     let mut fully_metered = true;
+    let mut pins = Vec::new();
     for (index, path) in paths.iter_mut().enumerate() {
         let mut meta = Value::Object(Object::default());
         let bytes = read(path)?;
+        pins.push(rollout_pin(work, path, &bytes)?);
         // A killed writer can leave a partial last record. Meter the complete records without changing the evidence.
         let tail = bytes
             .rsplit(|&byte| byte == b'\n')
@@ -1762,7 +1768,7 @@ fn codex_evidence_from(
     if matches!(amount, Value::Null) && !allow_unpriced {
         problems.insert("no billed Codex request usage found".to_string());
     }
-    Ok(object(vec![
+    let mut evidence = vec![
         ("session_id", session),
         (
             "malformed_verdict_edit",
@@ -1788,7 +1794,11 @@ fn codex_evidence_from(
                 ("rate", rate.clone()),
             ]),
         ),
-    ]))
+    ];
+    if allow_unpriced {
+        evidence.push(("rollouts", Value::Array(pins)));
+    }
+    Ok(object(evidence))
 }
 
 #[cfg(test)]
