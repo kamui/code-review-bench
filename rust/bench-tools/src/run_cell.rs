@@ -767,7 +767,30 @@ impl Run {
         Ok(self.reserved(attempt)?.max(low))
     }
 
+    fn unsettled_charges(&self) -> impl Iterator<Item = &Value> {
+        self.charges
+            .iter()
+            .filter(|row| number(get(row, "usd")).is_none())
+    }
+
+    /// Refuses new spending while a charge's amount is unknown.
+    pub(crate) fn require_settled_charges(&self) -> R<()> {
+        match self.unsettled_charges().next() {
+            Some(row) => refuse(format!(
+                "unsettled grading charge for {} in charges.jsonl",
+                get(row, "step").py_str()
+            )),
+            None => Ok(()),
+        }
+    }
+
     pub(crate) fn spend(&self) -> R<Spend> {
+        self.require_settled_charges()?;
+        self.known_spend()
+    }
+
+    /// For reports only: each unsettled charge counts at its lower bound.
+    pub(crate) fn known_spend(&self) -> R<Spend> {
         let mut attempts = 0.0;
         for attempt in self.filed.keys() {
             attempts += self.charged(attempt)?;
@@ -777,17 +800,13 @@ impl Run {
             reserved +=
                 required_number(get(&self.claimed[&attempt], "reserved_usd"), "reserved_usd")?;
         }
-        let mut charges = 0.0;
-        for row in &self.charges {
-            let Some(amount) = number(get(row, "usd")) else {
-                return refuse(format!(
-                    "unsettled grading charge for {} in charges.jsonl",
-                    get(row, "step").py_str()
-                ));
-            };
-            charges += amount;
-        }
+        let charges: f64 = self
+            .charges
+            .iter()
+            .filter_map(|row| number(get(row, "usd")).or_else(|| number(get(row, "usd_low"))))
+            .sum();
         Ok(Spend {
+            unsettled_charges: self.unsettled_charges().count(),
             attempts: usage::round_to(attempts, 4),
             charges: usage::round_to(charges, 4),
             in_flight_reserved: usage::round_to(reserved, 4),
@@ -834,6 +853,7 @@ fn pyvalue_is(value: &Value, expected: &str) -> bool {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Spend {
+    pub(crate) unsettled_charges: usize,
     pub(crate) attempts: f64,
     pub(crate) charges: f64,
     pub(crate) in_flight_reserved: f64,
@@ -842,13 +862,33 @@ pub(crate) struct Spend {
 
 impl Spend {
     fn value(self) -> Value {
-        object(vec![
+        let known = |amount| known_amount(amount, self.unsettled_charges);
+        let mut fields = vec![
             ("attempts", Value::Float(self.attempts)),
-            ("charges", Value::Float(self.charges)),
+            ("charges", known(self.charges)),
             ("in_flight_reserved", Value::Float(self.in_flight_reserved)),
-            ("total", Value::Float(self.total)),
-        ])
+            ("total", known(self.total)),
+        ];
+        if self.unsettled_charges > 0 {
+            fields.extend([
+                ("unsettled_charges", count(self.unsettled_charges)),
+                ("total_low", Value::Float(self.total)),
+            ]);
+        }
+        object(fields)
     }
+}
+
+pub(crate) fn known_amount(amount: f64, unsettled_charges: usize) -> Value {
+    if unsettled_charges == 0 {
+        Value::Float(amount)
+    } else {
+        Value::Null
+    }
+}
+
+fn count(n: usize) -> Value {
+    Value::Int(n.to_string())
 }
 
 // --- checks ----------------------------------------------------------------------------------
@@ -1194,7 +1234,7 @@ pub(crate) fn status(run: &Run) -> R<Value> {
     attempted.sort();
     attempted.dedup();
     let caps = &run.effective_caps()?;
-    let spent = run.spend()?;
+    let spent = run.known_spend()?;
     let room = required_number(get(caps, "spend_usd"), "caps.spend_usd")?
         - required_number(
             get(caps, "closeout_reserve_usd"),
@@ -1207,7 +1247,6 @@ pub(crate) fn status(run: &Run) -> R<Value> {
         .iter()
         .map(Value::py_str)
         .find(|key| !attempted.contains(key));
-    let count = |n: usize| Value::Int(n.to_string());
     Ok(object(vec![
         ("run", text(&run.id)),
         (
@@ -1234,7 +1273,10 @@ pub(crate) fn status(run: &Run) -> R<Value> {
         ("replacement_cap", get(caps, "replacements").clone()),
         ("over_reservation", texts(&run.over_reservation()?)),
         ("spend_usd", spent.value()),
-        ("room_usd", Value::Float(usage::round_to(room, 4))),
+        (
+            "room_usd",
+            known_amount(usage::round_to(room, 4), spent.unsettled_charges),
+        ),
         ("next_cell", next.map_or(Value::Null, |key| text(&key))),
     ]))
 }
@@ -2436,6 +2478,7 @@ mod tests {
         assert_eq!(
             run.spend().expect("spend"),
             Spend {
+                unsettled_charges: 0,
                 attempts: 5.5,
                 charges: 1.0,
                 in_flight_reserved: 5.0,
@@ -2989,6 +3032,7 @@ mod tests {
         );
         fixture.claim("att-001", "t1/arm-a/1", 5.0, "");
         let spend = |attempts, in_flight_reserved, total| Spend {
+            unsettled_charges: 0,
             attempts,
             charges: 1.0,
             in_flight_reserved,
@@ -3124,6 +3168,13 @@ mod tests {
         let run = fixture.run();
         assert!(matches!(run.spend(), Err(Failure::Refused(_))));
         refused(&run, &Choice::Next, None, "unsettled grading charge");
+        let report = status(&run).expect("status");
+        assert!(matches!(get(&report, "room_usd"), Value::Null));
+        let spend = get(&report, "spend_usd");
+        assert!(matches!(get(spend, "total"), Value::Null));
+        assert!(matches!(get(spend, "charges"), Value::Null));
+        assert_eq!(get(spend, "unsettled_charges").py_str(), "1");
+        assert_eq!(get(spend, "total_low").py_str(), "0.2");
     }
 
     #[test]
