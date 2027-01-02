@@ -4830,7 +4830,7 @@ mod tests {
             pin
         });
         assert_eq!(tries, 16);
-        let reason = "the path led to another file each of the 16 times it was read";
+        let reason = "the path led to another file on the last lookup";
         assert_eq!(result.unwrap_err(), cannot_read(path.as_bytes(), reason));
         std::fs::remove_dir_all(root.path.to_path_buf()).unwrap();
     }

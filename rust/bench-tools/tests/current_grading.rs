@@ -441,7 +441,7 @@ fn a_pin_never_names_a_file_that_became_a_link_by_the_hash_of_its_target() {
             Ok(pin) => assert!(expected.contains(&pin), "{pin}"),
             refused => {
                 let refused = message(refused.map(drop));
-                let documented = "the path led to another file each of the 16 times it was read";
+                let documented = "the path led to another file on the last lookup";
                 assert!(refused.ends_with(documented), "{refused}");
             }
         }
