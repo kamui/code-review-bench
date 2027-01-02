@@ -1,0 +1,62 @@
+{
+  "status": "complete",
+  "verdict": "Request changes",
+  "findings": [
+    {
+      "file": "packages/integrations/vercel/src/serverless/entrypoint.ts",
+      "line": 24,
+      "severity": "critical",
+      "title": "**Critical:** `packages/integrations/vercel/src/serverless/entrypoint.ts:24-25` — **regression introduced by this change.** The `x_astro_path` query override is honoured again, and the only gate is a request header that carries no secret. #15959 (\"Require trusted secret for path overrides\") removed exactly this override; this change puts it back for any request that has `x-vercel-isr: 1`.\n\nMeasured against the built handlers at head (in-process, see Verification):\n\n| Request | Rendered route |\n| --- | --- |\n| `_render`, `/api/public?x_astro_path=/api/private` | `{\"id\":\"public\"}` |\n| same, plus `x-vercel-isr: 1` | `{\"id\":\"private\"}` |\n| `_isr`, `/_isr?x_astro_path=/excluded/foo`, plus header (route is in `isr.exclude`) | 200, the excluded page |\n| `_isr`, `/_isr?x_astro_path=/api/foo`, plus header (route is in `isr.exclude`) | 200, `OK foo` |\n\nTwo consequences:\n\n1. `_render` and `_isr` are built from the same entry (`src/index.ts:453`, `:474`), so the new branch is live in `_render` on every deployment, with or without ISR. Whether a client can reach it depends on Vercel stripping a client-sent `x-vercel-isr` header. The PR gives no evidence that it does, and I could not check it here (no platform access).\n2. Even if Vercel strips the header, `/_isr` is a function path a client can request directly. `/_isr?x_astro_path=<any on-demand route>` would then be an ISR invocation carrying the platform's own header, and the function renders whatever route the query names. That includes routes listed in `isr.exclude` and routes that the route table sends through `_middleware`, so edge middleware never runs for them and the response goes into the ISR cache. I did not confirm direct reachability on Vercel either; the handler behaviour above is confirmed.\n\nSuggested fix: keep the ISR override but make the function check what the route table would have allowed, instead of trusting the caller.\n- Only read the param when the incoming pathname is the ISR function path (`/_isr`), so `_render` can never take a query override.\n- Emit the ISR-eligible route patterns (or the `isr.exclude` list) through `virtual:astro-vercel:config` and refuse an `x_astro_path` that does not match one. Then a direct `/_isr?x_astro_path=/one` is equivalent to requesting `/one`.\n- Alternatively, put a build-time secret in the ISR route `dest` and compare it in the function, as the middleware path does. #15959 had a commit \"remove ISR secret plumbing\", so check why that was dropped first.",
+      "why_it_matters": "Path-based protections evaluated on the public URL (edge middleware, firewall rules, isr.exclude) can be bypassed by naming another route in the query string; this reverses the guarantee #15959 shipped as a security fix.",
+      "suggested_fix": "Only read x_astro_path when the incoming pathname is /_isr, and validate the target against the ISR-eligible routes emitted via virtual:astro-vercel:config (or compare a build-time secret placed in the ISR route dest)."
+    },
+    {
+      "file": "packages/integrations/vercel/src/serverless/entrypoint.ts",
+      "line": 21,
+      "severity": "required",
+      "title": "`packages/integrations/vercel/src/serverless/entrypoint.ts:21-26` — **regression introduced by this change (missing test).** No test reaches the new branch. Nothing in `packages/integrations/vercel/test` sends `x-vercel-isr`, and `test/isr.test.js` only asserts the generated config and routes, never the handler. That is how #15959 shipped a 404 on every ISR route with a green suite, and this fix can be reverted the same way without a failure.\n\nAdd handler-level cases next to the existing ones in `test/path-override-security.test.js` (it already has `loadFunctionModule`):\n- `_isr` from the `isr` fixture, `/_isr?x_astro_path=/one` with `x-vercel-isr: 1`, expects 200 and the \"One\" page. This is the regression test for the bug being fixed.\n- `_render`, `/api/public?x_astro_path=/api/private` with `x-vercel-isr: 1`, expects `public`. This fails at head today (see the Critical comment) and pins the trust boundary once that is fixed.\n- `_isr` with an `isr.exclude` route in `x_astro_path`, expects it not to be rendered.",
+      "why_it_matters": "The bug being fixed was itself an untested regression from #15959; without a handler-level ISR test the same 404 or the security bypass can return unnoticed.",
+      "suggested_fix": "Add handler-level tests in test/path-override-security.test.js: _isr with the header and x_astro_path=/one returns the page; _render with the header does not take the override; _isr refuses an isr.exclude route."
+    },
+    {
+      "file": "packages/integrations/vercel/src/serverless/entrypoint.ts",
+      "line": 24,
+      "severity": "consider",
+      "title": "**Consider:** `packages/integrations/vercel/src/serverless/entrypoint.ts:24` — `'x-vercel-isr'` is a bare string literal for platform behaviour the PR does not cite. The sibling headers are named constants in `src/index.ts:44-51`, and `ISR_PATH` there carries a comment saying the behaviour is undocumented. Do the same here: a named constant plus a comment with where the header comes from.\n\nQuestion for the author: is the header present on every ISR invocation, including background revalidation after `expiration` and on-demand revalidation with `x-prerender-revalidate`? The manual test covers one first request. If any invocation type lacks the header, that request falls through to the 404 route (confirmed in-process: `_isr?x_astro_path=/one` without the header returns 404) and Vercel may cache that 404 for the ISR entry.",
+      "why_it_matters": "The fix depends entirely on an uncited platform header; if an ISR invocation type omits it, the 404 this PR fixes comes back for that path and may be cached.",
+      "suggested_fix": "Export a named constant next to the other header constants in src/index.ts with a comment citing the source of the header, and confirm it is set on revalidation requests."
+    },
+    {
+      "file": "packages/integrations/vercel/src/serverless/entrypoint.ts",
+      "line": 21,
+      "severity": "optional",
+      "title": "**Optional:** `packages/integrations/vercel/src/serverless/entrypoint.ts:21` — `let realPath = undefined;` has no annotation, so it is an implicit `any` that only control-flow narrowing keeps honest. The line it replaces was a `const` of type `string | null`. `let realPath: string | null = null;` states the boundary and keeps the `typeof realPath === 'string'` check meaningful.",
+      "why_it_matters": "An un-annotated let initialised to undefined is implicitly any, loosening a type boundary on a security-relevant value.",
+      "suggested_fix": "Declare it as `let realPath: string | null = null;`."
+    },
+    {
+      "file": "packages/integrations/vercel/src/serverless/entrypoint.ts",
+      "line": 28,
+      "severity": "optional",
+      "title": "**Optional:** `packages/integrations/vercel/src/serverless/entrypoint.ts:28-29` — **pre-existing, not introduced here** (the lines are unchanged; the behaviour existed before #15959 and becomes reachable again with this change). Only the pathname is rewritten, so the request handed to `app.render` is `/one?x_astro_path=/one`. Pages served by ISR see the internal param in `Astro.url.search` and `Astro.request.url`. Adding `url.searchParams.delete(ASTRO_PATH_PARAM)` in the ISR branch would keep the adapter's plumbing out of user code.",
+      "why_it_matters": "User code on ISR pages sees an internal adapter query param in Astro.url, which can leak into canonical URLs or links built from it.",
+      "suggested_fix": "Call `url.searchParams.delete(ASTRO_PATH_PARAM)` after reading the param in the ISR branch."
+    },
+    {
+      "file": "packages/integrations/vercel/src/serverless/entrypoint.ts",
+      "line": 22,
+      "severity": "nit",
+      "title": "**Nit:** `packages/integrations/vercel/src/serverless/entrypoint.ts:22-24` — formatting differs from the rest of the file: `if(` and `else if(` without a space, and line 23 has no semicolon. The repo's format job will rewrite these; running the formatter before pushing avoids a follow-up `[ci] format` commit.",
+      "why_it_matters": null,
+      "suggested_fix": "Run the repository formatter on the file."
+    },
+    {
+      "file": ".changeset/common-cats-travel.md",
+      "line": 5,
+      "severity": "nit",
+      "title": "**Nit:** `.changeset/common-cats-travel.md:5` — \"Fix vercel ISR path rewrite\" does not tell a user reading the changelog what was broken. Other changesets in `.changeset/` use a present-tense sentence about the user-visible effect, for example: \"Fixes a regression where routes served by ISR returned a 404\".",
+      "why_it_matters": null,
+      "suggested_fix": "Reword to: \"Fixes a regression where routes served by ISR returned a 404\"."
+    }
+  ]
+}

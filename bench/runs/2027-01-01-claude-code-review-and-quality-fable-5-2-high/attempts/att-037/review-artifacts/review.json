@@ -1,0 +1,38 @@
+{
+  "status": "complete",
+  "verdict": "Approve",
+  "findings": [
+    {
+      "title": "**Consider:** `clientconn.go:983-996` — `updateAddrs` now returns with `ac.mu` still locked and relies on the goroutine started by `go ac.resetTransportAndUnlock()` to release it. That is safe today, but it leaves three things worth tightening (regression in clarity introduced by this change, not a functional bug):\n\n- The comment at 983-984 (\"We have to defer here because GracefulClose => onClose, which requires locking ac.mu\") no longer describes what happens. The `defer` used to run after `ac.mu.Unlock()`; now the deferred `GracefulClose()` normally starts while `ac.mu` is still held. `http2Client.GracefulClose` (`internal/transport/http2_client.go:1045-1058`) takes `t.mu` and calls `onClose` synchronously, so the caller of `UpdateAddresses` parks on `ac.mu` inside `onClose`, holding the old transport's `t.mu`, until the new goroutine is scheduled and reaches its unlock at 1237 or 1262. I checked that this cannot deadlock: before unlocking, the new goroutine only reads `ac` fields, calls `bs.Backoff`/`minConnectTimeout`, and calls `updateConnectivityState`, which only enqueues on the balancer serializer (`balancer_wrapper.go:255-265`). It needs nothing the parked caller holds.\n- `ac.mu` is documented at 1181-1184 as an RPC-path mutex whose usage \"should be minimized\". It is now held across a goroutine start, so `getReadyTransport()` callers in the picker (`picker_wrapper.go:183`) wait out a scheduling gap rather than a few field writes. This is normally microseconds; I did not measure it.\n- The unlock obligation now crosses a goroutine boundary, which the `...AndUnlock` name documents for a direct call but not for a `go` statement.\n\nSuggested fix (either one): keep the hand-off and rewrite the comment at 983-984 to say that `ac.mu` is released by the goroutine started below and that the deferred `GracefulClose` waits for it; or split the function so the locked prelude (ctx check, address snapshot, backoff/deadline computation, transition to `Connecting`) runs inline in `connect()` and `updateAddrs()`, each caller unlocks in its own goroutine, and only the dial/backoff loop is started with `go`. The second option removes the cross-goroutine unlock and keeps the fix's atomicity.",
+      "file": "clientconn.go",
+      "line": 983,
+      "severity": "Consider",
+      "why_it_matters": "The comment at 983-984 is now inaccurate, the deferred GracefulClose normally blocks on ac.mu while holding the old transport's t.mu until the new goroutine is scheduled, and an RPC-path mutex is held across a goroutine start. It is safe today but easy to break in a later edit.",
+      "suggested_fix": "Either rewrite the comment at 983-984 to describe the hand-off of ac.mu to the spawned goroutine, or split resetTransportAndUnlock so the locked prelude runs inline in connect() and updateAddrs(), each caller unlocks itself, and only the dial/backoff loop is started with go."
+    },
+    {
+      "title": "**Consider:** `clientconn.go:905-923` — the change ships without a regression test in the package it fixes. The only evidence is the author's 100000 runs of `Test/AuthorityRevive` in `xds/internal/xdsclient/tests`, an indirect test that failed about 0.4% of the time before the fix. Nothing in the root `grpc` package or `test/` asserts the invariant this PR establishes, so a later edit that reopens the gap between the `Idle` check and the transition to `Connecting` would surface only as a rare flake in an unrelated xDS test.\n\nMissing test case: on an idle SubConn, call `SubConn.Connect()` from many goroutines at once (and, as a second case, call `UpdateAddresses` twice in quick succession while `Connecting`) with a counting dialer, and assert that exactly one connection attempt is live per address. Such a test is probabilistic against the base code, since there is no seam to force the interleaving, so it needs a loop or `-count` to be a useful guard. That is why this is a suggestion rather than a required change.",
+      "file": "clientconn.go",
+      "line": 905,
+      "severity": "Consider",
+      "why_it_matters": "Nothing in the root grpc package or test/ asserts that only one connection attempt is live per SubConn, so a regression would surface only as a rare flake in an unrelated xDS test.",
+      "suggested_fix": "Add a looped test that calls SubConn.Connect() from many goroutines on an idle SubConn (and a second case with two quick UpdateAddresses calls while Connecting) with a counting dialer, asserting exactly one live connection attempt per address."
+    },
+    {
+      "title": "**Nit:** `clientconn.go:1231-1233` — the new doc comment says the function \"unconditionally connects the addrConn\", but it returns without connecting, and without changing state, when `ac.ctx` is already cancelled (1236-1238). Something like \"starts a connection attempt unless ac.ctx is cancelled\" would match the code. Line 1233 is also 85 columns, while the surrounding comments in this file wrap at 80.",
+      "file": "clientconn.go",
+      "line": 1231,
+      "severity": "Nit",
+      "why_it_matters": "The doc comment says the function unconditionally connects, but it returns without connecting or changing state when ac.ctx is cancelled; line 1233 also exceeds the 80-column wrap used in the file.",
+      "suggested_fix": "Reword to something like \"starts a connection attempt unless ac.ctx is cancelled\" and wrap the line at 80 columns."
+    },
+    {
+      "title": "**FYI** (pre-existing, not introduced by this change) `test/goaway_test.go:271` — the log-noise phrases \"grpc: addrConn.resetTransport failed to create client transport\" (also at 345, 434 and 473, and \"Conn.resetTransport failed to create client transport\" at `test/end2end_test.go:3597` and 3637) match no log line in non-test code at either the base or the head. They were already stale; the rename in this PR removes the last function they could have referred to. No action is needed for this PR.",
+      "file": "test/goaway_test.go",
+      "line": 271,
+      "severity": "FYI",
+      "why_it_matters": "The log-noise phrases naming addrConn.resetTransport match no log line in non-test code at base or head; they were already stale before this change.",
+      "suggested_fix": null
+    }
+  ]
+}

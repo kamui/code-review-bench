@@ -1,0 +1,54 @@
+{
+  "status": "complete",
+  "verdict": "Approve",
+  "findings": [
+    {
+      "title": "**Consider:** `FAQ.md:124-136` — the two zsh methods have opposite ordering requirements relative to `compinit`, and the new text states neither. (Correctness of new documentation; the underlying behaviour is not a regression.)\n\n- The `fpath=($HOME/.zsh-complete $fpath)` line only works if it runs *before* `compinit`. Placed after it (for example appended to the end of a `.zshrc` that has already loaded a framework), nothing happens and nothing is printed: in a scratch interactive shell with `compinit` followed by the `fpath` line, `rg --generate=complete-zs<TAB>` just beeps.\n- The `source <(rg --generate complete-zsh)` line only works if it runs *after* `compinit`. Placed before it, every shell start prints `_rg:341: command not found: _arguments` and `rg` gets no completion (observed in scratch). That is the `(( ! $+functions[compdef] ))` arm at `crates/core/flags/complete/rg.zsh:441` running `_rg` outside the completion system.\n\nSuggested wording: after the `fpath` snippet, \"This must come before `compinit` is called\"; after the `source` snippet, \"This must come after `compinit` is called\".",
+      "file": "FAQ.md",
+      "line": 124,
+      "severity": "consider",
+      "why_it_matters": "A reader who follows the FAQ and puts either line on the wrong side of compinit gets no completion: silently for the recommended fpath method, and with a cryptic error on every shell start for the source method.",
+      "suggested_fix": "State the ordering next to each snippet: the fpath line must precede compinit; the source line must follow it."
+    },
+    {
+      "title": "**Optional:** `crates/core/flags/complete/rg.zsh:441` — `$funcstack[1] == _rg` identifies \"autoloaded by the completion system\" by name, so it is wrong whenever the name and the situation disagree. Two cases, both narrow:\n\n- **Regression:** if the generated file is installed in `fpath` under any name other than `_rg` (the `#compdef rg` tag still binds it to `rg`), the first `<TAB>` now takes the `compdef _rg rg` arm and completes nothing; the second `<TAB>` works. On `main` the same install completes on the first `<TAB>`. Reproduced in scratch with the file installed as `_ripgrep`. The release archive, the Debian package (`Cargo.toml:114`) and `pkg/brew/ripgrep-bin.rb:21` all install it as `_rg`, so stock installs are unaffected.\n- **Not fixed (same as `main`):** `cd ~/.zsh-complete && source _rg` still fails with `_arguments:comparguments:325: can only be called from completion function`, because `funcstack[1]` for a sourced file is the path as typed. `source ./_rg` and `source <(…)` work.\n\nA name-independent test such as `(( $+compstate ))` (\"am I inside a completion widget\") handled both cases in scratch; see the sketch in comment 4. If the name check stays, say in the comment that it assumes the file is installed as `_rg`.",
+      "file": "crates/core/flags/complete/rg.zsh",
+      "line": 441,
+      "severity": "optional",
+      "why_it_matters": "Anyone who installs the completion file under a different name loses the first completion attempt in every shell, which worked before this change; and sourcing a file literally named _rg by bare relative name still fails.",
+      "suggested_fix": "Use a name-independent check for the completion context (for example `(( $+compstate ))`), or document in the comment that the check assumes the file is installed as `_rg`."
+    },
+    {
+      "title": "**Optional:** `FAQ.md:135` — the snippet introduced with \"add the following to your `$HOME/.zshrc` file\" starts with a `$ ` prompt. Pasted as written it fails: zsh reports `command not found: $` (checked in scratch) and the completions are never loaded. The `fpath=(…)` snippet seven lines above, also file content, correctly has no prompt. Drop the `$ `:\n\n```zsh\nsource <(rg --generate complete-zsh)\n```",
+      "file": "FAQ.md",
+      "line": 135,
+      "severity": "optional",
+      "why_it_matters": "The headline instruction for the feature this PR adds does not work when copied verbatim into .zshrc.",
+      "suggested_fix": "Remove the leading `$ ` so the block is valid .zshrc content: `source <(rg --generate complete-zsh)`."
+    },
+    {
+      "title": "**Consider:** `crates/core/flags/complete/rg.zsh:437-445` — the `(( ! $+functions[compdef] ))` arm is a fallback that serves two unrelated callers, and the comment explains neither. (Structure; no regression.)\n\nIt exists so that `ci/test-complete` can source the file with `_RG_COMPLETE_LIST_ARGS=1` and no completion system loaded (prior thread on this line). The same arm is what a user lands in when they source the script before `compinit`, where running `_rg` can only fail. And it makes the harness depend on `compdef` being *absent*: with `compinit` loaded in the harness shell, the scratch copy of `get_comp_args` printed 0 option specs instead of 341, which `ci/test-complete` would report as `Failed to get comp_args`.\n\nDispatching on the three situations explicitly removes the overlap. This sketch passed every case tried in scratch on zsh 5.8.1 (autoload from `fpath` under `_rg` and under another name, `source <(…)` after `compinit`, `source` before `compinit`, relative `source _rg`, and the `get_comp_args` harness with and without `compdef`). It has not been run through `ci/test-complete` itself or on the older zsh versions this file supports:\n\n```zsh\n# Loaded by the completion system (or by ci/test-complete): run the function.\n# Sourced from an rc file: register it. See #2956 and #2957.\nif (( $+compstate )) || [[ -n ${_RG_COMPLETE_LIST_ARGS-} ]]; then\n  _rg \"$@\"\nelif (( $+functions[compdef] )); then\n  compdef _rg rg\nelse\n  print -ru2 -- 'rg: zsh completions must be sourced after compinit has run'\n  return 1\nfi\n```\n\nAt minimum, extend the comment to say that the no-`compdef` arm is there for `ci/test-complete`.",
+      "file": "crates/core/flags/complete/rg.zsh",
+      "line": 437,
+      "severity": "consider",
+      "why_it_matters": "The fallback hides which caller it is for: a future reader cannot tell why an absent compdef means 'run the completion function', a user who sources too early gets a cryptic error instead of a clear one, and the CI harness silently depends on compdef being undefined.",
+      "suggested_fix": "Dispatch explicitly on completion context or the test variable, then on compdef, then print a clear error; or at least document that the no-compdef arm exists for ci/test-complete."
+    },
+    {
+      "title": "**Consider:** `crates/core/flags/complete/rg.zsh:441-445` — no automated check reaches the behaviour this PR adds. (Tests.)\n\n`ci/test-complete` (run at `.github/workflows/ci.yml:182`) sources the file in a shell with no `compdef`, so it only ever takes the `(( ! $+functions[compdef] ))` arm; a scratch copy of its `get_comp_args` step printed byte-identical output for the `main` and head versions of the script. The `compdef _rg rg` arm and the `$funcstack[1] == _rg` test are covered only by the manual test plan in the PR description. By reading: removing the `funcstack` test would break the first `<TAB>` of every `fpath` install and CI would stay green.\n\nMissing case: after `compinit`, `source <(rg --generate complete-zsh)` exits 0, prints nothing, and leaves `$_comps[rg] == _rg`. `ci/test-complete` already has a built `rg` and zsh, so this is a few lines there.",
+      "file": "crates/core/flags/complete/rg.zsh",
+      "line": 441,
+      "severity": "consider",
+      "why_it_matters": "The new branch can be broken or removed later without any CI signal; the only evidence it works is a manual test plan.",
+      "suggested_fix": "Add a case to ci/test-complete that runs compinit, sources the generated script, and asserts exit status 0, empty output and `$_comps[rg] == _rg`."
+    },
+    {
+      "title": "**Nit:** `FAQ.md:138-139` — \"while this approach is easier to setup, is generally slower\" is missing its subject, and the verb is \"set up\". Suggested: \"Note though that while this approach is easier to set up, it is generally slower than the previous method, and will add more time to loading your shell prompt.\"",
+      "file": "FAQ.md",
+      "line": 138,
+      "severity": "nit",
+      "why_it_matters": null,
+      "suggested_fix": "Reword to: \"Note though that while this approach is easier to set up, it is generally slower than the previous method, and will add more time to loading your shell prompt.\""
+    }
+  ]
+}
