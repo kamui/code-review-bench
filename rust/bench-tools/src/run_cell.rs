@@ -565,6 +565,13 @@ impl Run {
                             .find(|key| row.as_object().and_then(|row| row.get(key)).is_none());
                         match missing {
                             Some(key) => Err(pytext::repr_str(key)),
+                            None if matches!(get(&row, "usd"), Value::Null)
+                                && row
+                                    .as_object()
+                                    .is_some_and(|fields| fields.get("usd_low").is_some()) =>
+                            {
+                                Ok(row)
+                            }
                             None if number(get(&row, "usd")).is_none() => Err(format!(
                                 "could not convert to float: {}",
                                 get(&row, "usd").py_repr()
@@ -772,7 +779,13 @@ impl Run {
         }
         let mut charges = 0.0;
         for row in &self.charges {
-            charges += number(get(row, "usd")).unwrap_or(0.0);
+            let Some(amount) = number(get(row, "usd")) else {
+                return refuse(format!(
+                    "unsettled grading charge for {} in charges.jsonl",
+                    get(row, "step").py_str()
+                ));
+            };
+            charges += amount;
         }
         Ok(Spend {
             attempts: usage::round_to(attempts, 4),
@@ -3099,6 +3112,18 @@ mod tests {
             .expect("pick");
             assert!(picked(&pick, "predecessor").py_eq(&text("att-001")));
         }
+    }
+
+    #[test]
+    fn an_unsettled_grading_charge_blocks_spending() {
+        let fixture = fixture();
+        put(
+            &fixture.run_dir.join("charges.jsonl"),
+            r#"{"at":"2026-01-01","step":"grading","usd":null,"usd_low":0.2}"#,
+        );
+        let run = fixture.run();
+        assert!(matches!(run.spend(), Err(Failure::Refused(_))));
+        refused(&run, &Choice::Next, None, "unsettled grading charge");
     }
 
     #[test]

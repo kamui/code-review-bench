@@ -1180,6 +1180,7 @@ struct Controller<'e> {
     retries_per_batch: usize,
     max_retries: usize,
     astra_recovery: bool,
+    astra_identities: HashMap<(&'static str, String), PathBuf>,
     /// How long launches wait for a person to renew an expiring Claude sign-in before the queue stops.
     sign_in_wait: Option<f64>,
     stopped: Option<Stop>,
@@ -1424,6 +1425,7 @@ impl<'e> Controller<'e> {
             retries_per_batch,
             max_retries,
             astra_recovery,
+            astra_identities: HashMap::new(),
             sign_in_wait,
             stopped: None,
             completed: 0,
@@ -1805,12 +1807,11 @@ impl<'e> Controller<'e> {
         }
         let record = read_json(&receipt)?;
         let astra = self.grader.model == client::ASTRA_63;
+        if astra && let Err(error) = self.check_astra_identity(attempt, &record) {
+            self.archive_astra_failure(attempt)?;
+            return Err(error);
+        }
         let recovery = astra.then(|| astra_failure(&record)).flatten();
-        let prior_failures = if astra {
-            self.prior_astra_failures(attempt)?
-        } else {
-            Vec::new()
-        };
         let failed = code != 0
             || !matches!(field(&record, "exit_code")?, Value::Int(digits) if digits == "0")
             || !field(&record, "verdicts_present")?.truthy()
@@ -1818,13 +1819,15 @@ impl<'e> Controller<'e> {
             || recovery.is_some()
             || (astra && optional(field(&record, "usage")?, "high").is_none());
         if failed {
-            if !prior_failures.is_empty() {
-                self.archive_astra_failure(attempt)?;
-            } else if let Some(kind) = recovery {
-                if self.recover_astra(index, attempt, &record, kind)? {
+            if astra {
+                if let Some(kind) = recovery
+                    && self.prior_astra_failures(attempt)?.is_empty()
+                    && self.recover_astra(index, attempt, &record, kind)?
+                {
                     return Ok(());
                 }
-            } else if !astra && self.retried(index, attempt, &record)? {
+                self.archive_astra_failure(attempt)?;
+            } else if self.retried(index, attempt, &record)? {
                 return Ok(());
             }
             self.set(index, "state", string("dispatch-failed"));
@@ -1851,16 +1854,6 @@ impl<'e> Controller<'e> {
             }
         }
         let identity = session_identity(attempt, &record)?;
-        for (prior, _) in prior_failures {
-            let previous =
-                session_identity(&prior, &read_json(&prior.join("work/dispatch.json"))?)?;
-            for ((name, current), (_, failed)) in identity.iter().zip(previous) {
-                if current.py_eq(&failed) {
-                    self.archive_astra_failure(attempt)?;
-                    return Err(format!("{name} reused from {}", shown(&prior)));
-                }
-            }
-        }
         for (name, value) in &identity {
             let shared = self.rows.iter().enumerate().any(|(other, row)| {
                 other != index
@@ -1891,7 +1884,13 @@ impl<'e> Controller<'e> {
         let outcome = if self.deterministic.contains(&index) {
             self.file_empty(index, &attempt)
         } else {
-            self.file(index, &attempt)
+            let result = self.file(index, &attempt);
+            if self.grader.model == client::ASTRA_63
+                && (result.is_err() || self.row_text(index, "state") == "mapping-failed")
+            {
+                self.archive_astra_failure(&attempt)?;
+            }
+            result
         };
         let label = self.label(index);
         self.guarded(&label, outcome)?;
@@ -1996,6 +1995,52 @@ impl<'e> Controller<'e> {
         Ok(())
     }
 
+    fn check_astra_identity(&mut self, attempt: &Path, record: &Value) -> R<()> {
+        for (name, value) in session_identity(attempt, record)? {
+            if !value.truthy() {
+                continue;
+            }
+            let previous = self
+                .astra_identities
+                .entry((name, dumps(&value)))
+                .or_insert_with(|| attempt.to_path_buf());
+            if previous != attempt {
+                return Err(format!("{name} reused from {}", shown(previous)));
+            }
+        }
+        Ok(())
+    }
+
+    fn bind_astra_queue(&self) -> R<()> {
+        let claims = self.archives.join(".astra-queues");
+        std::fs::create_dir_all(&claims)
+            .map_err(|error| format!("cannot create {}: {error}", shown(&claims)))?;
+        let claim = claims.join(&self.authorization.sha256);
+        let local = self.directory.join("astra-queue.json");
+        if !exists(&local)? {
+            let identity: Object = [
+                (
+                    "directory".to_string(),
+                    string(self.relative(&self.directory)?),
+                ),
+                ("id".to_string(), string(hex_id()?)),
+            ]
+            .into_iter()
+            .collect();
+            create_new(&local, &indented(&Value::Object(identity)))?;
+        }
+        let identity = read_json(&local)?;
+        if !exists(&claim)? {
+            create_new(&claim, &indented(&identity))?;
+        }
+        if text(&identity, "directory")? != self.relative(&self.directory)?
+            || !read_json(&claim)?.py_eq(&identity)
+        {
+            return Err("Astra authorization already belongs to a different queue".into());
+        }
+        Ok(())
+    }
+
     fn recover_astra(
         &mut self,
         index: usize,
@@ -2050,9 +2095,20 @@ impl<'e> Controller<'e> {
                 continue;
             }
             let receipt = prior.join("work/dispatch.json");
-            if exists(&receipt)?
-                && let Some(kind) = astra_failure(&read_json(&receipt)?)
-            {
+            let kind = if exists(&receipt)? {
+                astra_failure(&read_json(&receipt)?)
+            } else {
+                None
+            };
+            if retry_recorded(&prior)? {
+                let kind = kind.ok_or_else(|| {
+                    format!("cannot verify prior Astra recovery: {}", shown(&prior))
+                })?;
+                if !astra_retry_recorded(&prior, kind)? {
+                    return Err(format!("changed Astra recovery receipt: {}", shown(&prior)));
+                }
+            }
+            if let Some(kind) = kind {
                 failures.push((prior, kind));
             }
         }
@@ -2064,40 +2120,45 @@ impl<'e> Controller<'e> {
             return Ok(());
         }
         let failures = self.prior_astra_failures(attempt)?;
-        if failures.is_empty() {
-            return Ok(());
-        }
         let exhausted = || {
             format!(
                 "no Astra recovery authorization remains for {}",
                 shown(attempt)
             )
         };
-        let [(prior, kind)] = failures.as_slice() else {
-            return Err(exhausted());
+        let recovery = match failures.as_slice() {
+            [] => None,
+            [(prior, kind)] if self.astra_recovery && astra_retry_recorded(prior, kind)? => {
+                self.archive_astra_failure(prior)?;
+                Some(prior)
+            }
+            _ => return Err(exhausted()),
         };
-        if !self.astra_recovery || !astra_retry_recorded(prior, kind)? {
-            return Err(exhausted());
-        }
-        self.archive_astra_failure(prior)?;
-        let mut latest = prior.clone();
+        let mut latest: Option<PathBuf> = None;
         for path in entries(&self.batch_directory(index))? {
-            if attempt_number(&path) <= attempt_number(&latest)
-                || attempt_number(&path) >= attempt_number(attempt)
-                || !exists(&path.join("reservation.json"))?
-            {
+            let Some(number) = attempt_number(&path) else {
+                continue;
+            };
+            if Some(number) >= attempt_number(attempt) || !exists(&path.join("reservation.json"))? {
                 continue;
             }
-            if !exists(&path.join("work/dispatch.json"))?
-                && exists(&path.join("budget-resolution.json"))?
-            {
-                // The ledger validates the zero-charge proof again before every reservation.
+            if !exists(&path.join("work/dispatch.json"))? {
+                if !exists(&path.join("budget-resolution.json"))? {
+                    return Err(exhausted());
+                }
                 self.ledger()?;
                 continue;
             }
-            latest = path;
+            if latest
+                .as_deref()
+                .and_then(attempt_number)
+                .is_none_or(|previous| number > previous)
+            {
+                latest = Some(path);
+            }
         }
-        if latest != *prior
+        if let Some(latest) = latest
+            && Some(&latest) != recovery
             && (self.row_text(index, "blockedAttempt") != self.relative(&latest)?
                 || self.row_text(index, "dispatchSha256")
                     != digest(&latest.join("work/dispatch.json"))?)
@@ -2552,6 +2613,9 @@ impl<'e> Controller<'e> {
             }
             self.finish(event)?;
         }
+        if self.grader.model == client::ASTRA_63 {
+            self.bind_astra_queue()?;
+        }
         create_new(
             &attempt.join("reservation.json"),
             &dumps(&Value::Object(reservation)),
@@ -2639,6 +2703,17 @@ impl<'e> Controller<'e> {
     fn resume(&mut self, limit: Option<usize>, workers: usize) -> R<()> {
         for reservation in reservations(&self.directory)? {
             let saved = read_json(&reservation)?;
+            if self.grader.model == client::ASTRA_63 {
+                let attempt = reservation
+                    .parent()
+                    .ok_or("missing reservation directory")?;
+                let receipt = attempt.join("work/dispatch.json");
+                if exists(&receipt)?
+                    && let Err(error) = self.check_astra_identity(attempt, &read_json(&receipt)?)
+                {
+                    return self.block("failed", error, 2);
+                }
+            }
             if text(&saved, "authorizationSha256")? != self.authorization.sha256 {
                 return Err(format!(
                     "reserved attempt authorization changed: {}",

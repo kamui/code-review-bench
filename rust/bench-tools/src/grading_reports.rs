@@ -473,6 +473,21 @@ pub fn archive_attempt_with(
                 format!("pinned input changed: {}", at(pinned, "path")?.py_str()),
             ));
         }
+        let dispatch = attempt.join(b"work/dispatch.json");
+        if dispatch.is_file() {
+            let raw = std::fs::read(dispatch.to_path_buf())
+                .map_err(|error| file_failure(&error, dispatch.as_bytes()))?;
+            let redacted = redaction::redact(&raw, rules);
+            if path != output.join(b"evidence.tar.gz")
+                || session(&path)?.dispatch.flatten().as_deref()
+                    != Some(redacted.data.as_deref().unwrap_or(&raw))
+            {
+                return Err(Failure::new(
+                    "ValueError",
+                    format!("archived dispatch differs from {}", dispatch.display()),
+                ));
+            }
+        }
         return reference(&receipt, root);
     }
     let archive = output.join(b"evidence.tar.gz");
@@ -1285,11 +1300,21 @@ fn summarize(rows: &[Value], charges: &[Value], grading: &[Value]) -> Result<Val
     }
     let mut dollars = Vec::with_capacity(charges.len());
     for charge in charges {
-        dollars.push(Value::Float(to_float(at(charge, "usd")?)?));
+        let usd = at(charge, "usd")?;
+        if !matches!(usd, Value::Null) || get(charge, "usd_low")?.is_none() {
+            dollars.push(Value::Float(to_float(usd)?));
+        }
     }
     let charge_summary = object(vec![
         ("rows", Value::Int(charges.len().to_string())),
-        ("total_usd", round_value(sum(&dollars)?, 6)?),
+        (
+            "total_usd",
+            if dollars.len() == charges.len() {
+                round_value(sum(&dollars)?, 6)?
+            } else {
+                Value::Null
+            },
+        ),
     ]);
     let mut sessions = Groups::new();
     for row in grading {
@@ -1458,7 +1483,10 @@ fn markdown(summary: &Value) -> Result<String> {
         format!(
             "Other charges recorded in the runs (setup probes and grading): {} rows, {}. See `charges.jsonl`.",
             field(charges, "rows")?,
-            money(at(charges, "total_usd")?)?
+            match at(charges, "total_usd")? {
+                Value::Null => "unknown".to_string(),
+                total => money(total)?,
+            }
         ),
         String::new(),
     ]);
@@ -1468,6 +1496,20 @@ fn markdown(summary: &Value) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_unsettled_standalone_charge_keeps_the_run_total_unknown() {
+        let charges = [
+            loads(r#"{"usd":1}"#).unwrap(),
+            loads(r#"{"usd":null,"usd_low":0.2}"#).unwrap(),
+        ];
+        let summary = summarize(&[], &charges, &[]).unwrap();
+        assert!(matches!(
+            at(at(&summary, "charges").unwrap(), "total_usd"),
+            Ok(Value::Null)
+        ));
+        assert!(markdown(&summary).unwrap().contains("2 rows, unknown"));
+    }
 
     #[test]
     fn grading_cost_stays_unknown_when_one_attempt_has_no_settled_cost() {

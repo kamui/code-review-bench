@@ -187,6 +187,19 @@ fn astra_requires_a_successful_correction_after_a_malformed_edit() {
     assert!(get(&evidence, "malformed_verdict_edit").unwrap().truthy());
     assert!(!get(&evidence, "audit_violations").unwrap().truthy());
 
+    let unpriced = r#"{"type":"response_item","payload":{"type":"function_call","name":"mcp__grading__edit_verdicts","arguments":"{}"}}
+{"type":"response_item","payload":{"type":"function_call_output","output":"refused"}}
+"#;
+    std::fs::write(&path, format!("{malformed}{unpriced}")).unwrap();
+    let partial = astra_dispatch_evidence(&scratch.0, &rate, false).unwrap();
+    assert!(number(&usage_field(&partial, "low")) > 0.0);
+    assert!(matches!(usage_field(&partial, "high"), Value::Null));
+    assert!(matches!(
+        usage_field(&partial, "priced_total_usd"),
+        Value::Null
+    ));
+    assert!(get(&partial, "malformed_verdict_edit").unwrap().truthy());
+
     let edit = malformed
         .lines()
         .find(|line| line.contains("mcp__grading__edit_verdicts"))

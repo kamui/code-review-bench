@@ -1132,6 +1132,12 @@ struct Coverage {
     gap: bool,
 }
 
+pub(in crate::grade) fn fully_metered(raw: &str) -> S<bool> {
+    let mut coverage = Coverage::default();
+    coverage.add(raw)?;
+    Ok(!coverage.open && !coverage.gap)
+}
+
 impl Coverage {
     fn read(root: &Path) -> S<Self> {
         let mut found = Self::default();

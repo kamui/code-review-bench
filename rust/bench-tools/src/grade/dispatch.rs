@@ -1535,19 +1535,21 @@ fn dispatch_subscription(runner: &Runner, options: &Dispatch, kind: Kind) -> R<O
         reasons.push("no verdicts.json written".to_string());
     }
     if let Some((run, step)) = &options.charge
-        && !matches!(priced, Value::Null)
+        && (is_astra || !matches!(priced, Value::Null))
     {
-        append_charge(
-            run,
-            &object(vec![
-                ("at", text(&completed_at)),
-                ("step", text(step)),
-                ("usd", priced.clone()),
-                ("model", text(&options.client.model)),
-                ("billing", text("list-price-equivalent")),
-                ("session", field("session_id")),
-            ]),
-        )?;
+        let mut charge = object(vec![
+            ("at", text(&completed_at)),
+            ("step", text(step)),
+            ("usd", priced.clone()),
+            ("model", text(&options.client.model)),
+            ("billing", text("list-price-equivalent")),
+            ("session", field("session_id")),
+        ]);
+        if matches!(priced, Value::Null) {
+            let low = get(&field("usage"), "low").cloned().unwrap_or(Value::Null);
+            insert(&mut charge, "usd_low", low);
+        }
+        append_charge(run, &charge)?;
     }
     drop(held);
     if !reasons.is_empty() {

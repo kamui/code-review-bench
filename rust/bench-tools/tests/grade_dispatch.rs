@@ -1135,10 +1135,12 @@ fn astra_dispatch_distinguishes_progress_inactivity_overall_timeout_and_malforme
             termination.is_some()
         );
         assert!(!matches!(get(usage, "low"), Value::Null));
-        assert_eq!(
-            bench.charges().len(),
-            if termination.is_some() { 1 } else { 2 }
-        );
+        let charges = bench.charges();
+        assert_eq!(charges.len(), 2);
+        assert!(get(&charges[1], "usd").py_eq(get(usage, "priced_total_usd")));
+        if termination.is_some() {
+            assert!(get(&charges[1], "usd_low").py_eq(get(usage, "low")));
+        }
         assert!(!bench.work.join("home/.codex/auth.json").exists());
     }
 }

@@ -198,7 +198,9 @@ impl Fake {
             let at = args.iter().position(|arg| arg == name)?;
             Some(PathBuf::from(&args[at + 1]))
         };
-        std::fs::create_dir_all(argument("--work").unwrap()).unwrap();
+        let work = argument("--work").unwrap();
+        std::fs::create_dir_all(&work).unwrap();
+        write(&work.join("reviews/review-1.md"), "review");
         let target = argument("--target").unwrap();
         self.panic_if_requested("prepare", target.as_os_str());
         if target == Path::new("t12") {
@@ -1826,7 +1828,7 @@ fn astra_recovery_is_opt_in_and_never_maps_the_failed_attempt() {
     );
     assert_eq!(bench.fake.calls("map"), Vec::<Vec<String>>::new());
     assert!(
-        !bench
+        bench
             .root
             .join("queue/archives/r1/t1/attempt-1/evidence.tar.gz")
             .exists()
@@ -1949,6 +1951,123 @@ fn pending_astra_recovery() -> Bench {
     bench
 }
 
+fn astra_audit(bench: &Bench) -> Value {
+    let report = bench.root.join("report");
+    let bytes = |path: &Path| path.as_os_str().as_encoded_bytes().to_vec();
+    grading_reports::audit_log(&grading_reports::AuditLog {
+        root: bytes(&bench.root),
+        out: bytes(&report),
+        grading: vec![bytes(&bench.root.join("queue/archives"))],
+        runs: vec![],
+    })
+    .unwrap();
+    let summary = read_json(&report.join("summary.json")).unwrap();
+    list(&summary, "grading").unwrap()[0].clone()
+}
+
+#[test]
+fn astra_archives_unpriced_failures_without_a_recovery_grant() {
+    let bench = Bench::new(&["t1", "t2"], ASTRA_CALIBRATION);
+    bench.script().version = client::ASTRA_63_CLI;
+    bench
+        .script()
+        .astra_failures
+        .insert("t2".into(), (1, astra::INACTIVITY));
+    assert_eq!(bench.run(), Ok(1));
+    let group = astra_audit(&bench);
+    assert_eq!(count(&group, "sessions"), Ok(2));
+    assert!(matches!(field(&group, "total_cost_usd"), Ok(Value::Null)));
+    assert_eq!(bench.fake.calls("map").len(), 1);
+}
+
+#[test]
+fn astra_recovery_accounts_for_a_replacement_that_fails_mapping() {
+    let bench = pending_astra_recovery();
+    bench.script().map_code = 1;
+    assert_eq!(bench.run(), Ok(1));
+    assert_eq!(bench.rows(), states(&[("t1", "mapping-failed")]));
+    let group = astra_audit(&bench);
+    assert_eq!(count(&group, "sessions"), Ok(2));
+    assert_eq!(
+        Usd::of(field(&group, "total_cost_usd").unwrap()).unwrap(),
+        Usd::ONE.times(2)
+    );
+    std::fs::create_dir_all(bench.attempt("t1", 3)).unwrap();
+    assert_eq!(bench.run(), Ok(2));
+    assert_eq!(bench.dispatched(), ["t1", "t1"]);
+}
+
+#[test]
+fn astra_recovery_cannot_restart_from_a_different_directory_or_a_missing_workspace() {
+    let mut bench = astra_recovery_queue(1);
+    bench
+        .script()
+        .astra_failures
+        .insert("t1".into(), (2, astra::INACTIVITY));
+    assert_eq!(bench.run(), Ok(1));
+    let original = bench.directory.clone();
+    bench.directory = bench.root.join("queue/other");
+    assert_eq!(bench.run(), Ok(2));
+    assert!(reason(&bench).contains("different queue"));
+    bench.directory = original;
+    std::fs::remove_file(bench.attempt("t1", 1).join("work")).unwrap();
+    assert_eq!(bench.run(), Ok(2));
+    assert!(reason(&bench).contains("cannot verify prior Astra recovery"));
+    assert_eq!(bench.dispatched(), ["t1", "t1"]);
+    assert!(!bench.attempt("t1", 3).exists());
+}
+
+#[test]
+fn astra_never_recovers_an_overall_timeout_by_opening_another_attempt() {
+    for retries in [0, 1] {
+        let bench = astra_recovery_queue(retries);
+        bench
+            .script()
+            .astra_failures
+            .insert("t1".into(), (1, "overall-timeout"));
+        assert_eq!(bench.run(), Ok(1));
+        std::fs::create_dir_all(bench.attempt("t1", 2)).unwrap();
+        assert_eq!(bench.run(), Ok(2));
+        assert_eq!(bench.dispatched(), ["t1"]);
+    }
+}
+
+#[test]
+fn astra_refuses_to_reuse_another_sessions_archive() {
+    let bench = astra_recovery_queue(1);
+    let other = bench.root.join("other/r1/t1/attempt-1");
+    write(
+        &other.join("work/dispatch.json"),
+        r#"{"session_id":"another"}"#,
+    );
+    archive(&bench.root, &other, &bench.root.join("queue/archives")).unwrap();
+    bench
+        .script()
+        .astra_failures
+        .insert("t1".into(), (1, astra::INACTIVITY));
+    assert_eq!(bench.run(), Ok(2));
+    assert!(reason(&bench).contains("archived dispatch differs"));
+    assert_eq!(bench.run(), Ok(2));
+    assert_eq!(bench.dispatched(), ["t1"]);
+}
+
+#[test]
+fn astra_checks_failed_identities_across_batches_and_on_resume() {
+    let auth = format!(r#"{ASTRA_CALIBRATION}, "astraRecoveryRetriesPerBatch": 1"#);
+    let bench = Bench::new(&["t1", "t2"], &auth);
+    bench.script().version = client::ASTRA_63_CLI;
+    bench.script().shared_session = true;
+    bench
+        .script()
+        .astra_failures
+        .insert("t1".into(), (1, astra::INACTIVITY));
+    assert_eq!(bench.run(), Ok(2));
+    assert!(reason(&bench).contains("sessionId reused"));
+    assert_eq!(bench.run(), Ok(2));
+    assert_eq!(bench.dispatched(), ["t1", "t2"]);
+    assert_eq!(bench.fake.calls("map"), Vec::<Vec<String>>::new());
+}
+
 #[test]
 fn a_failed_astra_replacement_counts_in_the_audit_and_exhausts_recovery() {
     for failure in [astra::INACTIVITY, "overall-timeout"] {
@@ -1959,16 +2078,7 @@ fn a_failed_astra_replacement_counts_in_the_audit_and_exhausts_recovery() {
             .insert("t1".into(), (1, failure));
         assert_eq!(bench.run(), Ok(1));
         let report = bench.root.join("report");
-        let bytes = |path: &Path| path.as_os_str().as_encoded_bytes().to_vec();
-        grading_reports::audit_log(&grading_reports::AuditLog {
-            root: bytes(&bench.root),
-            out: bytes(&report),
-            grading: vec![bytes(&bench.root.join("queue/archives"))],
-            runs: vec![],
-        })
-        .unwrap();
-        let summary = read_json(&report.join("summary.json")).unwrap();
-        let group = &list(&summary, "grading").unwrap()[0];
+        let group = &astra_audit(&bench);
         assert_eq!(count(group, "sessions"), Ok(2));
         assert!(matches!(field(group, "total_cost_usd"), Ok(Value::Null)));
         let rows = std::fs::read_to_string(report.join("grading.jsonl")).unwrap();
@@ -1977,7 +2087,11 @@ fn a_failed_astra_replacement_counts_in_the_audit_and_exhausts_recovery() {
             Usd::ONE
         );
         let mut status = Vec::new();
-        grading_reports::status(&[bytes(&bench.directory)], &mut status).unwrap();
+        grading_reports::status(
+            &[bench.directory.as_os_str().as_encoded_bytes().to_vec()],
+            &mut status,
+        )
+        .unwrap();
         let status = String::from_utf8(status).unwrap();
         assert!(status.contains("unknown (priced subtotal $1.00)"));
         assert!(status.contains("unbounded") && status.contains("unsettled reservations 1"));

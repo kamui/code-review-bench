@@ -1558,6 +1558,7 @@ fn codex_evidence_from(
     let mut malformed_verdict_edit = false;
     let astra = get_str(rate, "model") == Some(ASTRA_63);
     let mut metering_snapshot = None;
+    let mut fully_metered = true;
     for (index, path) in paths.iter_mut().enumerate() {
         let mut meta = Value::Object(Object::default());
         let bytes = read(path)?;
@@ -1583,6 +1584,9 @@ fn codex_evidence_from(
             &bytes
         };
         let raw = std::str::from_utf8(raw).map_err(|error| error.to_string())?;
+        if allow_unpriced {
+            fully_metered &= super::dispatch::deciding::fully_metered(raw)?;
+        }
         let mut corrections = std::collections::HashMap::<String, String>::new();
         for line in raw.lines() {
             let record = parse(line.as_bytes())?;
@@ -1722,6 +1726,11 @@ fn codex_evidence_from(
             _ => return Err(String::from_utf8_lossy(&metered.stderr).trim().to_string()),
         }
     };
+    let settled = if fully_metered {
+        amount.clone()
+    } else {
+        Value::Null
+    };
     if matches!(amount, Value::Null) && !allow_unpriced {
         problems.insert("no billed Codex request usage found".to_string());
     }
@@ -1743,9 +1752,9 @@ fn codex_evidence_from(
         (
             "usage",
             object(vec![
-                ("priced_total_usd", amount.clone()),
-                ("low", amount.clone()),
-                ("high", amount),
+                ("priced_total_usd", settled.clone()),
+                ("low", amount),
+                ("high", settled),
                 ("billing", text("list-price-equivalent")),
                 ("requests", requests),
                 ("rate", rate.clone()),
