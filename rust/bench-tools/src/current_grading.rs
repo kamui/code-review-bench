@@ -4668,6 +4668,32 @@ mod tests {
     }
 
     #[test]
+    fn inventory_refuses_a_miss_while_the_same_link_moves_away_and_back() {
+        let root = repository(
+            "returning-link",
+            &[("a/attempt.json", ""), ("b/attempt.json", "")],
+        );
+        let link = root.path.join(b"link");
+        let directory = root.path.to_path_buf();
+        let other = directory.join("other");
+        let inactive = directory.join("inactive");
+        replace_link(&link.to_path_buf(), "a");
+        replace_link(&other, "b");
+        let found = pyfs::inspect_optional(link.as_bytes(), pyfs::Steps::AsTheSystem, |target| {
+            std::fs::rename(link.to_path_buf(), directory.join("aside"))?;
+            std::fs::rename(&other, link.to_path_buf())?;
+            std::fs::rename(target, &inactive)?;
+            assert!(link.join(b"attempt.json").is_file());
+            let present = target.join("attempt.json").try_exists()?;
+            std::fs::rename(&inactive, target)?;
+            std::fs::rename(directory.join("aside"), link.to_path_buf())?;
+            Ok(present)
+        });
+        assert!(found.is_err(), "{found:?}");
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
     fn inventory_retries_a_resolved_name_that_has_become_a_link() {
         let root = repository(
             "was-directory",

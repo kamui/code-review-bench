@@ -65,6 +65,91 @@ fn resolved(path: &[u8], steps: Steps) -> Result<Vec<u8>, Unresolved> {
     }
 }
 
+/// A link can move away and back while the check runs. Its inode still matches, but we may have
+/// looked for the record when its target was out of use and temporarily gone.
+#[cfg(target_os = "linux")]
+mod movement {
+    use nix::errno::Errno;
+    use nix::sys::inotify::{AddWatchFlags as Events, InitFlags, Inotify, WatchDescriptor};
+    use std::os::fd::AsRawFd;
+
+    // Closing an inotify instance can cost a grace period. Reuse one queue per thread. Only the
+    // watches for the current path are installed, and any event invalidates the whole check.
+    thread_local! {
+        static QUEUE: nix::Result<Inotify> = Inotify::init(InitFlags::IN_CLOEXEC | InitFlags::IN_NONBLOCK);
+    }
+
+    pub(super) struct Watch(WatchDescriptor);
+
+    impl Watch {
+        pub(super) fn new(link: &std::fs::File) -> nix::Result<Self> {
+            let held = format!("/proc/self/fd/{}", link.as_raw_fd());
+            QUEUE.with(|queue| {
+                let queue = queue.as_ref().map_err(|error| *error)?;
+                queue
+                    .add_watch(held.as_str(), Events::IN_MOVE_SELF | Events::IN_ONESHOT)
+                    .map(Self)
+            })
+        }
+
+        pub(super) fn moved(&self) -> bool {
+            QUEUE.with(|queue| {
+                !matches!(
+                    queue
+                        .as_ref()
+                        .map_err(|error| *error)
+                        .and_then(Inotify::read_events),
+                    Err(Errno::EAGAIN)
+                )
+            })
+        }
+    }
+
+    impl Drop for Watch {
+        fn drop(&mut self) {
+            QUEUE.with(|queue| {
+                if let Ok(queue) = queue {
+                    let _ = queue.rm_watch(self.0);
+                    // Discard IN_IGNORED from removing the watch.
+                    let _ = queue.read_events();
+                }
+            });
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+mod movement {
+    use nix::sys::event::{EvFlags, EventFilter, FilterFlag, KEvent, Kqueue};
+    use std::os::fd::AsRawFd;
+
+    pub(super) struct Watch(Kqueue, KEvent);
+
+    impl Watch {
+        pub(super) fn new(link: &std::fs::File) -> nix::Result<Self> {
+            let queue = Kqueue::new()?;
+            let change = KEvent::new(
+                link.as_raw_fd() as usize,
+                EventFilter::EVFILT_VNODE,
+                EvFlags::EV_ADD,
+                FilterFlag::NOTE_RENAME,
+                0,
+                0,
+            );
+            queue.kevent(&[change], &mut [], None)?;
+            Ok(Self(queue, change))
+        }
+
+        pub(super) fn moved(&self) -> bool {
+            let now = nix::libc::timespec {
+                tv_sec: 0,
+                tv_nsec: 0,
+            };
+            !matches!(self.0.kevent(&[], &mut [self.1], Some(now)), Ok(0))
+        }
+    }
+}
+
 /// Inspect a path without asking the system to follow a link. A missing name is meaningful here, so check that
 /// the link we read was not replaced before the inspection finished: its old target may already be gone.
 pub(crate) fn inspect_optional<T>(
@@ -87,19 +172,23 @@ pub(crate) fn inspect_optional<T>(
             .read(true)
             .custom_flags(LINK)
             .open(link)?;
-        let target = std::fs::read_link(link)?;
-        links.push((link.to_owned(), held));
-        Ok(target)
+        // An error setting up the watch (for example, a missing /proc) is never a missing record.
+        let watch = movement::Watch::new(&held).map_err(io::Error::other)?;
+        links.push((link.to_owned(), held, watch));
+        std::fs::read_link(link)
     });
     let found = match failure {
         Some(unresolved) if unresolved.error.kind() == io::ErrorKind::NotFound => None,
         Some(unresolved) => return Err(unresolved.error),
         None => Some(inspect(os(&resolved))?),
     };
-    for (link, held) in links {
+    for (link, held, watch) in &links {
         let before = held.metadata()?;
         let after = std::fs::symlink_metadata(link)?;
-        if !before.is_symlink() || (before.dev(), before.ino()) != (after.dev(), after.ino()) {
+        if watch.moved()
+            || !before.is_symlink()
+            || (before.dev(), before.ino()) != (after.dev(), after.ino())
+        {
             return Err(io::Error::other("a symbolic link changed during the check"));
         }
     }
