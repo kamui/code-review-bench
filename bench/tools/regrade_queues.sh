@@ -13,7 +13,8 @@
 # Run again with more WORKERS to raise concurrency on the batches left.
 # A rerun resumes every queue from its directory.
 # Exit 4 means the queue stopped launching at the plan's quota. A rerun resumes it once the meters allow.
-# Exit 6 means a queue was paused. Clear its pause explicitly before rerunning the driver.
+# Exit 6 means a queue was paused, even if that queue itself exited 0 or 5. No later queue starts.
+# Clear its pause explicitly before rerunning the driver.
 #
 # `status` calls no model. It prints each queue's mapped and planned batches, state, list-price spend, sessions
 # in flight, pinned client and the wall time of its runs, then the free space of the queue's filesystem.

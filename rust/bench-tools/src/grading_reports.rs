@@ -198,17 +198,25 @@ pub fn status(queues: &[Vec<u8>], out: &mut dyn Write) -> Result<()> {
     for argument in queues {
         let queue = PyPath::new(argument);
         let mut line = queue.as_bytes().to_vec();
-        let pause = if exists(&queue.join(crate::regrade::PAUSE_REQUEST.as_bytes())) {
+        let saved = if exists(&queue.join(b"status.json")) {
+            Some(read(&queue.join(b"status.json"))?)
+        } else {
+            None
+        };
+        // A pause can arrive during this report. The controller saves `paused` only while the marker exists, so a
+        // marker missing after that state was read has been cleared.
+        let pause = if crate::regrade::pause_requested(&queue.to_path_buf())
+            .map_err(|message| Failure::new("OSError", message))?
+        {
             " | pause requested"
         } else {
             ""
         };
-        if !exists(&queue.join(b"status.json")) {
+        let Some(saved) = saved else {
             line.extend_from_slice(format!(": not started{pause}\n").as_bytes());
             emit(out, &line)?;
             continue;
-        }
-        let saved = read(&queue.join(b"status.json"))?;
+        };
         let mut mapped = 0usize;
         for row in iterate(at(&saved, "batches")?)?.iter() {
             if at(row, "state")?.py_eq(&text("mapped")) {
@@ -240,7 +248,8 @@ pub fn status(queues: &[Vec<u8>], out: &mut dyn Write) -> Result<()> {
         let planned = at(&saved, "plannedBatches")?.py_str();
         let state = at(&saved, "state")?.py_str();
         let reason = if state == crate::regrade::PAUSED && pause.is_empty() {
-            " (pause since cleared; run the queue again to continue)".to_string()
+            " (pause since cleared; start the queue or resume its pipeline when authorized)"
+                .to_string()
         } else if at(&saved, "reason")?.truthy() {
             format!(" ({})", at(&saved, "reason")?.py_str())
         } else {

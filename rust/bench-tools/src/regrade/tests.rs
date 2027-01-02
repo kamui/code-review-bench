@@ -1,4 +1,5 @@
 use super::*;
+use std::io::Read;
 use std::sync::{Condvar, Mutex};
 use std::time::Instant;
 
@@ -1508,6 +1509,99 @@ fn workers_dispatch_together_and_each_batch_once() {
     assert_eq!(state(&bench), "mapped");
 }
 
+fn report(directory: &Path) -> Result<String, String> {
+    let mut out = Vec::new();
+    let queue = directory.as_os_str().as_encoded_bytes().to_vec();
+    grading_reports::status(&[queue], &mut out).map_err(|failure| failure.line())?;
+    Ok(String::from_utf8(out).unwrap())
+}
+
+fn fifo(path: &Path) {
+    nix::unistd::mkfifo(path, nix::sys::stat::Mode::S_IRWXU).unwrap();
+}
+
+/// Removes a FIFO before its open end closes, so a failed assertion leaves no thread waiting to open it.
+struct Unlink<'a>(&'a Path);
+
+impl Drop for Unlink<'_> {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(self.0);
+    }
+}
+
+fn nonblocking() -> std::fs::OpenOptions {
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut options = std::fs::OpenOptions::new();
+    options.custom_flags(nix::fcntl::OFlag::O_NONBLOCK.bits());
+    options
+}
+
+fn drain(reader: &mut std::fs::File, saved: &mut Vec<u8>) {
+    let mut chunk = [0; 1 << 16];
+    if let Ok(count) = reader.read(&mut chunk) {
+        saved.extend_from_slice(&chunk[..count]);
+    }
+}
+
+/// A queue whose controller has saved a pause, with the pause still in effect.
+fn paused_queue() -> Bench {
+    let bench = Bench::new(&["t1"], CLAUDE);
+    let run = bench.configuration(None, 1, None).unwrap();
+    let mut controller = Controller::new(&bench.fake, &run).unwrap();
+    controller.resume(None, 1).unwrap();
+    pause(&bench.directory).unwrap();
+    assert_eq!(controller.drive(None, 1), Ok(PAUSED_EXIT));
+    assert_eq!(state(&bench), PAUSED);
+    bench
+}
+
+#[test]
+fn a_pause_saved_while_status_loads_is_not_reported_as_cleared() {
+    let bench = paused_queue();
+    let (path, marker) = (
+        bench.directory.join("status.json"),
+        bench.directory.join(PAUSE_REQUEST),
+    );
+    let saved = std::fs::read(&path).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    std::fs::remove_file(&marker).unwrap();
+    fifo(&path);
+    std::thread::scope(|scope| {
+        let _unlink = Unlink(&path);
+        let reporting = scope.spawn(|| report(&bench.directory));
+        // The FIFO has a writer only once the report has started loading the saved status.
+        let started = Instant::now();
+        let mut loading = loop {
+            match nonblocking().write(true).open(&path) {
+                Ok(writer) => break writer,
+                Err(error) => assert!(
+                    started.elapsed() < Duration::from_secs(5),
+                    "the report never loaded the status: {error}"
+                ),
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        };
+        write(&marker, "");
+        loading.write_all(&saved).unwrap();
+        drop(loading);
+        let line = reporting.join().unwrap().unwrap();
+        assert!(line.contains(" | pause requested"), "{line}");
+        assert!(!line.contains("pause since cleared"), "{line}");
+    });
+}
+
+#[test]
+fn status_reports_a_failed_pause_lookup() {
+    let bench = paused_queue();
+    let marker = bench.directory.join(PAUSE_REQUEST);
+    std::fs::remove_file(&marker).unwrap();
+    std::os::unix::fs::symlink(&marker, &marker).unwrap();
+    let error = report(&bench.directory).unwrap_err();
+    assert!(error.starts_with("I/O error: cannot inspect"), "{error}");
+    std::fs::remove_file(bench.directory.join("status.json")).unwrap();
+    assert_eq!(report(&bench.directory), Err(error));
+}
+
 #[test]
 fn a_pause_drains_multiple_workers_and_persists_across_restart() {
     for transient in [true, false] {
@@ -1577,18 +1671,19 @@ fn a_pause_drains_multiple_workers_and_persists_across_restart() {
         assert_eq!(bench.run(), Ok(PAUSED_EXIT));
         assert_eq!(dumps(&bench.status()), dumps(&status));
         assert_eq!(bench.dispatched().len(), 2);
-        let report = |bench: &Bench| {
-            let mut out = Vec::new();
-            let queue = bench.directory.as_os_str().as_encoded_bytes().to_vec();
-            grading_reports::status(&[queue], &mut out).unwrap();
-            String::from_utf8(out).unwrap()
-        };
-        assert!(report(&bench).contains(" | pause requested"));
-        assert_eq!(report(&bench).contains(PAUSE_REASON), transient);
+        let held = report(&bench.directory).unwrap();
+        assert!(held.contains(" | pause requested"));
+        assert_eq!(held.contains(PAUSE_REASON), transient);
         unpause(&bench.directory).unwrap();
-        assert!(!report(&bench).contains("pause requested"));
-        assert!(!report(&bench).contains(PAUSE_REASON));
-        assert_eq!(report(&bench).contains("pause since cleared"), transient);
+        let cleared = report(&bench.directory).unwrap();
+        assert!(!cleared.contains("pause requested"));
+        assert!(!cleared.contains(PAUSE_REASON));
+        assert_eq!(
+            cleared.contains(
+                "(pause since cleared; start the queue or resume its pipeline when authorized)"
+            ),
+            transient
+        );
         if !transient {
             assert_eq!(bench.run(), Ok(1));
             assert_eq!(bench.dispatched().len(), 2);
@@ -1625,28 +1720,49 @@ fn a_pause_is_acknowledged_only_once_the_status_counts_the_reserved_session() {
             .step(&job.args, &job.log, &controller.client_path);
         controller.prepared_with(index, code).unwrap();
     }
-    // Saving the status blocks on this FIFO until the test reads it.
+    // A status larger than any pipe buffer holds its save in this FIFO until the test reads all of it.
+    controller
+        .invocation
+        .insert("padding".into(), string("x".repeat(1 << 21)));
     let saving = bench.directory.join("status.tmp");
-    nix::unistd::mkfifo(&saving, nix::sys::stat::Mode::S_IRWXU).unwrap();
+    fifo(&saving);
     std::thread::scope(|scope| {
+        let mut reader = nonblocking().read(true).open(&saving).unwrap();
+        let _unlink = Unlink(&saving);
         let launching = scope.spawn(|| {
             let (_sender, events) = mpsc::channel();
             controller.next_dispatch(None, 1, &events).unwrap()
         });
         let started = Instant::now();
-        while bench.reservations().is_empty() {
+        let mut saved = Vec::new();
+        while saved.is_empty() {
+            drain(&mut reader, &mut saved);
             assert!(
                 started.elapsed() < Duration::from_secs(5),
-                "nothing was reserved"
+                "the launch saved no status"
             );
             std::thread::sleep(Duration::from_millis(1));
         }
+        assert_eq!(bench.reservations().len(), 1);
+        let second = std::fs::File::open(bench.directory.join(DISPATCH_LOCK)).unwrap();
+        assert!(
+            nix::fcntl::Flock::lock(second, nix::fcntl::FlockArg::LockExclusiveNonblock).is_err(),
+            "the launch released the dispatch lock before it saved the status"
+        );
         let (sender, acknowledged) = mpsc::channel();
         let directory = &bench.directory;
         scope.spawn(move || sender.send(pause(directory)).unwrap());
         let early = acknowledged.recv_timeout(Duration::from_millis(300));
-        let saved = read_json(&saving).unwrap();
         assert!(early.is_err(), "the pause did not wait for the status");
+        while !launching.is_finished() {
+            drain(&mut reader, &mut saved);
+            assert!(
+                started.elapsed() < Duration::from_secs(30),
+                "the launch never finished saving"
+            );
+        }
+        reader.read_to_end(&mut saved).unwrap();
+        let saved = json(std::str::from_utf8(&saved).unwrap());
         assert_eq!(
             dumps(field(&saved, "outstandingReservations").unwrap()),
             "1"
