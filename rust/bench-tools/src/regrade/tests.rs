@@ -2209,6 +2209,75 @@ fn astra_rejects_a_conflicting_price_before_remapping() {
 }
 
 #[test]
+fn astra_settles_a_newer_replacement_against_its_own_reservation() {
+    let bench = pending_astra_recovery();
+    let pending = bench.status();
+    bench
+        .script()
+        .astra_failures
+        .insert("t1".into(), (1, "overall-timeout"));
+    assert_eq!(bench.run(), Ok(1));
+    write(&bench.directory.join("status.json"), &dumps(&pending));
+    for _ in 0..2 {
+        assert_eq!(bench.run(), Ok(1));
+        assert_eq!(count(&bench.status(), "unknownReservations"), Ok(1));
+    }
+    assert_eq!(bench.dispatched(), ["t1", "t1"]);
+}
+
+#[test]
+fn astra_keeps_the_last_failed_attempt_reserved_when_both_copies_are_lost() {
+    for number in [1, 2] {
+        let bench = if number == 1 {
+            astra_recovery_queue(1)
+        } else {
+            pending_astra_recovery()
+        };
+        bench
+            .script()
+            .astra_failures
+            .insert("t1".into(), (1, "overall-timeout"));
+        assert_eq!(bench.run(), Ok(1));
+        assert_eq!(count(&bench.status(), "unknownReservations"), Ok(1));
+        let attempt = bench.attempt("t1", number);
+        let archive = bench
+            .root
+            .join(format!("queue/archives/r1/t1/attempt-{number}"));
+        let saved = bench.root.join("saved-attempt");
+        std::fs::rename(&attempt, &saved).unwrap();
+        std::fs::rename(&archive, bench.root.join("saved-archive")).unwrap();
+        assert_eq!(bench.run(), Ok(2));
+        assert!(reason(&bench).contains("missing or changed Astra reservation"));
+        assert!(matches!(
+            field(&bench.status(), "spentUpperUsd"),
+            Ok(Value::Null)
+        ));
+        std::fs::create_dir_all(attempt.join("work")).unwrap();
+        std::fs::copy(
+            saved.join("reservation.json"),
+            attempt.join("reservation.json"),
+        )
+        .unwrap();
+        write(
+            &attempt.join("budget-resolution.json"),
+            r#"{"evidence": [], "chargeUpperUsd": 0}"#,
+        );
+        assert_eq!(bench.run(), Ok(2));
+        assert!(matches!(
+            field(&bench.status(), "spentUpperUsd"),
+            Ok(Value::Null)
+        ));
+        std::fs::rename(&attempt, bench.root.join("partial")).unwrap();
+        std::fs::rename(saved, &attempt).unwrap();
+        std::fs::rename(bench.root.join("saved-archive"), archive).unwrap();
+        assert_eq!(bench.run(), Ok(1));
+        assert_eq!(count(&bench.status(), "unknownReservations"), Ok(1));
+        assert_eq!(bench.dispatched().len(), number as usize);
+        assert_eq!(bench.fake.calls("map"), Vec::<Vec<String>>::new());
+    }
+}
+
+#[test]
 fn astra_refuses_a_missing_predecessor_even_when_both_copies_are_gone() {
     let bench = astra_recovery_queue(1);
     bench
