@@ -1030,6 +1030,11 @@ fn charge_rows(run: &PyPath) -> Result<Vec<Value>> {
 
 /// `root.glob("*/*/attempt-*/evidence.tar.gz")`, sorted.
 fn session_archives(root: &PyPath) -> Vec<PyPath> {
+    attempt_files_named(root, b"evidence.tar.gz")
+}
+
+/// `root.glob("*/*/attempt-*/NAME")`, sorted.
+fn attempt_files_named(root: &PyPath, name: &[u8]) -> Vec<PyPath> {
     let mut found = Vec::new();
     for run in names(root) {
         let run = root.join(&run);
@@ -1046,9 +1051,9 @@ fn session_archives(root: &PyPath) -> Vec<PyPath> {
                     continue;
                 }
                 let attempt = task.join(&attempt);
-                let archive = attempt.join(b"evidence.tar.gz");
-                if is_dir(&attempt) && lexists(&archive) {
-                    found.push(archive);
+                let file = attempt.join(name);
+                if is_dir(&attempt) && lexists(&file) {
+                    found.push(file);
                 }
             }
         }
@@ -1140,9 +1145,52 @@ fn load_bytes(bytes: &[u8]) -> Result<Value> {
     loads(&decoded)
 }
 
-/// `grading_rows(root)`: one row per archived grading session that holds a dispatch record.
+/// A row of unknown cost for each Astra reservation no archived dispatch record settles. A refused preflight started
+/// no session.
+fn unsettled_rows(root: &PyPath, settled: &[PyPath]) -> Result<Vec<Value>> {
+    let mut rows = Vec::new();
+    for reservation in attempt_files_named(root, b"reservation.json") {
+        let attempt = parent(&reservation);
+        if settled.contains(&attempt) {
+            continue;
+        }
+        let task = parent(&attempt);
+        let run = parent(&task);
+        let record = read(&reservation)?;
+        let authorization = at(&record, "authorizationSha256")?.py_str();
+        let preflight = root
+            .join(b".astra-queues")
+            .join(format!("{authorization}.history").as_bytes())
+            .join(name_bytes(&run))
+            .join(name_bytes(&task))
+            .join(name_bytes(&attempt))
+            .join(b"preflight");
+        if preflight.is_file()
+            && read_text(&preflight)? == format!("refused {}", digest(&reservation)?)
+        {
+            continue;
+        }
+        rows.push(object(vec![
+            ("run", name_text(&run)?),
+            ("task", name_text(&task)?),
+            ("attempt", name_text(&attempt)?),
+            ("model", optional(get(&record, "model")?)),
+            ("effort", optional(get(&record, "effort")?)),
+            ("reviews", zero()),
+            ("dispatched_at", Value::Null),
+            ("ended_at", Value::Null),
+            ("seconds", Value::Null),
+            ("cost_usd", Value::Null),
+            ("exit_code", Value::Null),
+        ]));
+    }
+    Ok(rows)
+}
+
+/// `grading_rows(root)`: one row per archived grading session that holds a dispatch record, then the unsettled ones.
 fn grading_rows(root: &PyPath) -> Result<Vec<Value>> {
     let mut rows = Vec::new();
+    let mut settled = Vec::new();
     for archive in session_archives(root) {
         let Session { names, dispatch } = session(&archive)?;
         let Some(dispatch) = dispatch else {
@@ -1189,7 +1237,9 @@ fn grading_rows(root: &PyPath) -> Result<Vec<Value>> {
         row.push(("cost_usd", cost));
         row.push(("exit_code", optional(get(&record, "exit_code")?)));
         rows.push(object(row));
+        settled.push(attempt);
     }
+    rows.extend(unsettled_rows(root, &settled)?);
     Ok(rows)
 }
 
@@ -1361,7 +1411,11 @@ fn summarize(rows: &[Value], charges: &[Value], grading: &[Value]) -> Result<Val
             ),
             (
                 "median_session_seconds",
-                number_value(median(&timed)?.round_integer()?)?,
+                if timed.is_empty() {
+                    Value::Null
+                } else {
+                    number_value(median(&timed)?.round_integer()?)?
+                },
             ),
         ]));
     }

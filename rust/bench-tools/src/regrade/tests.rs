@@ -1931,7 +1931,14 @@ fn astra_recovery_uses_a_fresh_session_and_keeps_both_attempts_in_accounting() {
             );
         }
         let status = bench.status();
+        let replacement = read_json(&bench.attempt("t1", 2).join("reservation.json")).unwrap();
+        let spent = field(&replacement, "spentBeforeUpperUsd").unwrap();
         if failure == astra::INACTIVITY {
+            assert!(matches!(spent, Value::Null));
+            assert_eq!(
+                Usd::of(field(&replacement, "knownSpentBeforeUpperUsd").unwrap()).unwrap(),
+                Usd::default()
+            );
             assert!(matches!(
                 field(&status, "spentUpperUsd").unwrap(),
                 Value::Null
@@ -1943,6 +1950,8 @@ fn astra_recovery_uses_a_fresh_session_and_keeps_both_attempts_in_accounting() {
                 Usd::ONE
             );
         } else {
+            assert_eq!(Usd::of(spent).unwrap(), Usd::ONE);
+            assert!(optional(&replacement, "knownSpentBeforeUpperUsd").is_none());
             assert_eq!(count(&status, "outstandingReservations"), Ok(0));
             assert_eq!(
                 Usd::of(field(&status, "spentUpperUsd").unwrap()).unwrap(),
@@ -2568,7 +2577,176 @@ fn astra_settles_an_active_session_after_an_incomplete_reservation_write() {
     let mapped = &list(&status, "batches").unwrap()[0];
     assert_eq!(text(mapped, "state"), Ok("mapped"));
     checked(&bench.root, field(mapped, "evidence").unwrap()).unwrap();
-    assert_eq!(count(&astra_audit(&bench), "sessions"), Ok(1));
+    let group = astra_audit(&bench);
+    assert_eq!(count(&group, "sessions"), Ok(2));
+    assert!(matches!(field(&group, "total_cost_usd"), Ok(Value::Null)));
+
+    std::fs::remove_file(&local).unwrap();
+    std::fs::copy(
+        bench
+            .root
+            .join("queue/archives/r1/t2/attempt-1/reservation.json"),
+        &local,
+    )
+    .unwrap();
+    assert_eq!(bench.run(), Ok(1));
+    assert!(reason(&bench).contains("Reserved attempt has no receipt"));
+    assert_eq!(bench.dispatched(), ["t1"]);
+}
+
+#[test]
+fn the_audit_counts_a_launched_astra_session_that_left_no_receipt() {
+    let bench = astra_round(&["t1", "t2"]);
+    assert_eq!(bench.run(), Ok(0));
+    let archives = bench.root.join("queue/archives");
+    let lose = |target: &str| {
+        for name in ["evidence.json", "evidence.tar.gz"] {
+            std::fs::remove_file(archives.join(format!("r1/{target}/attempt-1/{name}"))).unwrap();
+        }
+    };
+    lose("t2");
+    let group = astra_audit(&bench);
+    assert_eq!(text(&group, "model"), Ok(client::ASTRA_63));
+    assert_eq!(count(&group, "sessions"), Ok(2));
+    assert!(matches!(field(&group, "total_cost_usd"), Ok(Value::Null)));
+
+    let hash = digest(&archives.join("r1/t2/attempt-1/reservation.json")).unwrap();
+    let history = archives
+        .join(".astra-queues")
+        .join(format!("{}.history", digest(&bench.authorization).unwrap()));
+    write(
+        &history.join("r1/t2/attempt-1/preflight"),
+        &format!("refused {hash}"),
+    );
+    let group = astra_audit(&bench);
+    assert_eq!(count(&group, "sessions"), Ok(1));
+    assert_eq!(
+        Usd::of(field(&group, "total_cost_usd").unwrap()).unwrap(),
+        Usd::ONE
+    );
+
+    lose("t1");
+    let group = astra_audit(&bench);
+    assert_eq!(count(&group, "sessions"), Ok(1));
+    assert!(matches!(field(&group, "total_cost_usd"), Ok(Value::Null)));
+    assert!(matches!(
+        field(&group, "median_session_seconds"),
+        Ok(Value::Null)
+    ));
+}
+
+#[test]
+fn astra_rebuilds_a_lost_recovery_archive_only_from_the_same_evidence() {
+    let bench = pending_astra_recovery();
+    let archive = bench.root.join("queue/archives/r1/t1/attempt-1");
+    for name in ["evidence.json", "evidence.tar.gz"] {
+        std::fs::remove_file(archive.join(name)).unwrap();
+    }
+    let transcript = bench
+        .attempt("t1", 1)
+        .join("work/home/.claude/projects/fixture/session.jsonl");
+    let saved = std::fs::read(&transcript).unwrap();
+    std::fs::remove_file(&transcript).unwrap();
+    for _ in 0..2 {
+        assert_eq!(bench.run(), Ok(2));
+        assert!(
+            reason(&bench).contains("restore the original archive"),
+            "{}",
+            reason(&bench)
+        );
+        assert!(!archive.join("evidence.json").exists());
+        assert_eq!(bench.dispatched(), ["t1"]);
+    }
+    std::fs::write(&transcript, saved).unwrap();
+    assert_eq!(bench.run(), Ok(0));
+    assert_eq!(bench.dispatched(), ["t1", "t1"]);
+}
+
+/// A queue whose dispatch worker panicked after its session failed and wrote a receipt.
+fn panicked_astra_dispatch(retries: usize) -> Bench {
+    let bench = astra_recovery_queue(retries);
+    bench
+        .script()
+        .astra_failures
+        .insert("t1".into(), (1, astra::INACTIVITY));
+    let config = bench.configuration(None, 1, None).unwrap();
+    let mut controller = Controller::new(&bench.fake, &config).unwrap();
+    controller.resume(None, 1).unwrap();
+    for (index, job) in controller.prefetch(None, 1).unwrap() {
+        let code = bench
+            .fake
+            .step(&job.args, &job.log, &controller.client_path);
+        controller.prepared_with(index, code).unwrap();
+    }
+    let (_sender, events) = mpsc::channel();
+    let job = controller.next_dispatch(None, 1, &events).unwrap().unwrap();
+    bench
+        .fake
+        .step(&job.args, &job.log, &controller.client_path)
+        .unwrap();
+    controller
+        .finish(Event::Dispatched(job.attempt, None))
+        .unwrap();
+    drop(controller);
+    bench
+}
+
+#[test]
+fn astra_recovers_a_panicked_dispatch_once_an_operator_opens_the_next_attempt() {
+    let bench = panicked_astra_dispatch(1);
+    assert_eq!(bench.run(), Ok(1));
+    assert!(reason(&bench).contains("dispatch panicked"));
+    assert_eq!(bench.dispatched(), ["t1"]);
+    std::fs::create_dir_all(bench.attempt("t1", 2)).unwrap();
+    assert_eq!(bench.run(), Ok(0), "{}", reason(&bench));
+    assert_eq!(bench.dispatched(), ["t1", "t1"]);
+    assert_eq!(bench.rows(), states(&[("t1", "mapped")]));
+    let failed = bench.attempt("t1", 1);
+    assert_eq!(astra_retry_recorded(&failed, astra::INACTIVITY), Ok(true));
+    let receipt = read_json(
+        &bench
+            .root
+            .join("queue/archives/r1/t1/attempt-1/evidence.json"),
+    )
+    .unwrap();
+    assert!(
+        list(&receipt, "files")
+            .unwrap()
+            .iter()
+            .any(|file| text(file, "path") == Ok("disposition.json"))
+    );
+    assert_eq!(count(&bench.status(), "unknownReservations"), Ok(1));
+    assert_eq!(bench.run(), Ok(0));
+    assert_eq!(bench.dispatched(), ["t1", "t1"]);
+
+    let unauthorized = panicked_astra_dispatch(0);
+    std::fs::create_dir_all(unauthorized.attempt("t1", 2)).unwrap();
+    assert_eq!(unauthorized.run(), Ok(2));
+    assert!(reason(&unauthorized).contains("no Astra recovery authorization remains"));
+    assert_eq!(unauthorized.dispatched(), ["t1"]);
+}
+
+#[test]
+fn astra_never_maps_a_filed_batch_again_to_repair_its_evidence() {
+    let bench = astra_round(&["t1"]);
+    let pruning = bench.attempt("t1", 1).join("work/workspace-pruned.json");
+    bench.script().rewrite_after = Some(("dispatch", pruning.join("unreadable"), ""));
+    assert_eq!(bench.run(), Ok(2));
+    bench.script().rewrite_after = None;
+    assert!(reason(&bench).contains("cannot read"), "{}", reason(&bench));
+    assert_eq!(bench.rows(), states(&[("t1", "mapped")]));
+    assert_eq!(bench.run(), Ok(2));
+    assert_eq!(bench.fake.calls("map").len(), 1);
+
+    std::fs::remove_dir_all(&pruning).unwrap();
+    assert_eq!(bench.run(), Ok(0), "{}", reason(&bench));
+    assert_eq!(bench.fake.calls("map").len(), 1);
+    assert_eq!(bench.dispatched(), ["t1"]);
+    let status = bench.status();
+    let row = &list(&status, "batches").unwrap()[0];
+    checked(&bench.root, field(row, "evidence").unwrap()).unwrap();
+    assert!(!list(row, "mapEvidence").unwrap().is_empty());
+    assert!(optional(row, "unpinnedMapLog").is_none());
 }
 
 #[test]

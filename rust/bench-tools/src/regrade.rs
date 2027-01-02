@@ -26,6 +26,8 @@ use std::time::Duration;
 pub const QUOTA_STOPPED: &str = "quota-stopped";
 const BLOCKED_CHECK: &str = "blocked-check";
 const DISPATCH_PANICKED: &str = "dispatch-panicked";
+/// The row field naming a successful mapping's log until `mapEvidence` pins it.
+const UNPINNED_MAP_LOG: &str = "unpinnedMapLog";
 const QUOTA_STOP_PERCENT: f64 = 95.0;
 /// Where a reading holds when the stored ChatGPT sign-in expires, in Unix seconds.
 const CODEX_EXPIRY: &str = "codex_sign_in_expires_at";
@@ -1870,16 +1872,7 @@ impl<'e> Controller<'e> {
         }
         let record = read_json(&receipt)?;
         if astra {
-            let hash = digest(&receipt)?;
-            let pin = self.astra_history(attempt)?.join("dispatch.sha256");
-            if !exists(&pin)? {
-                publish_new(&pin, &hash)?;
-            }
-            self.set(index, "reservedDispatchSha256", string(hash));
-            if let Err(error) = self.check_astra_identity(attempt, &record) {
-                self.ensure_astra_archive(attempt)?;
-                return Err(error);
-            }
+            self.pin_astra_dispatch(index, attempt, &record)?;
         }
         let recovery = astra.then(|| astra_failure(&record)).flatten();
         let failed = code != 0
@@ -2002,7 +1995,10 @@ impl<'e> Controller<'e> {
             }
             Err(error) => return Err(error),
         };
-        let map_log = if self.grader.model == client::ASTRA_63 {
+        let astra = self.grader.model == client::ASTRA_63;
+        let dispatch = digest(&receipt)?;
+        let cost = field(field(&record, "usage")?, "high")?.clone();
+        let map_log = if astra {
             let last = latest_map_log(attempt)?.map(|(number, _)| number).max(
                 self.astra_archives
                     .get(attempt)
@@ -2052,11 +2048,23 @@ impl<'e> Controller<'e> {
         } else {
             self.set(index, "blockedChecks", Value::Array(Vec::new()));
         }
-        if self.grader.model == client::ASTRA_63 {
-            self.set(index, "mapEvidence", map_evidence(attempt, &map_log)?);
+        let mut unpinned = None;
+        if astra {
+            match map_evidence(attempt, &map_log) {
+                Ok(pins) => self.set(index, "mapEvidence", pins),
+                // The grades are filed, so the row is saved as mapped and a restart pins this log.
+                Err(error) => {
+                    self.unset(index, "mapEvidence");
+                    let name = Path::new(map_log.file_name().unwrap_or_default());
+                    self.set(index, UNPINNED_MAP_LOG, path_value(name));
+                    unpinned = Some(error);
+                }
+            }
         }
         self.unset(index, "evidence");
-        self.unarchived.push_back((index, attempt.to_path_buf()));
+        if unpinned.is_none() {
+            self.unarchived.push_back((index, attempt.to_path_buf()));
+        }
         if blocked {
             self.set(index, "blockedAttempt", string(self.relative(attempt)?));
         } else {
@@ -2073,14 +2081,13 @@ impl<'e> Controller<'e> {
             string(if blocked { BLOCKED_CHECK } else { "mapped" }),
         );
         self.set(index, "inputFingerprint", string(fingerprint));
-        self.set(
-            index,
-            "costUpperUsd",
-            field(field(&record, "usage")?, "high")?.clone(),
-        );
-        self.set(index, "dispatchSha256", string(digest(&receipt)?));
+        self.set(index, "costUpperUsd", cost);
+        self.set(index, "dispatchSha256", string(dispatch));
         self.completed += 1;
         self.save_running()?;
+        if let Some(error) = unpinned {
+            return Err(error);
+        }
         let reviews = self.rows[index]
             .get("reviews")
             .map(Value::py_str)
@@ -2093,6 +2100,20 @@ impl<'e> Controller<'e> {
         say(&format!(
             "{disposition} {run}/{target}; {reviews} reviews; {spending}"
         ));
+        Ok(())
+    }
+
+    fn pin_astra_dispatch(&mut self, index: usize, attempt: &Path, record: &Value) -> R<()> {
+        let hash = digest(&attempt.join("work/dispatch.json"))?;
+        let pin = self.astra_history(attempt)?.join("dispatch.sha256");
+        if !exists(&pin)? {
+            publish_new(&pin, &hash)?;
+        }
+        self.set(index, "reservedDispatchSha256", string(hash));
+        if let Err(error) = self.check_astra_identity(attempt, record) {
+            self.ensure_astra_archive(attempt)?;
+            return Err(error);
+        }
         Ok(())
     }
 
@@ -2258,14 +2279,20 @@ impl<'e> Controller<'e> {
         {
             return Err(format!("changed mapped dispatch: {}", shown(&mapped)));
         }
-        let pinned = self.rows[index].get("evidence");
         if !paid {
-            if let Some(evidence) = pinned {
+            if let Some(evidence) = self.rows[index].get("evidence") {
                 let saved = read_json(&checked(&self.root, evidence)?)?;
                 checked(&self.root, field(&saved, "archive")?)?;
             }
             return Ok(());
         }
+        let unpinned = self.row_text(index, UNPINNED_MAP_LOG);
+        if !unpinned.is_empty() {
+            let pins = map_evidence(&mapped, &mapped.join(unpinned))?;
+            self.set(index, "mapEvidence", pins);
+            self.unset(index, UNPINNED_MAP_LOG);
+        }
+        let pinned = self.rows[index].get("evidence");
         let expected = self.rows[index].get("mapEvidence");
         if let Some(archive) = self.astra_archives.get(&mapped) {
             let receipt = read_json(&checked(&self.root, &archive.evidence)?)?;
@@ -2434,6 +2461,7 @@ impl<'e> Controller<'e> {
             if attempt_number(&attempt) == Some(1) {
                 continue;
             }
+            self.reconcile_panicked_dispatch(index, &attempt)?;
             let last_reserved = if exists(&attempt.join("reservation.json"))? {
                 attempt_number(&attempt)
             } else {
@@ -2494,6 +2522,26 @@ impl<'e> Controller<'e> {
         Ok(())
     }
 
+    /// Once an operator opens `next` after a panicked dispatch, record what `settle` would have recorded for it.
+    fn reconcile_panicked_dispatch(&mut self, index: usize, next: &Path) -> R<()> {
+        let attempt = self.root.join(self.row_text(index, "workspace"));
+        let receipt = attempt.join("work/dispatch.json");
+        if self.row_text(index, "state") != DISPATCH_PANICKED
+            || attempt_number(&attempt) >= attempt_number(next)
+            || !exists(&receipt)?
+        {
+            return Ok(());
+        }
+        let record = read_json(&receipt)?;
+        self.pin_astra_dispatch(index, &attempt, &record)?;
+        if let Some(kind) = astra_failure(&record)
+            && self.prior_astra_failures(&attempt)?.is_empty()
+        {
+            self.record_astra_recovery(&attempt, &record, kind)?;
+        }
+        Ok(())
+    }
+
     fn recover_astra(
         &mut self,
         index: usize,
@@ -2501,6 +2549,15 @@ impl<'e> Controller<'e> {
         record: &Value,
         kind: &str,
     ) -> R<bool> {
+        if !self.record_astra_recovery(attempt, record, kind)? {
+            return Ok(false);
+        }
+        say(&format!("Retrying {} ({kind})", self.label(index)));
+        self.queue_replacement(index, attempt)?;
+        Ok(true)
+    }
+
+    fn record_astra_recovery(&self, attempt: &Path, record: &Value, kind: &str) -> R<bool> {
         let eligible = self.astra_recovery
             && !field(record, "audit_violations")?.truthy()
             && !optional(record, "subagents").is_some_and(Value::truthy)
@@ -2529,15 +2586,44 @@ impl<'e> Controller<'e> {
             return Ok(false);
         }
         self.ensure_astra_archive(attempt)?;
-        say(&format!("Retrying {} ({kind})", self.label(index)));
-        self.queue_replacement(index, attempt)?;
+        let pin = self.astra_evidence_pin(attempt)?;
+        if !exists(&pin)? {
+            let archived = read_json(&self.astra_archive(attempt)?.join("evidence.json"))?;
+            publish_new(&pin, &files_digest(&archived)?)?;
+        }
         Ok(true)
     }
 
+    fn astra_evidence_pin(&self, attempt: &Path) -> R<PathBuf> {
+        Ok(self.astra_history(attempt)?.join("evidence.sha256"))
+    }
+
     fn ensure_astra_archive(&self, attempt: &Path) -> R<()> {
+        let directory = self.astra_archive(attempt)?;
+        let receipt = directory.join("evidence.json");
+        let rebuilt = !exists(&receipt)?;
         let evidence = self.effects.archive(&self.root, attempt, &self.archives)?;
         let archived = read_json(&checked(&self.root, &evidence)?)?;
         checked(&self.root, field(&archived, "archive")?)?;
+        let pin = self.astra_evidence_pin(attempt)?;
+        if !exists(&pin)? {
+            return Ok(());
+        }
+        let expected = std::fs::read_to_string(&pin)
+            .map_err(|error| format!("cannot read {}: {error}", shown(&pin)))?;
+        if files_digest(&read_json(&receipt)?)? != expected {
+            if rebuilt {
+                for name in ["evidence.json", "evidence.tar.gz"] {
+                    let path = directory.join(name);
+                    std::fs::remove_file(&path)
+                        .map_err(|error| format!("cannot remove {}: {error}", shown(&path)))?;
+                }
+            }
+            return Err(format!(
+                "the recovery's evidence is incomplete or changed; restore the original archive at {}",
+                shown(&directory)
+            ));
+        }
         Ok(())
     }
 
@@ -3042,15 +3128,19 @@ impl<'e> Controller<'e> {
         if digest(&self.authorization.path)? != self.authorization.sha256 {
             return Err("authorization changed before reservation".into());
         }
+        let reserved_before = reserved_total(&outstanding);
         let mut reservation: Object = [
             (
                 "maxBudgetUsd".to_string(),
                 budget.map_or(Value::Null, Usd::json),
             ),
-            ("spentBeforeUpperUsd".to_string(), settled.json()),
+            (
+                "spentBeforeUpperUsd".to_string(),
+                reserved_before.map_or(Value::Null, |_| settled.json()),
+            ),
             (
                 "reservedBeforeUsd".to_string(),
-                reserved_total(&outstanding).map_or(Value::Null, Usd::json),
+                reserved_before.map_or(Value::Null, Usd::json),
             ),
             (
                 "authorizationSha256".to_string(),
@@ -3067,7 +3157,12 @@ impl<'e> Controller<'e> {
             }
             self.finish(event)?;
         }
+        if reserved_before.is_none() {
+            reservation.insert("knownSpentBeforeUpperUsd".into(), settled.json());
+        }
         if self.grader.model == client::ASTRA_63 {
+            reservation.insert("model".into(), string(&self.grader.model));
+            reservation.insert("effort".into(), string(&self.grader.effort));
             reservation.insert("reservationId".into(), string(hex_id()?));
             let history = self.astra_history(&attempt)?;
             args.extend(["--astra-queue-history".into(), history.into()]);
@@ -3580,6 +3675,13 @@ fn map_evidence(attempt: &Path, log: &Path) -> R<Value> {
         ));
     }
     Ok(Value::Array(pins))
+}
+
+/// The digest of the files an archive receipt lists, which a rebuild from the same evidence reproduces.
+fn files_digest(receipt: &Value) -> R<String> {
+    Ok(sha256::hex_digest(
+        dumps(field(receipt, "files")?).as_bytes(),
+    ))
 }
 
 fn check_map_evidence(expected: Option<&Value>, receipt: &Value) -> R<()> {
