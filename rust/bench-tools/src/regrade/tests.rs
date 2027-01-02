@@ -2209,6 +2209,106 @@ fn astra_rejects_a_conflicting_price_before_remapping() {
 }
 
 #[test]
+fn astra_refuses_missing_or_stale_status_after_losing_a_replacement() {
+    let bench = pending_astra_recovery();
+    let status = bench.directory.join("status.json");
+    let stale = bench.status();
+    bench
+        .script()
+        .astra_failures
+        .insert("t1".into(), (1, "overall-timeout"));
+    assert_eq!(bench.run(), Ok(1));
+    std::fs::rename(bench.attempt("t1", 2), bench.root.join("saved-attempt")).unwrap();
+    std::fs::rename(
+        bench.root.join("queue/archives/r1/t1/attempt-2"),
+        bench.root.join("saved-archive"),
+    )
+    .unwrap();
+    std::fs::rename(&status, bench.root.join("saved-status")).unwrap();
+    for _ in 0..2 {
+        assert!(
+            bench
+                .run()
+                .unwrap_err()
+                .contains("restore the complete Astra queue status")
+        );
+        assert!(!status.exists());
+    }
+    write(&status, r#"{"batches":[]}"#);
+    assert!(
+        bench
+            .run()
+            .unwrap_err()
+            .contains("restore the complete Astra queue status")
+    );
+    write(&status, &dumps(&stale));
+    for _ in 0..2 {
+        assert_eq!(bench.run(), Ok(2));
+        assert!(reason(&bench).contains("missing or changed Astra reservation"));
+        assert!(matches!(
+            field(&bench.status(), "spentUpperUsd"),
+            Ok(Value::Null)
+        ));
+    }
+    assert_eq!(bench.dispatched(), ["t1", "t1"]);
+    assert!(!bench.attempt("t1", 2).exists());
+}
+
+#[test]
+fn astra_refuses_to_restart_with_the_claim_but_no_reservation_history() {
+    let bench = pending_astra_recovery();
+    let config = bench.configuration(None, 1, None).unwrap();
+    let history = bench
+        .root
+        .join("queue/archives/.astra-queues")
+        .join(format!("{}.history", config.authorization.sha256));
+    std::fs::rename(&history, bench.root.join("saved-history")).unwrap();
+    assert_eq!(bench.run(), Ok(2));
+    assert!(matches!(
+        field(&bench.status(), "spentUpperUsd"),
+        Ok(Value::Null)
+    ));
+    assert_eq!(bench.dispatched(), ["t1"]);
+    std::fs::rename(bench.root.join("saved-history"), history).unwrap();
+    assert_eq!(bench.run(), Ok(0));
+    assert_eq!(bench.dispatched(), ["t1", "t1"]);
+}
+
+#[test]
+fn astra_rejects_a_zero_charge_proof_for_a_lost_predecessor_dispatch() {
+    let bench = astra_recovery_queue(1);
+    bench
+        .script()
+        .astra_failures
+        .insert("t1".into(), (1, astra::INACTIVITY));
+    assert_eq!(bench.run(), Ok(0));
+    let first = bench.attempt("t1", 1);
+    std::fs::rename(&first, bench.root.join("saved-attempt")).unwrap();
+    std::fs::rename(
+        bench.root.join("queue/archives/r1/t1/attempt-1"),
+        bench.root.join("saved-archive"),
+    )
+    .unwrap();
+    std::fs::create_dir_all(first.join("work")).unwrap();
+    std::fs::copy(
+        bench.root.join("saved-attempt/reservation.json"),
+        first.join("reservation.json"),
+    )
+    .unwrap();
+    write(
+        &first.join("budget-resolution.json"),
+        r#"{"evidence": [], "chargeUpperUsd": 0}"#,
+    );
+    assert_eq!(bench.run(), Ok(2));
+    assert!(reason(&bench).contains("missing or changed Astra dispatch"));
+    assert!(matches!(
+        field(&bench.status(), "spentUpperUsd"),
+        Ok(Value::Null)
+    ));
+    assert_eq!(bench.dispatched(), ["t1", "t1"]);
+}
+
+#[test]
 fn astra_settles_a_newer_replacement_against_its_own_reservation() {
     let bench = pending_astra_recovery();
     let pending = bench.status();

@@ -1371,6 +1371,16 @@ impl<'e> Controller<'e> {
                 saved.insert(batch_of(row)?, object.clone());
             }
         }
+        if grader.model == client::ASTRA_63
+            && (exists(&run.directory.join("astra-queue.json"))?
+                || !reservations(&run.directory)?.is_empty())
+            && (saved.len() != ordered.len() || ordered.iter().any(|key| !saved.contains_key(key)))
+        {
+            return Err(format!(
+                "restore the complete Astra queue status before resuming: {}",
+                shown(&status)
+            ));
+        }
         let rows = ordered
             .iter()
             .map(|key| {
@@ -1834,7 +1844,12 @@ impl<'e> Controller<'e> {
         }
         let record = read_json(&receipt)?;
         if astra {
-            self.set(index, "reservedDispatchSha256", string(digest(&receipt)?));
+            let hash = digest(&receipt)?;
+            let pin = self.astra_history(attempt)?.join("dispatch.sha256");
+            if !exists(&pin)? {
+                create_new(&pin, &hash)?;
+            }
+            self.set(index, "reservedDispatchSha256", string(hash));
             if let Err(error) = self.check_astra_identity(attempt, &record) {
                 self.ensure_astra_archive(attempt)?;
                 return Err(error);
@@ -2173,7 +2188,10 @@ impl<'e> Controller<'e> {
                 }
                 let predecessor = position + 1 < attempts.len();
                 let dispatched = exists(&attempt.join("work/dispatch.json"))?;
-                if (predecessor || dispatched) && !exists(&attempt.join("reservation.json"))? {
+                if ((predecessor || dispatched) && !exists(&attempt.join("reservation.json"))?)
+                    || (dispatched
+                        && !exists(&self.astra_history(attempt)?.join("reservation.sha256"))?)
+                {
                     return Err(format!(
                         "missing or changed Astra reservation: {}",
                         shown(attempt)
@@ -2251,6 +2269,43 @@ impl<'e> Controller<'e> {
         Ok(())
     }
 
+    fn astra_history(&self, path: &Path) -> R<PathBuf> {
+        let relative = path
+            .strip_prefix(self.directory.join("batches"))
+            .map_err(|_| format!("path outside queue: {}", shown(path)))?;
+        Ok(self
+            .archives
+            .join(".astra-queues")
+            .join(format!("{}.history", self.authorization.sha256))
+            .join(relative))
+    }
+
+    fn verify_astra_pins(&self, index: usize) -> R<()> {
+        let batch = self.batch_directory(index);
+        for history in entries(&self.astra_history(&batch)?)?
+            .into_iter()
+            .filter(|path| is_attempt(path))
+        {
+            let attempt = batch.join(history.file_name().ok_or("missing attempt name")?);
+            for (name, source) in [
+                ("reservation", "reservation.json"),
+                ("dispatch", "work/dispatch.json"),
+            ] {
+                let pin = history.join(format!("{name}.sha256"));
+                if name == "dispatch" && !exists(&pin)? {
+                    continue;
+                }
+                let expected = std::fs::read_to_string(&pin)
+                    .map_err(|error| format!("cannot read {}: {error}", shown(&pin)))?;
+                let file = attempt.join(source);
+                if !exists(&file)? || digest(&file)? != expected {
+                    return Err(format!("missing or changed Astra {name}: {}", shown(&file)));
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn pin_astra_reservation(&mut self, index: usize, attempt: &Path) -> R<()> {
         let hash = digest(&attempt.join("reservation.json"))?;
         self.set(index, "reservedAttempt", string(self.relative(attempt)?));
@@ -2309,6 +2364,7 @@ impl<'e> Controller<'e> {
         for index in 0..self.rows.len() {
             self.verify_astra_mapping(index)?;
             self.verify_last_astra_reservation(index)?;
+            self.verify_astra_pins(index)?;
             let attempt = self.latest_attempt(index)?;
             if attempt_number(&attempt) == Some(1) {
                 continue;
@@ -2948,6 +3004,9 @@ impl<'e> Controller<'e> {
         }
         let reservation = dumps(&Value::Object(reservation));
         if self.grader.model == client::ASTRA_63 {
+            if !exists(&self.directory.join("status.json"))? {
+                self.save_running()?;
+            }
             self.bind_astra_queue()?;
             let archive = self.astra_archive(&attempt)?;
             self.astra_history_failed = true;
@@ -2960,6 +3019,13 @@ impl<'e> Controller<'e> {
             std::fs::create_dir_all(&archive)
                 .map_err(|error| format!("cannot create {}: {error}", shown(&archive)))?;
             create_new(&archive.join("reservation.json"), &reservation)?;
+            let history = self.astra_history(&attempt)?;
+            std::fs::create_dir_all(&history)
+                .map_err(|error| format!("cannot create {}: {error}", shown(&history)))?;
+            create_new(
+                &history.join("reservation.sha256"),
+                &sha256::hex_digest(reservation.as_bytes()),
+            )?;
         }
         create_new(&attempt.join("reservation.json"), &reservation)?;
         if self.grader.model == client::ASTRA_63 {
