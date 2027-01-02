@@ -37,6 +37,7 @@ struct Script {
     lost: HashSet<String>,
     shared_session: bool,
     map_code: i32,
+    refuse_map_log: bool,
     blocked: HashSet<String>,
     meters_after_prepare: Option<Result<f64, String>>,
     preflight_failure: Option<(&'static str, i32)>,
@@ -76,6 +77,7 @@ impl Default for Script {
             lost: HashSet::new(),
             shared_session: false,
             map_code: 0,
+            refuse_map_log: false,
             blocked: HashSet::new(),
             meters_after_prepare: None,
             preflight_failure: None,
@@ -379,6 +381,9 @@ impl Effects for Fake {
                 );
                 std::thread::sleep(Duration::from_millis(1));
             }
+        }
+        if args[1] == "map" && self.script.lock().unwrap().refuse_map_log {
+            return Err(std::io::ErrorKind::PermissionDenied.into());
         }
         std::fs::OpenOptions::new()
             .write(true)
@@ -1853,6 +1858,10 @@ fn a_successful_astra_recovery_does_not_block_a_later_command_check_retry() {
     assert_eq!(bench.rows(), states(&[("t1", "blocked-check")]));
     std::fs::create_dir_all(bench.attempt("t1", 3)).unwrap();
     bench.script().blocked.clear();
+    bench.script().meters_after_prepare = Some(Ok(96.0));
+    assert_eq!(bench.run(), Ok(4));
+    assert!(bench.attempt("t1", 3).join("key.json").exists());
+    bench.script().usage = Ok(10.0);
     assert_eq!(bench.run(), Ok(0));
     assert_eq!(bench.dispatched(), ["t1", "t1", "t1"]);
     assert_eq!(bench.rows(), states(&[("t1", "mapped")]));
@@ -2039,6 +2048,124 @@ fn astra_rechecks_failed_evidence_before_resuming_a_paid_replacement() {
 }
 
 #[test]
+fn astra_rejects_a_zero_charge_proof_when_only_the_archive_records_dispatch() {
+    let bench = pending_astra_recovery();
+    bench
+        .script()
+        .astra_failures
+        .insert("t1".into(), (1, "overall-timeout"));
+    assert_eq!(bench.run(), Ok(1));
+    let paid = bench.attempt("t1", 2);
+    let work = paid.join("work");
+    std::fs::rename(work.join("home"), bench.root.join("saved-home")).unwrap();
+    std::fs::rename(
+        work.join("dispatch.json"),
+        bench.root.join("saved-dispatch"),
+    )
+    .unwrap();
+    write(
+        &paid.join("budget-resolution.json"),
+        r#"{"evidence": [], "chargeUpperUsd": 0}"#,
+    );
+    std::fs::create_dir_all(bench.attempt("t1", 3)).unwrap();
+    assert_eq!(bench.run(), Ok(2));
+    assert!(reason(&bench).contains("archived dispatch"));
+    assert!(matches!(
+        field(&bench.status(), "spentUpperUsd"),
+        Ok(Value::Null)
+    ));
+    assert_eq!(bench.dispatched(), ["t1", "t1"]);
+}
+
+#[test]
+fn astra_restores_a_mapped_row_only_with_both_archives() {
+    let bench = pending_astra_recovery();
+    assert_eq!(bench.run(), Ok(0));
+    let archive = bench.root.join("queue/archives");
+    let missing = bench.root.join("saved-archives");
+    std::fs::rename(&archive, &missing).unwrap();
+    assert_eq!(bench.run(), Ok(2));
+    assert_eq!(state(&bench), "failed");
+    std::fs::rename(&missing, &archive).unwrap();
+    assert_eq!(bench.run(), Ok(0));
+    assert_eq!(bench.fake.calls("map").len(), 1);
+    assert_eq!(bench.dispatched(), ["t1", "t1"]);
+    assert_eq!(count(&astra_audit(&bench), "sessions"), Ok(2));
+}
+
+#[test]
+fn astra_saves_the_first_map_log_after_a_log_creation_error() {
+    let bench = pending_astra_recovery();
+    bench.script().refuse_map_log = true;
+    assert_eq!(bench.run(), Ok(2));
+    let attempt = bench.attempt("t1", 2);
+    assert!(!attempt.join("map.log").exists());
+    bench.script().refuse_map_log = false;
+    assert_eq!(bench.run(), Ok(0));
+    let status = bench.status();
+    let row = &list(&status, "batches").unwrap()[0];
+    let evidence =
+        read_json(&checked(&bench.root, field(row, "evidence").unwrap()).unwrap()).unwrap();
+    assert!(
+        list(&evidence, "files")
+            .unwrap()
+            .iter()
+            .any(|file| text(file, "path") == Ok("map.log"))
+    );
+    assert_eq!(bench.run(), Ok(0));
+    assert_eq!(count(&astra_audit(&bench), "sessions"), Ok(2));
+    let original = bench.root.join("queue/archives/r1/t1/attempt-2");
+    std::fs::rename(original, bench.root.join("lost")).unwrap();
+    assert_eq!(bench.run(), Ok(2));
+    assert_eq!(bench.dispatched(), ["t1", "t1"]);
+}
+
+#[test]
+fn astra_settles_an_active_session_after_an_incomplete_reservation_write() {
+    let bench = astra_round(&["t1", "t2"]);
+    let run = bench.configuration(None, 2, None).unwrap();
+    let mut controller = Controller::new(&bench.fake, &run).unwrap();
+    controller.resume(None, 2).unwrap();
+    for (index, job) in controller.prefetch(None, 2).unwrap() {
+        let code = bench
+            .fake
+            .step(&job.args, &job.log, &controller.client_path);
+        controller.prepared_with(index, code).unwrap();
+    }
+    let (_sender, events) = mpsc::channel();
+    let first = controller.next_dispatch(None, 2, &events).unwrap().unwrap();
+    let local = bench.attempt("t2", 1).join("reservation.json");
+    std::os::unix::fs::symlink("missing", &local).unwrap();
+    assert!(
+        controller
+            .next_dispatch(None, 2, &events)
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        bench
+            .root
+            .join("queue/archives/r1/t2/attempt-1/reservation.json")
+            .exists()
+    );
+    assert!(!local.exists());
+    let code = bench
+        .fake
+        .step(&first.args, &first.log, &controller.client_path);
+    controller
+        .finish(Event::Dispatched(first.attempt, Some(code)))
+        .unwrap();
+    assert_eq!(controller.drive(None, 2), Ok(2));
+    assert_eq!(bench.dispatched(), ["t1"]);
+    let status = bench.status();
+    assert!(matches!(field(&status, "spentUpperUsd"), Ok(Value::Null)));
+    let mapped = &list(&status, "batches").unwrap()[0];
+    assert_eq!(text(mapped, "state"), Ok("mapped"));
+    checked(&bench.root, field(mapped, "evidence").unwrap()).unwrap();
+    assert_eq!(count(&astra_audit(&bench), "sessions"), Ok(1));
+}
+
+#[test]
 fn astra_does_not_drop_a_reservation_or_repeat_a_lost_replacement() {
     for missing in [1, 2] {
         let bench = pending_astra_recovery();
@@ -2081,6 +2208,8 @@ fn astra_drains_other_paid_sessions_when_a_failed_map_cannot_be_archived() {
     );
     assert_eq!(bench.run_with(None, 4, None), Ok(1));
     assert_eq!(bench.fake.calls("map").len(), 4);
+    assert!(reason(&bench).contains("Mapping failed"));
+    assert!(reason(&bench).contains("archiving"));
     assert_eq!(count(&bench.status(), "outstandingReservations"), Ok(0));
     for target in ["t2", "t3", "t4"] {
         assert!(
