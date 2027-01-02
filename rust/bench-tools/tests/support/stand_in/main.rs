@@ -360,6 +360,7 @@ fn codex(directory: &Path, argv: &[String]) -> i32 {
     fs::create_dir_all(&sessions).unwrap();
     write(&sessions.join("rollout-root.jsonl"), &json_lines(&rows));
     match behavior {
+        "astra-interrupt" => hang(&directory.join("codex.pids"), &cwd),
         "astra-inactive" | "astra-overall" => {
             println!(r#"{{"type":"turn.started"}}"#);
             loop {

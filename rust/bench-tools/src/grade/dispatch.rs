@@ -848,7 +848,8 @@ fn session(
     let deadline = Instant::now() + Duration::from_secs(timeout);
     session_until(held, client, command, stdin, stdout, stderr, || {
         Instant::now() >= deadline
-    })
+    })?
+    .exit()
 }
 
 /// `session`, killing the process group once `expired` says so.
@@ -860,7 +861,7 @@ fn session_until(
     stdout: File,
     stderr: File,
     expired: impl FnMut() -> bool,
-) -> R<Option<i32>> {
+) -> R<Ended<i32>> {
     let failed = |error: std::io::Error| input(format!("cannot run {client}: {error}"));
     if let Some(signal) = held.received() {
         return Err(stopped(signal));
@@ -887,10 +888,10 @@ fn session_until(
         Ended::Exited(status) => {
             group.exited = true;
             pause_after_session();
-            Ok(Some(crate::child::exit_code(status)))
+            Ok(Ended::Exited(crate::child::exit_code(status)))
         }
-        Ended::Stopped(signal) => Err(stopped(signal)),
-        Ended::TimedOut => Ok(None),
+        Ended::Stopped(signal) => Ok(Ended::Stopped(signal)),
+        Ended::TimedOut => Ok(Ended::TimedOut),
     }
 }
 
@@ -916,6 +917,16 @@ enum Ended<S> {
     Exited(S),
     Stopped(Signal),
     TimedOut,
+}
+
+impl Ended<i32> {
+    fn exit(self) -> R<Option<i32>> {
+        match self {
+            Self::Exited(code) => Ok(Some(code)),
+            Self::Stopped(signal) => Err(stopped(signal)),
+            Self::TimedOut => Ok(None),
+        }
+    }
 }
 
 /// Wait for the client to exit, a held signal to arrive or the time to run out. Each round reads the signal before
@@ -1397,7 +1408,11 @@ fn run_codex(
         if let Some(error) = monitor_error {
             eprintln!("cannot monitor Codex stdout: {error}");
         }
-        Ok((exit, termination))
+        // The held signal is re-raised after recording the interrupted session and its charge.
+        match exit {
+            Ended::Stopped(_) => Ok((None, Some("signal"))),
+            other => Ok((other.exit()?, termination)),
+        }
     })()
 }
 

@@ -1509,7 +1509,8 @@ fn converse(
         stdout,
         stderr,
         expired,
-    );
+    )
+    .and_then(super::Ended::exit);
     Ok(match ended {
         Ok(Some(0)) => None,
         Ok(Some(code)) => Some(format!("the client exited {code}")),

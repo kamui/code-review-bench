@@ -1080,6 +1080,27 @@ fn a_failed_or_interrupted_codex_session_removes_the_sign_in_and_proves_no_charg
 
 #[test]
 #[ignore = "needs bubblewrap, git, ripgrep and Codex CLI 0.180.0"]
+fn astra_dispatch_records_usage_before_reraising_a_stop_signal() {
+    let (bench, version) = codex_bench("astra-interrupt", "astra-interrupt");
+    let mut argv = bench.codex_argv(&["--allow-unbounded"], &version);
+    let model = argv.iter().position(|arg| *arg == CODEX_MODEL).unwrap();
+    argv[model] = "gpt-6.3-astra";
+    let (done, _) = bench.interrupt(&argv, &[], &bench.bin.join("codex.pids"));
+    assert_eq!(done.status.signal(), Some(2), "{}", output_text(&done));
+    assert!(!bench.work.join("home/.codex/auth.json").exists());
+    let record = bench.record();
+    assert_eq!(str_of(&record, "termination"), "signal");
+    let usage = get(&record, "usage");
+    assert!(matches!(get(usage, "high"), Value::Null));
+    assert!(!matches!(get(usage, "low"), Value::Null));
+    let charges = bench.charges();
+    assert_eq!(charges.len(), 2);
+    assert!(matches!(get(&charges[1], "usd"), Value::Null));
+    assert!(get(&charges[1], "usd_low").py_eq(get(usage, "low")));
+}
+
+#[test]
+#[ignore = "needs bubblewrap, git, ripgrep and the Codex client"]
 fn astra_dispatch_distinguishes_progress_inactivity_overall_timeout_and_malformed_edits() {
     for (mode, inactivity, overall, termination, malformed, succeeds) in [
         ("astra-progress", "2", "10", None, false, true),
