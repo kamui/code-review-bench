@@ -48,13 +48,16 @@ fn sh(directory: &Path, script: &str) {
 }
 
 /// A provisioner stand-in: a committed checkout at `clone` and a cache beside it.
+///
+/// Automatic maintenance is off: `git commit` starts it detached, and the lock it takes in `.git` after the build
+/// returns looks like a changed base to a controller.
 fn build<'a>(count: &'a Cell<usize>) -> impl FnOnce(&Path) -> R<Value> + 'a {
     move |clone: &Path| {
         count.set(count.get() + 1);
         std::fs::create_dir_all(clone).unwrap();
         sh(
             clone,
-            "git init -q -b main . && export GIT_AUTHOR_DATE='1000000000 +0000' GIT_COMMITTER_DATE='1000000000 +0000' && git -c user.name=t -c user.email=t@e commit -q --allow-empty -m base \
+            "git init -q -b main . && git config maintenance.auto false && export GIT_AUTHOR_DATE='1000000000 +0000' GIT_COMMITTER_DATE='1000000000 +0000' && git -c user.name=t -c user.email=t@e commit -q --allow-empty -m base \
              && git checkout -qb review-head && echo pr > change && git add change \
              && git -c user.name=t -c user.email=t@e commit -qm head \
              && printf 'node_modules\\n' > .git/info/exclude && mkdir node_modules \
