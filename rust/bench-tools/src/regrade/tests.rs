@@ -1577,7 +1577,18 @@ fn a_pause_drains_multiple_workers_and_persists_across_restart() {
         assert_eq!(bench.run(), Ok(PAUSED_EXIT));
         assert_eq!(dumps(&bench.status()), dumps(&status));
         assert_eq!(bench.dispatched().len(), 2);
+        let report = |bench: &Bench| {
+            let mut out = Vec::new();
+            let queue = bench.directory.as_os_str().as_encoded_bytes().to_vec();
+            grading_reports::status(&[queue], &mut out).unwrap();
+            String::from_utf8(out).unwrap()
+        };
+        assert!(report(&bench).contains(" | pause requested"));
+        assert_eq!(report(&bench).contains(PAUSE_REASON), transient);
         unpause(&bench.directory).unwrap();
+        assert!(!report(&bench).contains("pause requested"));
+        assert!(!report(&bench).contains(PAUSE_REASON));
+        assert_eq!(report(&bench).contains("pause since cleared"), transient);
         if !transient {
             assert_eq!(bench.run(), Ok(1));
             assert_eq!(bench.dispatched().len(), 2);
@@ -1600,6 +1611,152 @@ fn a_pause_drains_multiple_workers_and_persists_across_restart() {
             );
         }
     }
+}
+
+#[test]
+fn a_pause_is_acknowledged_only_once_the_status_counts_the_reserved_session() {
+    let bench = Bench::new(&["t1"], CLAUDE);
+    let run = bench.configuration(None, 1, None).unwrap();
+    let mut controller = Controller::new(&bench.fake, &run).unwrap();
+    controller.resume(None, 1).unwrap();
+    for (index, job) in controller.prefetch(None, 1).unwrap() {
+        let code = bench
+            .fake
+            .step(&job.args, &job.log, &controller.client_path);
+        controller.prepared_with(index, code).unwrap();
+    }
+    // Saving the status blocks on this FIFO until the test reads it.
+    let saving = bench.directory.join("status.tmp");
+    nix::unistd::mkfifo(&saving, nix::sys::stat::Mode::S_IRWXU).unwrap();
+    std::thread::scope(|scope| {
+        let launching = scope.spawn(|| {
+            let (_sender, events) = mpsc::channel();
+            controller.next_dispatch(None, 1, &events).unwrap()
+        });
+        let started = Instant::now();
+        while bench.reservations().is_empty() {
+            assert!(
+                started.elapsed() < Duration::from_secs(5),
+                "nothing was reserved"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let (sender, acknowledged) = mpsc::channel();
+        let directory = &bench.directory;
+        scope.spawn(move || sender.send(pause(directory)).unwrap());
+        let early = acknowledged.recv_timeout(Duration::from_millis(300));
+        let saved = read_json(&saving).unwrap();
+        assert!(early.is_err(), "the pause did not wait for the status");
+        assert_eq!(
+            dumps(field(&saved, "outstandingReservations").unwrap()),
+            "1"
+        );
+        assert!(launching.join().unwrap().is_some());
+        acknowledged
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap()
+            .unwrap();
+    });
+}
+
+#[test]
+fn a_failed_pause_lookup_stops_launches_and_drains_running_sessions() {
+    let mut bench = Bench::new(&["t1", "t2", "t3", "t4"], CLAUDE);
+    bench.fake.dispatch_release = Some(Default::default());
+    let marker = bench.directory.join(PAUSE_REQUEST);
+    std::thread::scope(|scope| {
+        let controller = scope.spawn(|| bench.run_with(None, 2, None));
+        let started = Instant::now();
+        while bench.dispatched().len() < 2 || !bench.attempt("t4", 1).join("key.json").exists() {
+            assert!(
+                started.elapsed() < Duration::from_secs(5),
+                "two sessions and two prepared batches expected"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        std::os::unix::fs::symlink(&marker, &marker).unwrap();
+        let (released, changed) = bench.fake.dispatch_release.as_ref().unwrap();
+        *released.lock().unwrap() = true;
+        changed.notify_all();
+        assert_eq!(controller.join().unwrap(), Ok(2));
+    });
+    assert_eq!(state(&bench), "failed");
+    assert!(reason(&bench).starts_with("Pause request: cannot inspect"));
+    assert_eq!(
+        bench.rows(),
+        states(&[
+            ("t1", "mapped"),
+            ("t2", "mapped"),
+            ("t3", "pending"),
+            ("t4", "pending")
+        ])
+    );
+    let status = bench.status();
+    for row in &list(&status, "batches").unwrap()[..2] {
+        checked(&bench.root, field(row, "evidence").unwrap()).unwrap();
+    }
+    assert_eq!(bench.reservations().len(), 2);
+
+    std::fs::remove_file(&marker).unwrap();
+    assert_eq!(bench.run(), Ok(0));
+    assert_eq!(&bench.dispatched()[2..], ["t3", "t4"]);
+}
+
+#[test]
+fn a_failed_pause_lookup_before_a_launch_reserves_nothing() {
+    let bench = Bench::new(&["t1"], CLAUDE);
+    let run = bench.configuration(None, 1, None).unwrap();
+    let mut controller = Controller::new(&bench.fake, &run).unwrap();
+    controller.resume(None, 1).unwrap();
+    for (index, job) in controller.prefetch(None, 1).unwrap() {
+        let code = bench
+            .fake
+            .step(&job.args, &job.log, &controller.client_path);
+        controller.prepared_with(index, code).unwrap();
+    }
+    let marker = bench.directory.join(PAUSE_REQUEST);
+    std::os::unix::fs::symlink(&marker, &marker).unwrap();
+    let (_sender, events) = mpsc::channel();
+    assert!(matches!(
+        controller.next_dispatch(None, 1, &events),
+        Ok(None)
+    ));
+    assert_eq!(controller.stopped.as_ref().unwrap().code, 2);
+    assert_eq!(bench.reservations(), Vec::<PathBuf>::new());
+}
+
+#[test]
+fn a_pause_takes_precedence_over_a_blocked_check() {
+    let mut bench = Bench::new(&["t1", "t2"], CLAUDE);
+    bench.fake.dispatch_release = Some(Default::default());
+    bench.script().blocked.insert("t1".into());
+    std::thread::scope(|scope| {
+        let controller = scope.spawn(|| bench.run());
+        let started = Instant::now();
+        while bench.dispatched().is_empty() {
+            assert!(
+                started.elapsed() < Duration::from_secs(5),
+                "t1 never started"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        pause(&bench.directory).unwrap();
+        let (released, changed) = bench.fake.dispatch_release.as_ref().unwrap();
+        *released.lock().unwrap() = true;
+        changed.notify_all();
+        assert_eq!(controller.join().unwrap(), Ok(PAUSED_EXIT));
+    });
+    assert_eq!(state(&bench), "paused");
+    assert_eq!(
+        bench.rows(),
+        states(&[("t1", "blocked-check"), ("t2", "pending")])
+    );
+    unpause(&bench.directory).unwrap();
+    assert_eq!(bench.run(), Ok(5));
+    assert_eq!(
+        bench.rows(),
+        states(&[("t1", "blocked-check"), ("t2", "mapped")])
+    );
 }
 
 #[test]

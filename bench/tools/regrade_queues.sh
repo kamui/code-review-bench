@@ -49,7 +49,7 @@ run)
     [ $code -eq 4 ] && echo "$(date -u +%FT%TZ) $queue stopped at the plan's quota; run again to resume" >> "$logs/driver.log"
     if [ -f "$queue/pause-requested" ]; then
       echo "$(date -u +%FT%TZ) $queue paused; clear the pause before rerunning" >> "$logs/driver.log"
-      [ "$code" -eq 0 ] && code=6
+      case "$code" in 0|5) code=6 ;; esac
       exit "$code"
     fi
     case "$code" in

@@ -239,7 +239,9 @@ pub fn status(queues: &[Vec<u8>], out: &mut dyn Write) -> Result<()> {
         };
         let planned = at(&saved, "plannedBatches")?.py_str();
         let state = at(&saved, "state")?.py_str();
-        let reason = if at(&saved, "reason")?.truthy() {
+        let reason = if state == crate::regrade::PAUSED && pause.is_empty() {
+            " (pause since cleared; run the queue again to continue)".to_string()
+        } else if at(&saved, "reason")?.truthy() {
             format!(" ({})", at(&saved, "reason")?.py_str())
         } else {
             String::new()

@@ -25,6 +25,7 @@ use std::time::Duration;
 pub const QUOTA_STOPPED: &str = "quota-stopped";
 pub const PAUSED_EXIT: u8 = 6;
 pub(crate) const PAUSE_REQUEST: &str = "pause-requested";
+pub(crate) const PAUSED: &str = "paused";
 const PAUSE_REASON: &str =
     "Operator paused grading. Clear the pause before running the queue again";
 const DISPATCH_LOCK: &str = "dispatch.lock";
@@ -692,7 +693,9 @@ fn lock_controller(directory: &Path) -> R<nix::fcntl::Flock<std::fs::File>> {
 
 fn lock_dispatch(directory: &Path) -> R<nix::fcntl::Flock<std::fs::File>> {
     let path = directory.join(DISPATCH_LOCK);
-    let lock = std::fs::File::open(&path)
+    let lock = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&path)
         .map_err(|error| format!("cannot open {}: {error}", shown(&path)))?;
     nix::fcntl::Flock::lock(lock, nix::fcntl::FlockArg::LockExclusive)
         .map_err(|(_, error)| format!("cannot lock {}: {error}", shown(&path)))
@@ -1664,6 +1667,12 @@ impl<'e> Controller<'e> {
         }
     }
 
+    /// Whether a pause holds new work. A failed lookup stops the queue, which also holds it.
+    fn held(&mut self) -> R<bool> {
+        let requested = pause_requested(&self.directory);
+        Ok(self.guarded("Pause request", requested)?.unwrap_or(true))
+    }
+
     fn quota(&mut self) -> Option<String> {
         if matches!(self.grader.model.as_str(), client::ASTRA_63 | client::NEON) {
             self.gate.reading = None;
@@ -2413,8 +2422,9 @@ impl<'e> Controller<'e> {
             }
             self.finish(event)?;
         }
-        // Reserving a session admits it to the in-flight work that a pause must drain.
-        let dispatch = lock_dispatch(&self.directory)?;
+        // Reserving a session admits it to the in-flight work that a pause must drain, so the saved
+        // status counts it before a waiting pause is acknowledged.
+        let _dispatch = lock_dispatch(&self.directory)?;
         if pause_requested(&self.directory)? {
             return Ok(Launched::Waits);
         }
@@ -2422,7 +2432,6 @@ impl<'e> Controller<'e> {
             &attempt.join("reservation.json"),
             &dumps(&Value::Object(reservation)),
         )?;
-        drop(dispatch);
         self.set(index, "state", string("dispatching"));
         self.active.insert(attempt.clone(), index);
         let peak = self
@@ -2632,10 +2641,7 @@ impl<'e> Controller<'e> {
         let ahead: Vec<usize> = self.queue.iter().copied().take(workers.min(room)).collect();
         let mut jobs = Vec::new();
         for index in ahead {
-            if self.stopped.is_some()
-                || self.preparing.len() >= prepare_width
-                || pause_requested(&self.directory)?
-            {
+            if self.stopped.is_some() || self.preparing.len() >= prepare_width || self.held()? {
                 break;
             }
             if self.preparing.contains(&index) || self.prepared.contains(&index) {
@@ -2663,7 +2669,7 @@ impl<'e> Controller<'e> {
             if self.stopped.is_some()
                 || self.limited(limit, self.unfinished())
                 || !self.prepared.contains(&index)
-                || pause_requested(&self.directory)?
+                || self.held()?
             {
                 break;
             }
@@ -2806,7 +2812,7 @@ impl<'e> Controller<'e> {
         }
         let _dispatch = lock_dispatch(&self.directory)?;
         if pause_requested(&self.directory)? {
-            self.save("paused", Some(PAUSE_REASON))?;
+            self.save(PAUSED, Some(PAUSE_REASON))?;
             say(PAUSE_REASON);
             return Ok(PAUSED_EXIT);
         }
