@@ -584,6 +584,26 @@ fn archive_failure(error: &ArchiveError, archive: &PyPath) -> Failure {
     }
 }
 
+/// The `files` an archive of `attempt` would list now: each member's path and the hash of its redacted bytes.
+pub(crate) fn attempt_inventory(attempt: &PyPath) -> Result<Vec<Value>> {
+    let rules = Rules::load().map_err(|error| Failure::new("ValueError", error.0))?;
+    members(attempt, &attempt_files(attempt)?)?
+        .into_iter()
+        .map(|(path, name)| {
+            let raw = std::fs::read(path.to_path_buf())
+                .map_err(|error| file_failure(&error, path.as_bytes()))?;
+            let found = redaction::redact(&raw, &rules);
+            Ok(object(vec![
+                ("path", text(&name)),
+                (
+                    "sha256",
+                    text(&sha256::hex_digest(found.data.as_deref().unwrap_or(&raw))),
+                ),
+            ]))
+        })
+        .collect()
+}
+
 /// The files `regrade.archive_attempt` collects, sorted as `pathlib` sorts them.
 fn attempt_files(attempt: &PyPath) -> Result<Vec<PyPath>> {
     let work = attempt.join(b"work");

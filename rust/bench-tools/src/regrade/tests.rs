@@ -2662,6 +2662,50 @@ fn astra_rebuilds_a_lost_recovery_archive_only_from_the_same_evidence() {
     assert_eq!(bench.dispatched(), ["t1", "t1"]);
 }
 
+#[test]
+fn astra_refuses_a_recovery_whose_evidence_was_lost_after_an_interrupted_archive() {
+    let bench = astra_recovery_queue(1);
+    bench
+        .script()
+        .astra_failures
+        .insert("t1".into(), (1, astra::INACTIVITY));
+    let archive = bench.root.join("queue/archives/r1/t1/attempt-1");
+    let tarball = archive.join("evidence.tar.gz");
+    bench.script().rewrite_after = Some(("dispatch", tarball.clone(), "interrupted"));
+    assert_eq!(bench.run(), Ok(2));
+    bench.script().rewrite_after = None;
+    std::fs::create_dir_all(bench.attempt("t1", 2)).unwrap();
+    std::fs::remove_file(&tarball).unwrap();
+    bench.script().usage = Ok(95.0);
+    assert_eq!(bench.run(), Ok(4));
+    for name in ["evidence.json", "evidence.tar.gz"] {
+        std::fs::remove_file(archive.join(name)).unwrap();
+    }
+    std::fs::remove_file(
+        bench
+            .attempt("t1", 1)
+            .join("work/home/.claude/projects/fixture/session.jsonl"),
+    )
+    .unwrap();
+    bench.script().usage = Ok(10.0);
+    assert_eq!(bench.run(), Ok(2));
+    assert!(reason(&bench).contains("restore the original archive"));
+    assert_eq!(bench.dispatched(), ["t1"]);
+}
+
+#[test]
+fn astra_refuses_a_recorded_recovery_without_its_evidence_pin() {
+    let bench = pending_astra_recovery();
+    let history = bench
+        .root
+        .join("queue/archives/.astra-queues")
+        .join(format!("{}.history", digest(&bench.authorization).unwrap()));
+    std::fs::remove_file(history.join("r1/t1/attempt-1/evidence.sha256")).unwrap();
+    assert_eq!(bench.run(), Ok(2));
+    assert!(reason(&bench).contains("evidence.sha256"));
+    assert_eq!(bench.dispatched(), ["t1"]);
+}
+
 /// A queue whose dispatch worker panicked after its session failed and wrote a receipt.
 fn panicked_astra_dispatch(retries: usize) -> Bench {
     let bench = astra_recovery_queue(retries);

@@ -2482,7 +2482,8 @@ impl<'e> Controller<'e> {
                 .filter(|path| is_attempt(path))
             {
                 if prior != attempt
-                    && !self.astra_archives.contains_key(&prior)
+                    && (!self.astra_archives.contains_key(&prior)
+                        || astra_recovery_recorded(&prior)?)
                     && exists(&prior.join("work/dispatch.json"))?
                 {
                     self.ensure_astra_archive(&prior)?;
@@ -2570,6 +2571,14 @@ impl<'e> Controller<'e> {
         let disposition = attempt.join("disposition.json");
         let receipt = attempt.join("work/dispatch.json");
         if !exists(&disposition)? {
+            // The pin comes first, so no recorded recovery lacks one.
+            let pin = self.astra_evidence_pin(attempt)?;
+            if !exists(&pin)? {
+                let path = PyPath::new(pytext::os_bytes(attempt.as_os_str()));
+                let files = grading_reports::attempt_inventory(&path)
+                    .map_err(|failure| format!("{}: {}", shown(attempt), failure.line()))?;
+                publish_new(&pin, &files_digest(&files))?;
+            }
             let decision: Object = [
                 ("decision", string("retry")),
                 ("kind", string(kind)),
@@ -2586,11 +2595,6 @@ impl<'e> Controller<'e> {
             return Ok(false);
         }
         self.ensure_astra_archive(attempt)?;
-        let pin = self.astra_evidence_pin(attempt)?;
-        if !exists(&pin)? {
-            let archived = read_json(&self.astra_archive(attempt)?.join("evidence.json"))?;
-            publish_new(&pin, &files_digest(&archived)?)?;
-        }
         Ok(true)
     }
 
@@ -2605,13 +2609,15 @@ impl<'e> Controller<'e> {
         let evidence = self.effects.archive(&self.root, attempt, &self.archives)?;
         let archived = read_json(&checked(&self.root, &evidence)?)?;
         checked(&self.root, field(&archived, "archive")?)?;
-        let pin = self.astra_evidence_pin(attempt)?;
-        if !exists(&pin)? {
+        if !astra_recovery_recorded(attempt)? {
             return Ok(());
         }
-        let expected = std::fs::read_to_string(&pin)
+        let pin = self.astra_evidence_pin(attempt)?;
+        let expected = exists(&pin)?
+            .then(|| std::fs::read_to_string(&pin))
+            .transpose()
             .map_err(|error| format!("cannot read {}: {error}", shown(&pin)))?;
-        if files_digest(&read_json(&receipt)?)? != expected {
+        if Some(files_digest(list(&read_json(&receipt)?, "files")?)) != expected {
             if rebuilt {
                 for name in ["evidence.json", "evidence.tar.gz"] {
                     let path = directory.join(name);
@@ -2620,8 +2626,9 @@ impl<'e> Controller<'e> {
                 }
             }
             return Err(format!(
-                "the recovery's evidence is incomplete or changed; restore the original archive at {}",
-                shown(&directory)
+                "the recovery's evidence is incomplete or changed; restore the original archive at {} and its pin {}",
+                shown(&directory),
+                shown(&pin)
             ));
         }
         Ok(())
@@ -3637,6 +3644,11 @@ fn astra_failure(record: &Value) -> Option<&'static str> {
     }
 }
 
+fn astra_recovery_recorded(attempt: &Path) -> R<bool> {
+    Ok(retry_recorded(attempt)?
+        && astra_failure(&read_json(&attempt.join("work/dispatch.json"))?).is_some())
+}
+
 fn astra_retry_recorded(attempt: &Path, kind: &str) -> R<bool> {
     let path = attempt.join("disposition.json");
     if !exists(&path)? {
@@ -3677,11 +3689,15 @@ fn map_evidence(attempt: &Path, log: &Path) -> R<Value> {
     Ok(Value::Array(pins))
 }
 
-/// The digest of the files an archive receipt lists, which a rebuild from the same evidence reproduces.
-fn files_digest(receipt: &Value) -> R<String> {
-    Ok(sha256::hex_digest(
-        dumps(field(receipt, "files")?).as_bytes(),
-    ))
+/// The digest of an archive's listed files, which a rebuild from the same evidence reproduces. The retry decision is
+/// left out because it is written after the pin and checked against the dispatch receipt.
+fn files_digest(files: &[Value]) -> String {
+    let files = files
+        .iter()
+        .filter(|file| text(file, "path") != Ok("disposition.json"))
+        .cloned()
+        .collect();
+    sha256::hex_digest(dumps(&Value::Array(files)).as_bytes())
 }
 
 fn check_map_evidence(expected: Option<&Value>, receipt: &Value) -> R<()> {
