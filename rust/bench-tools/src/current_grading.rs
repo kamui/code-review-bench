@@ -4664,8 +4664,8 @@ mod tests {
             checked_usage(&root, &PyPath::new(b"../other")),
             Err(Failure::Inconsistent(_))
         ));
-        assert!(attempt_paths(&root.path).unwrap().is_empty());
-        assert!(kept_stops(&root.path).unwrap().is_empty());
+        assert_eq!(attempt_paths(&root.path).unwrap(), []);
+        assert_eq!(kept_stops(&root.path).unwrap(), []);
 
         replace_link(&directory.join("attempts/a/attempt.json"), "missing");
         let paths = attempt_paths(&root.path).unwrap();
