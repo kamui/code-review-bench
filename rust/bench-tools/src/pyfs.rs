@@ -72,22 +72,23 @@ pub(crate) fn inspect_optional<T>(
     steps: Steps,
     inspect: impl FnOnce(&Path) -> io::Result<T>,
 ) -> io::Result<Option<T>> {
-    use std::os::unix::fs::MetadataExt;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 
-    let identity = |link: &Path| {
-        let metadata = std::fs::symlink_metadata(link)?;
-        Ok::<_, io::Error>((
-            metadata.dev(),
-            metadata.ino(),
-            metadata.ctime(),
-            metadata.ctime_nsec(),
-        ))
-    };
+    // An unlinked inode can be reused within the same timestamp tick. Hold the link itself open so a
+    // second replacement cannot appear to be the first link again.
+    #[cfg(target_os = "macos")]
+    const LINK: i32 = nix::libc::O_SYMLINK | nix::libc::O_EVTONLY | nix::libc::O_NONBLOCK;
+    #[cfg(not(target_os = "macos"))]
+    const LINK: i32 = nix::libc::O_PATH | nix::libc::O_NOFOLLOW;
+
     let mut links = Vec::new();
     let (resolved, failure) = walk(path, steps, |link| {
-        let before = identity(link)?;
+        let held = std::fs::File::options()
+            .read(true)
+            .custom_flags(LINK)
+            .open(link)?;
         let target = std::fs::read_link(link)?;
-        links.push((link.to_owned(), before));
+        links.push((link.to_owned(), held));
         Ok(target)
     });
     let found = match failure {
@@ -95,8 +96,10 @@ pub(crate) fn inspect_optional<T>(
         Some(unresolved) => return Err(unresolved.error),
         None => Some(inspect(os(&resolved))?),
     };
-    for (link, before) in links {
-        if identity(&link)? != before {
+    for (link, held) in links {
+        let before = held.metadata()?;
+        let after = std::fs::symlink_metadata(link)?;
+        if !before.is_symlink() || (before.dev(), before.ino()) != (after.dev(), after.ino()) {
             return Err(io::Error::other("a symbolic link changed during the check"));
         }
     }

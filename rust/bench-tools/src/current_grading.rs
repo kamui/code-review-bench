@@ -647,14 +647,23 @@ fn inspect<T>(
 }
 
 fn names(directory: &PyPath) -> R<Vec<Vec<u8>>> {
-    Ok(
-        inspect(directory, directory, pyfs::Steps::AsTheSystem, |resolved| {
-            std::fs::read_dir(resolved)?
-                .map(|entry| Ok(entry?.file_name().as_encoded_bytes().to_vec()))
-                .collect::<std::io::Result<Vec<_>>>()
-        })?
-        .unwrap_or_default(),
-    )
+    use nix::fcntl::OFlag;
+    use nix::sys::stat::Mode;
+
+    let list = |resolved: &std::path::Path| {
+        let flags = OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC;
+        let mut directory = nix::dir::Dir::open(resolved, flags, Mode::empty())?;
+        let mut names = Vec::new();
+        for entry in directory.iter() {
+            let entry = entry?;
+            let name = entry.file_name().to_bytes();
+            if name != b"." && name != b".." {
+                names.push(name.to_vec());
+            }
+        }
+        Ok(names)
+    };
+    Ok(inspect(directory, directory, pyfs::Steps::AsTheSystem, list)?.unwrap_or_default())
 }
 
 /// Check the last name without following it. A dangling attempt.json still has to be read and refused.
@@ -663,6 +672,16 @@ fn entry(path: &std::path::Path) -> std::io::Result<Option<std::fs::Metadata>> {
         Ok(found) => Ok(Some(found)),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error),
+    }
+}
+
+/// A resolved name that has become a link must be resolved again, even if it leads to the same bytes.
+fn resolved_entry(path: &std::path::Path) -> std::io::Result<Option<std::fs::Metadata>> {
+    match entry(path)? {
+        Some(file) if file.is_symlink() => Err(std::io::Error::other(
+            "a symbolic link changed during the check",
+        )),
+        other => Ok(other),
     }
 }
 
@@ -942,7 +961,7 @@ fn checked_usage(root: &Root, usage: &PyPath) -> R<Option<PyPath>> {
         if resolved != path.to_path_buf() {
             return Err(std::io::Error::other("usage path changed"));
         }
-        Ok(entry(resolved)?.is_some_and(|file| file.is_file()))
+        Ok(resolved_entry(resolved)?.is_some_and(|file| file.is_file()))
     })?;
     Ok((present == Some(true)).then_some(path))
 }
@@ -1091,7 +1110,7 @@ fn attempt_paths(run_dir: &PyPath) -> R<Vec<PyPath>> {
         let directory = attempts.join(&name);
         let path = directory.join(b"attempt.json");
         let present = inspect(&directory, &path, pyfs::Steps::AsTheSystem, |resolved| {
-            Ok(std::fs::symlink_metadata(resolved)?.is_dir()
+            Ok(resolved_entry(resolved)?.is_some_and(|file| file.is_dir())
                 && entry(&resolved.join("attempt.json"))?.is_some())
         })?;
         if present == Some(true) {
@@ -4626,6 +4645,46 @@ mod tests {
             },
         );
         std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn inventory_refuses_a_miss_after_two_replacements_of_a_link() {
+        let root = repository(
+            "reused-link",
+            &[("old/usage.json", ""), ("new/usage.json", "")],
+        );
+        let link = root.path.join(b"link");
+        replace_link(&link.to_path_buf(), "old");
+        let usage = link.join(b"usage.json");
+        let found = pyfs::inspect_optional(usage.as_bytes(), pyfs::Steps::AllowMissing, |file| {
+            replace_link(&link.to_path_buf(), "new");
+            replace_link(&link.to_path_buf(), "new");
+            std::fs::remove_dir_all(root.path.join(b"old").to_path_buf())?;
+            file.try_exists()
+        });
+        assert!(usage.is_file());
+        assert!(found.is_err(), "{found:?}");
+        std::fs::remove_dir_all(root.path.to_path_buf()).unwrap();
+    }
+
+    #[test]
+    fn inventory_retries_a_resolved_name_that_has_become_a_link() {
+        let root = repository(
+            "was-directory",
+            &[("a/usage.json", ""), ("b/usage.json", "")],
+        );
+        let path = root.path.join(b"a");
+        let checks = std::cell::Cell::new(0);
+        let found = inspect(&path, &path, pyfs::Steps::AsTheSystem, |directory| {
+            if checks.replace(checks.get() + 1) == 0 {
+                std::fs::rename(directory, root.path.join(b"old").to_path_buf())?;
+                replace_link(directory, "b");
+            }
+            Ok(resolved_entry(directory)?.is_some_and(|entry| entry.is_dir()))
+        });
+        assert_eq!(found, Ok(Some(true)));
+        assert_eq!(checks.get(), 2);
+        std::fs::remove_dir_all(root.path.to_path_buf()).unwrap();
     }
 
     #[test]
