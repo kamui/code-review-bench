@@ -1273,10 +1273,8 @@ pub fn prepare(
     prompt += "\n\nUse the grading inspect/run tools for local inspection and focused tests. run takes argv, not \
                shell text. Use write_verdicts to save even unfinished output, then validate to report schema, \
                quote, coverage and pinned canonical violations before exit. To change a saved verdicts.json, use \
-               edit_verdicts with pairs of [exact old text, replacement text]. Send the whole file again only \
-               when most of it changes. Here is a valid edit_verdicts call's arguments:\n\n";
-    prompt += crate::grading_tools::VERDICT_EDIT_EXAMPLE;
-    prompt += "\n";
+               edit_verdicts with the exact text to replace; send the whole file again only when most of it \
+               changes.\n";
     if let Some(inventory) = &inventory {
         let _ = write!(
             prompt,
