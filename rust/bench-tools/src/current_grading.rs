@@ -980,11 +980,24 @@ fn checked_usage(root: &Root, usage: &PyPath) -> R<Option<Value>> {
 
 /// A directory link can occur in the target of attempt.json itself. Keep it under
 /// watch until the read or pin finishes, and keep the listed name for identity.
-fn in_attempt<T>(path: &PyPath, read: impl Fn(&PyPath) -> R<T>) -> R<T> {
-    inspect(path, path, pyfs::Steps::Attempt, |resolved| {
-        Ok(read(&PyPath::new(resolved.as_os_str().as_encoded_bytes())))
-    })?
-    .ok_or_else(|| cannot_read(path.as_bytes(), "listed attempt is missing"))?
+fn in_attempt<T>(path: &PyPath, mut read: impl FnMut(&PyPath) -> R<R<T>>) -> R<T> {
+    files::attempted(|| {
+        let mut found = Ok(None);
+        let watched = pyfs::inspect_optional(path.as_bytes(), pyfs::Steps::Attempt, |resolved| {
+            found = read(&PyPath::new(resolved.as_os_str().as_encoded_bytes())).map(Some);
+            Ok(())
+        });
+        // Keep a failed location check even if a directory moved. A file mismatch and
+        // directory movement both require a fresh lookup and share one retry limit.
+        let found = found?;
+        if let Err(error) = watched {
+            return Ok(Err(Failure::Input(pytext::os_error(
+                &error,
+                path.as_bytes(),
+            ))));
+        }
+        found.ok_or_else(|| cannot_read(path.as_bytes(), "listed attempt is missing"))
+    })
 }
 
 /// `attempt_facts(path, record, root)`: an attempt's pins, admission and completion. A voided attempt is excluded
@@ -1044,7 +1057,7 @@ fn attempt_facts(
     facts.insert("id".into(), Value::Str(identifier));
     facts.insert(
         "record".into(),
-        in_attempt(path, |resolved| root.pin_resolved(resolved)?)?,
+        in_attempt(path, |resolved| root.pin_resolved(resolved))?,
     );
     facts.insert("review".into(), review);
     facts.insert("usage".into(), usage.unwrap_or(Value::Null));
@@ -1262,9 +1275,10 @@ pub fn inventory_from(root: &Root, registry_name: &[u8]) -> R<Value> {
             let mut records = Vec::new();
             for path in attempt_paths(&run_dir)? {
                 let contents = in_attempt(&path, |resolved| {
-                    root.files
+                    Ok(root
+                        .files
                         .read_resolved(resolved)
-                        .map_err(|raised| unreadable(&path, raised))
+                        .map_err(|raised| unreadable(&path, raised)))
                 })?;
                 let record = contents
                     .document()
@@ -4760,6 +4774,87 @@ mod tests {
     }
 
     #[test]
+    fn inventory_resolves_a_replaced_attempt_again_for_both_read_and_pin() {
+        let root = repository(
+            "replaced-attempt",
+            &[("attempt.json", "old"), ("saved", "new")],
+        );
+        let path = root.path.join(b"attempt.json");
+        // Replace the file after resolution with a link to a sibling. The directory
+        // stays put, and opening the old name must report a mismatch on both systems.
+        let mut reads = 0;
+        let contents = in_attempt(&path, |resolved| {
+            reads += 1;
+            if reads == 1 {
+                replace_link(&path.to_path_buf(), "saved");
+            }
+            Ok(root
+                .files
+                .read_resolved(resolved)
+                .map_err(|raised| unreadable(&path, raised)))
+        })
+        .unwrap();
+        assert_eq!(reads, 2);
+        assert_eq!(contents.text().unwrap(), "new");
+
+        std::fs::remove_file(path.to_path_buf()).unwrap();
+        std::fs::write(path.to_path_buf(), "old").unwrap();
+        let mut pins = 0;
+        let pinned = in_attempt(&path, |resolved| {
+            pins += 1;
+            if pins == 1 {
+                replace_link(&path.to_path_buf(), "saved");
+            }
+            root.pin_resolved(resolved)
+        })
+        .unwrap();
+        assert_eq!(pins, 2);
+        assert!(eq(&pinned, &pin("saved", "new")));
+        std::fs::remove_dir_all(root.path.to_path_buf()).unwrap();
+    }
+
+    #[test]
+    fn inventory_reports_a_persistent_file_mismatch_after_sixteen_tries() {
+        let root = repository(
+            "persistent-mismatch",
+            &[("attempt.json", ""), ("saved", "")],
+        );
+        let path = root.path.join(b"attempt.json");
+        let mut tries = 0;
+        let result = in_attempt(&path, |resolved| {
+            tries += 1;
+            replace_link(&path.to_path_buf(), "saved");
+            let pin = root.pin_resolved(resolved);
+            std::fs::remove_file(path.to_path_buf()).unwrap();
+            std::fs::write(path.to_path_buf(), "").unwrap();
+            pin
+        });
+        assert_eq!(tries, 16);
+        let reason = "the path led to another file each of the 16 times it was read";
+        assert_eq!(result.unwrap_err(), cannot_read(path.as_bytes(), reason));
+        std::fs::remove_dir_all(root.path.to_path_buf()).unwrap();
+    }
+
+    #[test]
+    fn inventory_returns_a_location_check_error_even_if_the_directory_moved() {
+        let root = repository("location-error", &[("a/attempt.json", "")]);
+        let directory = root.path.to_path_buf();
+        let path = root.path.join(b"a/attempt.json");
+        let mut tries = 0;
+        let result = in_attempt::<()>(&path, |_| {
+            tries += 1;
+            std::fs::rename(directory.join("a"), directory.join("old")).unwrap();
+            Err(cannot_read(path.as_bytes(), "too many open files"))
+        });
+        assert_eq!(tries, 1);
+        assert_eq!(
+            result,
+            Err(cannot_read(path.as_bytes(), "too many open files"))
+        );
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
     fn inventory_retries_a_directory_link_inside_the_attempt_file_target() {
         let root = repository(
             "attempt-target",
@@ -4776,7 +4871,7 @@ mod tests {
                 std::fs::write(resolved.to_path_buf(), "false").unwrap();
             }
             let contents = root.files.read_resolved(resolved)?;
-            Ok((contents.document()?, root.pin_resolved(resolved)??))
+            Ok(Ok((contents.document()?, root.pin_resolved(resolved)??)))
         });
         let (read, pinned) = result.unwrap();
         assert!(eq(&read, &Value::Bool(true)));
@@ -4798,9 +4893,9 @@ mod tests {
                 // Simulate a lookup that had already opened the old directory.
                 std::fs::rename(directory.join("a"), directory.join("old")).unwrap();
                 replace_link(&directory.join("a"), "b");
-                return Ok("inactive".to_owned());
+                return Ok(Ok("inactive".to_owned()));
             }
-            Ok(std::fs::read_to_string(resolved.to_path_buf()).unwrap())
+            Ok(Ok(std::fs::read_to_string(resolved.to_path_buf()).unwrap()))
         });
         assert_eq!(result.as_deref(), Ok("live"));
         assert_eq!(checks.get(), 2);
