@@ -325,13 +325,30 @@ fn codex(directory: &Path, argv: &[String]) -> i32 {
     let row = |kind: &str, payload: Json| object(vec![("type", text(kind)), ("payload", payload)]);
     let rows = [
         row("session_meta", object(vec![("id", text("fresh-session"))])),
-        row("turn_context", object(vec![("model", text(model))])),
+        row(
+            "turn_context",
+            object(vec![("model", text(model)), ("effort", text("high"))]),
+        ),
         row(
             "response_item",
             object(vec![
                 ("type", text("function_call")),
-                ("name", text("mcp__grading__inspect")),
-                ("arguments", text("{}")),
+                (
+                    "name",
+                    text(if behavior == "astra-malformed" {
+                        "mcp__grading__edit_verdicts"
+                    } else {
+                        "mcp__grading__inspect"
+                    }),
+                ),
+                (
+                    "arguments",
+                    text(if behavior == "astra-malformed" {
+                        r#"{"edits":[["old"]]}"#
+                    } else {
+                        "{}"
+                    }),
+                ),
             ]),
         ),
         row(
@@ -341,7 +358,27 @@ fn codex(directory: &Path, argv: &[String]) -> i32 {
     ];
     let sessions = home.join("sessions");
     fs::create_dir_all(&sessions).unwrap();
-    write(&sessions.join("rollout-root.jsonl"), &json_lines(&rows));
+    let rollout = sessions.join("rollout-root.jsonl");
+    write(&rollout, &json_lines(&rows));
+    match behavior {
+        "astra-interrupt" => hang(&directory.join("codex.pids"), &cwd),
+        "astra-inactive" | "astra-overall" => {
+            println!(r#"{{"type":"turn.started"}}"#);
+            loop {
+                println!("     ");
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
+        "astra-progress" => {
+            for _ in 0..7 {
+                println!(r#"{{"type":"item.completed","item":{{"type":"mcp_tool_call"}}}}"#);
+                std::thread::sleep(Duration::from_millis(400));
+            }
+        }
+        _ => {}
+    }
+    let completion = row("event_msg", object(vec![("type", text("task_complete"))]));
+    write(&rollout, &(json_lines(&rows) + &json_lines(&[completion])));
     0
 }
 

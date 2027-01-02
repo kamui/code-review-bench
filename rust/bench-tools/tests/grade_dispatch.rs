@@ -348,6 +348,14 @@ impl Bench {
         self.dispatch_as(MODEL, Some("5"), extra)
     }
 
+    fn astra_history(&self) -> PathBuf {
+        let history = self.root.join("history");
+        fs::create_dir(&history).unwrap();
+        fs::write(self.key.with_file_name("reservation.json"), "{}").unwrap();
+        fs::write(history.join("reservation.sha256"), hex_digest(b"{}")).unwrap();
+        history
+    }
+
     fn codex_argv<'a>(&'a self, extra_argv: &[&'a str], version: &'a str) -> Vec<&'a str> {
         let (work, key) = (self.work.to_str().unwrap(), self.key.to_str().unwrap());
         let run = self.run_dir.to_str().unwrap();
@@ -765,6 +773,30 @@ fn an_effort_the_claude_client_does_not_offer_is_refused_before_the_session() {
 }
 
 #[test]
+fn astra_dispatch_records_a_queued_preflight_refusal_outside_the_workspace() {
+    let bench = bench("astra-refusal");
+    let history = bench.astra_history();
+    let mut argv = bench.codex_argv(
+        &["--astra-queue-history", history.to_str().unwrap()],
+        "0.180.0",
+    );
+    let model = argv.iter().position(|arg| *arg == CODEX_MODEL).unwrap();
+    argv[model] = "gpt-6.3-astra";
+    let done = bench.command(&argv, &[]);
+    assert!(!done.status.success());
+    assert!(
+        output_text(&done).contains("--allow-unbounded"),
+        "{}",
+        output_text(&done)
+    );
+    assert_eq!(
+        fs::read_to_string(history.join("preflight")).unwrap(),
+        format!("refused {}", hex_digest(b"{}"))
+    );
+    assert!(!bench.work.join("home").exists());
+}
+
+#[test]
 fn an_effort_the_codex_catalog_does_not_offer_the_model_is_refused_before_the_session() {
     let bench = bench("codex-effort");
     codex_stand_in(&bench, &[("mode", "version")]);
@@ -1075,6 +1107,109 @@ fn a_failed_or_interrupted_codex_session_removes_the_sign_in_and_proves_no_charg
             Value::Bool(true)
         ));
         assert_eq!(bench.charges().len(), 1);
+    }
+}
+
+#[test]
+#[ignore = "needs bubblewrap, git, ripgrep and Codex CLI 0.180.0"]
+fn astra_dispatch_records_usage_before_reraising_a_stop_signal() {
+    let (bench, version) = codex_bench("astra-interrupt", "astra-interrupt");
+    let mut argv = bench.codex_argv(&["--allow-unbounded"], &version);
+    let model = argv.iter().position(|arg| *arg == CODEX_MODEL).unwrap();
+    argv[model] = "gpt-6.3-astra";
+    let (done, _) = bench.interrupt(&argv, &[], &bench.bin.join("codex.pids"));
+    assert_eq!(done.status.signal(), Some(2), "{}", output_text(&done));
+    assert!(!bench.work.join("home/.codex/auth.json").exists());
+    let record = bench.record();
+    assert_eq!(str_of(&record, "termination"), "signal");
+    let usage = get(&record, "usage");
+    assert!(matches!(get(usage, "high"), Value::Null));
+    assert!(!matches!(get(usage, "low"), Value::Null));
+    let charges = bench.charges();
+    assert_eq!(charges.len(), 2);
+    assert!(matches!(get(&charges[1], "usd"), Value::Null));
+    assert!(get(&charges[1], "usd_low").py_eq(get(usage, "low")));
+}
+
+#[test]
+#[ignore = "needs bubblewrap, git, ripgrep and the Codex client"]
+fn astra_dispatch_distinguishes_progress_inactivity_overall_timeout_and_malformed_edits() {
+    for (mode, inactivity, overall, termination, malformed, succeeds) in [
+        ("astra-progress", "2", "10", None, false, true),
+        (
+            "astra-inactive",
+            "1",
+            "10",
+            Some("inactivity-timeout"),
+            false,
+            false,
+        ),
+        (
+            "astra-overall",
+            "10",
+            "1",
+            Some("overall-timeout"),
+            false,
+            false,
+        ),
+        ("astra-malformed", "10", "10", None, true, false),
+    ] {
+        let (bench, version) = codex_bench(mode, mode);
+        assert_eq!(version, "0.180.0");
+        let history = bench.astra_history();
+        let limits = [
+            "--astra-queue-history",
+            history.to_str().unwrap(),
+            "--allow-unbounded",
+            "--timeout",
+            overall,
+            "--inactivity-timeout",
+            inactivity,
+        ];
+        let mut argv = bench.codex_argv(&limits, &version);
+        let model = argv.iter().position(|arg| *arg == CODEX_MODEL).unwrap();
+        argv[model] = "gpt-6.3-astra";
+        let done = bench.command(&argv, &[]);
+        assert_eq!(done.status.success(), succeeds, "{}", output_text(&done));
+        assert_eq!(
+            fs::read_to_string(history.join("preflight")).unwrap(),
+            format!("launch {}", hex_digest(b"{}"))
+        );
+        let record = bench.record();
+        assert_eq!(
+            record
+                .as_object()
+                .unwrap()
+                .get("termination")
+                .and_then(Value::as_str),
+            termination,
+        );
+        assert_eq!(get(&record, "malformed_verdict_edit").truthy(), malformed);
+        let rollout = "home/.codex/sessions/rollout-root.jsonl";
+        let pins = get(&record, "rollouts").as_array().unwrap();
+        assert_eq!(pins.len(), 1);
+        assert_eq!(get(&pins[0], "path").as_str(), Some(rollout));
+        assert_eq!(
+            get(&pins[0], "sha256").as_str(),
+            Some(hex_digest(&fs::read(bench.work.join(rollout)).unwrap()).as_str())
+        );
+        let usage = get(&record, "usage");
+        assert_eq!(
+            matches!(get(usage, "high"), Value::Null),
+            termination.is_some()
+        );
+        assert_eq!(
+            matches!(get(usage, "priced_total_usd"), Value::Null),
+            termination.is_some()
+        );
+        assert!(!matches!(get(usage, "low"), Value::Null));
+        let charges = bench.charges();
+        assert_eq!(charges.len(), 2);
+        assert!(get(&charges[1], "usd").py_eq(get(usage, "priced_total_usd")));
+        if termination.is_some() {
+            assert!(get(&charges[1], "usd_low").py_eq(get(usage, "low")));
+        }
+        assert!(!bench.work.join("home/.codex/auth.json").exists());
     }
 }
 

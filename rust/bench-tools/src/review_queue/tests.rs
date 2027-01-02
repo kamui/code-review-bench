@@ -3366,3 +3366,32 @@ fn measure_queue_throughput() {
         eprintln!("{workers} workers: {elapsed:?}");
     }
 }
+
+#[test]
+fn an_unsettled_charge_keeps_reports_available_and_blocks_launches() {
+    let fx = fake();
+    fs::write(
+        fx.run_dir(RUN_A).join("charges.jsonl"),
+        "{\"at\":\"2026-01-01\",\"step\":\"grading\",\"usd\":null,\"usd_low\":0.2}\n",
+    )
+    .expect("write");
+    let spend = get(get(&fx.status(), "spend_usd"), "claude").clone();
+    assert!(matches!(get(&spend, "total"), Value::Null));
+    assert!(matches!(get(&spend, "charges"), Value::Null));
+    assert_eq!(get(&spend, "unsettled_charges").py_str(), "1");
+    assert_eq!(get(&spend, "total_low").py_str(), "0.2");
+    let launch = fx.command(Action::Run {
+        count: None,
+        detach: false,
+        wait: false,
+        workers: 1,
+    });
+    let Err(Failure::Refused(why)) = launch else {
+        panic!("the launch was not refused");
+    };
+    assert!(
+        why.contains("unsettled grading charge for grading"),
+        "{why}"
+    );
+    assert_eq!(fx.launched(), [] as [String; 0]);
+}

@@ -2186,6 +2186,7 @@ fn unreadable_failure(read: Result<Value, Unreadable>) -> Q<Value> {
 
 #[derive(Default)]
 struct Spent {
+    unsettled_charges: usize,
     ceiling: f64,
     total: f64,
     attempts: f64,
@@ -2218,7 +2219,8 @@ fn spend(queue: &Queue, runs: &[Run]) -> Q<Vec<(String, Spent)>> {
                 run.id
             ));
         };
-        let spent = run.spend()?;
+        let spent = run.known_spend()?;
+        row.unsettled_charges += spent.unsettled_charges;
         row.total = usage::round_to(row.total + spent.total, 4);
         row.attempts = usage::round_to(row.attempts + spent.attempts, 4);
         row.charges = usage::round_to(row.charges + spent.charges, 4);
@@ -2240,18 +2242,23 @@ fn spend_value(totals: &[(String, Spent)]) -> Value {
         totals
             .iter()
             .map(|(client, row)| {
-                (
-                    client.clone(),
-                    object(vec![
-                        ("ceiling", Value::Float(row.ceiling)),
-                        ("total", Value::Float(row.total)),
-                        ("attempts", Value::Float(row.attempts)),
-                        ("charges", Value::Float(row.charges)),
-                        ("in_flight_reserved", Value::Float(row.in_flight_reserved)),
-                        ("unknown_attempts", int(row.unknown_attempts)),
-                        ("unknown_reserved", Value::Float(row.unknown_reserved)),
-                    ]),
-                )
+                let known = |amount| run_cell::known_amount(amount, row.unsettled_charges);
+                let mut fields = vec![
+                    ("ceiling", Value::Float(row.ceiling)),
+                    ("total", known(row.total)),
+                    ("attempts", Value::Float(row.attempts)),
+                    ("charges", known(row.charges)),
+                    ("in_flight_reserved", Value::Float(row.in_flight_reserved)),
+                    ("unknown_attempts", int(row.unknown_attempts)),
+                    ("unknown_reserved", Value::Float(row.unknown_reserved)),
+                ];
+                if row.unsettled_charges > 0 {
+                    fields.extend([
+                        ("unsettled_charges", int(row.unsettled_charges)),
+                        ("total_low", Value::Float(row.total)),
+                    ]);
+                }
+                (client.clone(), object(fields))
             })
             .collect(),
     )
@@ -2259,6 +2266,9 @@ fn spend_value(totals: &[(String, Spent)]) -> Value {
 
 fn fits(queue: &Queue, runs: &[Run], run: &Run, arm: &str) -> Q<()> {
     let client = client_of(run)?;
+    for run in runs {
+        run.require_settled_charges()?;
+    }
     let totals = spend(queue, runs)?;
     let Some((_, row)) = totals.iter().find(|(name, _)| name == client) else {
         return input(format!(

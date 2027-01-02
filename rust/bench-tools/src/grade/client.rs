@@ -407,9 +407,7 @@ fn probe_workspace(
         ("write_verdicts", object(vec![("text", text(verdicts))])),
         (
             "edit_verdicts",
-            exercise(
-                r#"{"edits": [{"old": "The review has no items.", "new": "The review holds no items."}]}"#,
-            ),
+            exercise(grading_tools::VERDICT_EDIT_EXAMPLE),
         ),
         ("validate", Value::Object(Object::default())),
     ])
@@ -989,6 +987,27 @@ pub fn rollouts(directory: &Path) -> S<Vec<PathBuf>> {
     Ok(found)
 }
 
+/// Each saved rollout's path under `work` and the hash of its bytes.
+pub(crate) fn rollout_pins(work: &Path) -> S<Value> {
+    rollouts(&work.join("home/.codex/sessions"))?
+        .iter()
+        .map(|path| rollout_pin(work, path, &read(path)?))
+        .collect::<S<Vec<_>>>()
+        .map(Value::Array)
+}
+
+fn rollout_pin(work: &Path, path: &Path, bytes: &[u8]) -> S<Value> {
+    let name = path
+        .strip_prefix(work)
+        .map_err(|error| error.to_string())?
+        .to_str()
+        .ok_or_else(|| format!("{} is not UTF-8", path.display()))?;
+    Ok(object(vec![
+        ("path", text(name)),
+        ("sha256", text(&sha256::hex_digest(bytes))),
+    ]))
+}
+
 /// Run the installed `codex` against a local fake Responses API that calls each grading tool and native resource
 /// helper once, and check its tools, model, context and saved session. No model is called. With `evidence`, a
 /// new directory keeps the requests, logs and receipt.
@@ -1538,16 +1557,66 @@ fn allowed_call(payload: &Value) -> bool {
     get_str(payload, "type") == Some("function_call") && ((tool && grading) || helper)
 }
 
-/// The Codex session's root id, models, subagents, tool audit and priced usage from its saved rollouts.
+/// The Codex session's root id, models, subagents, tool audit and priced usage from its saved rollouts. The price
+/// covers only the requests logged so far, so a caller that settles a cost must check the log's coverage itself.
 pub fn codex_evidence(work: &Path, rate: &Value) -> S<Value> {
-    let paths = rollouts(&work.join("home/.codex/sessions"))?;
+    codex_evidence_from(work, rate, false, false)
+}
+
+/// The evidence with an unknown upper cost where the log doesn't cover every request, and a pin of each rollout's bytes
+/// as this audit read them.
+pub(super) fn astra_dispatch_evidence(work: &Path, rate: &Value, interrupted: bool) -> S<Value> {
+    codex_evidence_from(work, rate, true, interrupted)
+}
+
+fn codex_evidence_from(
+    work: &Path,
+    rate: &Value,
+    allow_unpriced: bool,
+    interrupted: bool,
+) -> S<Value> {
+    let mut paths = rollouts(&work.join("home/.codex/sessions"))?;
     let mut problems = std::collections::BTreeSet::new();
     let mut metas = Vec::new();
     let mut saw_context = false;
+    let mut malformed_verdict_edit = false;
     let astra = get_str(rate, "model") == Some(ASTRA_63);
-    for path in &paths {
+    let mut metering_snapshot = None;
+    let mut fully_metered = true;
+    let mut pins = Vec::new();
+    for (index, path) in paths.iter_mut().enumerate() {
         let mut meta = Value::Object(Object::default());
-        let raw = String::from_utf8(read(path)?).map_err(|error| error.to_string())?;
+        let bytes = read(path)?;
+        pins.push(rollout_pin(work, path, &bytes)?);
+        // A killed writer can leave a partial last record. Meter the complete records without changing the evidence.
+        let tail = bytes
+            .rsplit(|&byte| byte == b'\n')
+            .next()
+            .unwrap_or_default();
+        let raw = if interrupted && !tail.is_empty() && parse(tail).is_err() {
+            let end = bytes.len() - tail.len();
+            if metering_snapshot.is_none() {
+                metering_snapshot = Some(Scratch::new("codex-rollout-meter-")?);
+            }
+            let snapshot = metering_snapshot
+                .as_ref()
+                .unwrap()
+                .0
+                .join(format!("rollout-{index}.jsonl"));
+            write(&snapshot, &bytes[..end])?;
+            *path = snapshot;
+            &bytes[..end]
+        } else {
+            &bytes
+        };
+        let raw = std::str::from_utf8(raw).map_err(|error| error.to_string())?;
+        if allow_unpriced {
+            fully_metered &= super::dispatch::deciding::fully_metered(raw)?;
+        }
+        let mut corrections = std::collections::HashMap::<String, String>::new();
+        // Codex logs every call of a response before the first result, so a call made while a refusal is unanswered
+        // cannot correct it.
+        let mut unanswered = std::collections::HashSet::<Option<String>>::new();
         for line in raw.lines() {
             let record = parse(line.as_bytes())?;
             let payload = get(&record, "payload")
@@ -1569,12 +1638,59 @@ pub fn codex_evidence(work: &Path, rate: &Value) -> S<Value> {
                 meta = payload.clone();
             }
             if kind == Some("response_item")
+                && get_str(&payload, "type") == Some("function_call_output")
+                && let Some(id) = get_str(&payload, "call_id")
+            {
+                unanswered.remove(&Some(id.to_string()));
+                if let Some(expected) = corrections.remove(id)
+                    && let Some(output) = get(&payload, "output")
+                    && content_text(output, "\n").lines().last() == Some(expected.as_str())
+                {
+                    malformed_verdict_edit = false;
+                    corrections.clear();
+                }
+            }
+            if kind == Some("response_item")
                 && get_str(&payload, "type")
                     .is_some_and(|kind| usage::codex::TOOL_TYPES.contains(&kind))
-                && !allowed_call(&payload)
             {
-                problems
-                    .insert("grader invoked a tool outside the grading MCP catalog".to_string());
+                if !allowed_call(&payload) {
+                    problems.insert(
+                        "grader invoked a tool outside the grading MCP catalog".to_string(),
+                    );
+                } else if astra {
+                    let tool = match get_str(&payload, "namespace") {
+                        Some(NAMESPACE) => get_str(&payload, "name"),
+                        _ => get_str(&payload, "name")
+                            .and_then(|name| name.strip_prefix("mcp__grading__")),
+                    };
+                    let confirmation = match tool {
+                        Some("edit_verdicts") => {
+                            let count = get_str(&payload, "arguments")
+                                .and_then(|raw| parse(raw.as_bytes()).ok())
+                                .and_then(|args| {
+                                    grading_tools::verdict_edits(&args)
+                                        .ok()
+                                        .map(|edits| edits.len())
+                                });
+                            if count.is_none() {
+                                malformed_verdict_edit = true;
+                                corrections.clear();
+                                unanswered.insert(get_str(&payload, "call_id").map(str::to_string));
+                            }
+                            count.map(grading_tools::edits_applied)
+                        }
+                        Some("write_verdicts") => Some(grading_tools::VERDICTS_SAVED.to_string()),
+                        _ => None,
+                    };
+                    if malformed_verdict_edit
+                        && unanswered.is_empty()
+                        && let Some(message) = confirmation
+                        && let Some(id) = get_str(&payload, "call_id")
+                    {
+                        corrections.insert(id.to_string(), message);
+                    }
+                }
             }
         }
         metas.push(meta);
@@ -1644,11 +1760,20 @@ pub fn codex_evidence(work: &Path, rate: &Value) -> S<Value> {
             _ => return Err(String::from_utf8_lossy(&metered.stderr).trim().to_string()),
         }
     };
-    if matches!(amount, Value::Null) {
+    let settled = if fully_metered {
+        amount.clone()
+    } else {
+        Value::Null
+    };
+    if matches!(amount, Value::Null) && !allow_unpriced {
         problems.insert("no billed Codex request usage found".to_string());
     }
-    Ok(object(vec![
+    let mut evidence = vec![
         ("session_id", session),
+        (
+            "malformed_verdict_edit",
+            Value::Bool(malformed_verdict_edit),
+        ),
         ("models_observed", models),
         (
             "subagents",
@@ -1661,15 +1786,19 @@ pub fn codex_evidence(work: &Path, rate: &Value) -> S<Value> {
         (
             "usage",
             object(vec![
-                ("priced_total_usd", amount.clone()),
-                ("low", amount.clone()),
-                ("high", amount),
+                ("priced_total_usd", settled.clone()),
+                ("low", amount),
+                ("high", settled),
                 ("billing", text("list-price-equivalent")),
                 ("requests", requests),
                 ("rate", rate.clone()),
             ]),
         ),
-    ]))
+    ];
+    if allow_unpriced {
+        evidence.push(("rollouts", Value::Array(pins)));
+    }
+    Ok(object(evidence))
 }
 
 #[cfg(test)]
