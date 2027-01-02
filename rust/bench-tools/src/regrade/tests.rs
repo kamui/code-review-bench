@@ -309,6 +309,7 @@ impl Fake {
                 Some(astra::INACTIVITY) => {
                     (r#""inactivity-timeout""#, false, "null".into(), "null")
                 }
+                Some("overall-timeout") => (r#""overall-timeout""#, false, "null".into(), "null"),
                 Some(astra::MALFORMED_EDIT) => ("null", true, "0".into(), script.cost),
                 _ => ("null", false, code.to_string(), script.cost),
             };
@@ -322,7 +323,9 @@ impl Fake {
                 &format!(
                     r#"{{"exit_code": {exit_code}, "verdicts_present": {verdicts}, "audit_violations": [],
                         "termination": {termination}, "malformed_verdict_edit": {malformed},
-                        "usage": {{"high": {cost}}}, "session_id": "{session}", "models_observed": ["{model}"]}}"#
+                        "model": "{model}", "effort": "high",
+                        "dispatched_at": "2026-01-01T00:00:00Z", "completed_at": "2026-01-01T00:01:00Z",
+                        "usage": {{"high": {cost}, "priced_total_usd": {cost}}}, "session_id": "{session}", "models_observed": ["{model}"]}}"#
                 ),
             );
             write(
@@ -1931,6 +1934,112 @@ fn astra_recovery_uses_a_fresh_session_and_keeps_both_attempts_in_accounting() {
         assert_eq!(bench.run(), Ok(0));
         assert_eq!(bench.fake.calls("dispatch").len(), 2);
     }
+}
+
+fn pending_astra_recovery() -> Bench {
+    let bench = astra_recovery_queue(1);
+    bench
+        .script()
+        .astra_failures
+        .insert("t1".into(), (1, astra::MALFORMED_EDIT));
+    bench.script().raise_after = Some(("t1".into(), 95.0));
+    assert_eq!(bench.run(), Ok(4));
+    bench.script().raise_after = None;
+    bench.script().usage = Ok(10.0);
+    bench
+}
+
+#[test]
+fn a_failed_astra_replacement_counts_in_the_audit_and_exhausts_recovery() {
+    for failure in [astra::INACTIVITY, "overall-timeout"] {
+        let bench = pending_astra_recovery();
+        bench
+            .script()
+            .astra_failures
+            .insert("t1".into(), (1, failure));
+        assert_eq!(bench.run(), Ok(1));
+        let report = bench.root.join("report");
+        let bytes = |path: &Path| path.as_os_str().as_encoded_bytes().to_vec();
+        grading_reports::audit_log(&grading_reports::AuditLog {
+            root: bytes(&bench.root),
+            out: bytes(&report),
+            grading: vec![bytes(&bench.root.join("queue/archives"))],
+            runs: vec![],
+        })
+        .unwrap();
+        let summary = read_json(&report.join("summary.json")).unwrap();
+        let group = &list(&summary, "grading").unwrap()[0];
+        assert_eq!(count(group, "sessions"), Ok(2));
+        assert!(matches!(field(group, "total_cost_usd"), Ok(Value::Null)));
+        let rows = std::fs::read_to_string(report.join("grading.jsonl")).unwrap();
+        assert_eq!(
+            Usd::of(field(&json(rows.lines().next().unwrap()), "cost_usd").unwrap()).unwrap(),
+            Usd::ONE
+        );
+        let mut status = Vec::new();
+        grading_reports::status(&[bytes(&bench.directory)], &mut status).unwrap();
+        let status = String::from_utf8(status).unwrap();
+        assert!(status.contains("unknown (priced subtotal $1.00)"));
+        assert!(status.contains("unbounded") && status.contains("unsettled reservations 1"));
+        std::fs::create_dir_all(bench.attempt("t1", 3)).unwrap();
+        assert_eq!(bench.run(), Ok(2));
+        assert_eq!(bench.dispatched(), ["t1", "t1"]);
+        assert_eq!(bench.fake.calls("map"), Vec::<Vec<String>>::new());
+    }
+}
+
+#[test]
+fn an_unused_astra_replacement_requires_a_verified_zero_charge_proof() {
+    let bench = pending_astra_recovery();
+    bench.script().receiptless.insert("t1".into());
+    assert_eq!(bench.run(), Ok(1));
+    bench.script().receiptless.clear();
+    std::fs::create_dir_all(bench.attempt("t1", 3)).unwrap();
+    assert_eq!(bench.run(), Ok(2));
+    assert_eq!(bench.dispatched(), ["t1", "t1"]);
+    write(
+        &bench.attempt("t1", 2).join("budget-resolution.json"),
+        r#"{"evidence": [], "chargeUpperUsd": 0}"#,
+    );
+    assert_eq!(bench.run(), Ok(0));
+    assert_eq!(bench.fake.calls("map").len(), 1);
+    assert_eq!(count(&bench.status(), "outstandingReservations"), Ok(0));
+}
+
+#[test]
+fn an_astra_replacement_waits_for_the_failed_archive_even_after_restart() {
+    let bench = astra_recovery_queue(1);
+    bench
+        .script()
+        .astra_failures
+        .insert("t1".into(), (1, astra::INACTIVITY));
+    let leftover = bench
+        .root
+        .join("queue/archives/r1/t1/attempt-1/evidence.tar.gz");
+    write(&leftover, "interrupted");
+    assert_eq!(bench.run(), Ok(2));
+    std::fs::create_dir_all(bench.attempt("t1", 2)).unwrap();
+    assert_eq!(bench.run(), Ok(2));
+    assert_eq!(bench.dispatched(), ["t1"]);
+    std::fs::remove_file(&leftover).unwrap();
+    assert_eq!(bench.run(), Ok(0));
+    assert!(leftover.is_file());
+    assert_eq!(bench.dispatched(), ["t1", "t1"]);
+}
+
+#[test]
+fn an_astra_replacement_cannot_reuse_the_failed_session() {
+    let bench = astra_recovery_queue(1);
+    bench
+        .script()
+        .astra_failures
+        .insert("t1".into(), (1, astra::MALFORMED_EDIT));
+    bench.script().shared_session = true;
+    assert_eq!(bench.run(), Ok(2));
+    assert!(reason(&bench).contains("sessionId reused"));
+    assert_eq!(bench.run(), Ok(2));
+    assert_eq!(bench.dispatched(), ["t1", "t1"]);
+    assert_eq!(bench.fake.calls("map"), Vec::<Vec<String>>::new());
 }
 
 #[test]

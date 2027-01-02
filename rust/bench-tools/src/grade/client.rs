@@ -1562,11 +1562,12 @@ fn codex_evidence_from(
         let mut meta = Value::Object(Object::default());
         let bytes = read(path)?;
         // A killed writer can leave a partial last record. Meter the complete records without changing the evidence.
-        let raw = if interrupted && !bytes.ends_with(b"\n") {
-            let end = bytes
-                .iter()
-                .rposition(|&byte| byte == b'\n')
-                .map_or(0, |at| at + 1);
+        let tail = bytes
+            .rsplit(|&byte| byte == b'\n')
+            .next()
+            .unwrap_or_default();
+        let raw = if interrupted && !tail.is_empty() && parse(tail).is_err() {
+            let end = bytes.len() - tail.len();
             if metering_snapshot.is_none() {
                 metering_snapshot = Some(Scratch::new("codex-rollout-meter-")?);
             }
@@ -1582,6 +1583,7 @@ fn codex_evidence_from(
             &bytes
         };
         let raw = std::str::from_utf8(raw).map_err(|error| error.to_string())?;
+        let mut corrections = std::collections::HashMap::<String, String>::new();
         for line in raw.lines() {
             let record = parse(line.as_bytes())?;
             let payload = get(&record, "payload")
@@ -1603,6 +1605,16 @@ fn codex_evidence_from(
                 meta = payload.clone();
             }
             if kind == Some("response_item")
+                && get_str(&payload, "type") == Some("function_call_output")
+                && let Some(id) = get_str(&payload, "call_id")
+                && let Some(expected) = corrections.remove(id)
+                && let Some(output) = get(&payload, "output")
+                && content_text(output, "\n").lines().last() == Some(expected.as_str())
+            {
+                malformed_verdict_edit = false;
+                corrections.clear();
+            }
+            if kind == Some("response_item")
                 && get_str(&payload, "type")
                     .is_some_and(|kind| usage::codex::TOOL_TYPES.contains(&kind))
             {
@@ -1616,25 +1628,29 @@ fn codex_evidence_from(
                         _ => get_str(&payload, "name")
                             .and_then(|name| name.strip_prefix("mcp__grading__")),
                     };
-                    let arguments = || {
-                        get_str(&payload, "arguments")
-                            .and_then(|raw| pyjson::loads(raw, Duplicates::KeepLast).ok())
-                    };
-                    match tool {
+                    let confirmation = match tool {
                         Some("edit_verdicts") => {
-                            malformed_verdict_edit = !arguments().is_some_and(|arguments| {
-                                grading_tools::verdict_edits(&arguments).is_ok()
-                            });
+                            let count = get_str(&payload, "arguments")
+                                .and_then(|raw| parse(raw.as_bytes()).ok())
+                                .and_then(|args| {
+                                    grading_tools::verdict_edits(&args)
+                                        .ok()
+                                        .map(|edits| edits.len())
+                                });
+                            if count.is_none() {
+                                malformed_verdict_edit = true;
+                                corrections.clear();
+                            }
+                            count.map(grading_tools::edits_applied)
                         }
-                        Some("write_verdicts")
-                            if arguments().is_some_and(|arguments| {
-                                get_str(&arguments, "text")
-                                    .is_some_and(|text| parse(text.as_bytes()).is_ok())
-                            }) =>
-                        {
-                            malformed_verdict_edit = false
-                        }
-                        _ => {}
+                        Some("write_verdicts") => Some(grading_tools::VERDICTS_SAVED.to_string()),
+                        _ => None,
+                    };
+                    if malformed_verdict_edit
+                        && let Some(message) = confirmation
+                        && let Some(id) = get_str(&payload, "call_id")
+                    {
+                        corrections.insert(id.to_string(), message);
                     }
                 }
             }

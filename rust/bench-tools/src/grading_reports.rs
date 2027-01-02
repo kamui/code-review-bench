@@ -247,8 +247,18 @@ pub fn status(queues: &[Vec<u8>], out: &mut dyn Write) -> Result<()> {
         } else {
             format!(" | also {}", join_text(&other)?)
         };
-        let budget = at(&saved, "budgetCapUsd")?.py_str();
+        let budget = at(&saved, "budgetCapUsd")?;
         let outstanding = at(&saved, "outstandingReservations")?.py_str();
+        let spending = if matches!(budget, Value::Null) {
+            format!(
+                "spent {spent} at list price (unbounded) | unsettled reservations {outstanding}"
+            )
+        } else {
+            format!(
+                "spent {spent} of ${} at list price | in flight {outstanding}",
+                budget.py_str()
+            )
+        };
         let count = length(runs)?.py_str();
         let listed = iterate(runs)?;
         let total = sum_lazy(
@@ -263,7 +273,7 @@ pub fn status(queues: &[Vec<u8>], out: &mut dyn Write) -> Result<()> {
         }
         line.extend_from_slice(
             format!(
-                ": mapped {mapped} of {planned} | {state}{reason}{also} | spent {spent} of ${budget} at list price | in flight {outstanding} | client {client} | {count} run(s), {hours} h, workers {}\n",
+                ": mapped {mapped} of {planned} | {state}{reason}{also} | {spending} | client {client} | {count} run(s), {hours} h, workers {}\n",
                 workers.join("/")
             )
             .as_bytes(),

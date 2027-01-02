@@ -1083,6 +1083,12 @@ pub(crate) fn verdict_edits(arguments: &Value) -> Result<Vec<(&str, &str)>, Stri
         .collect()
 }
 
+pub(crate) const VERDICTS_SAVED: &str = "saved verdicts.json; validate before exit";
+
+pub(crate) fn edits_applied(count: usize) -> String {
+    format!("applied {count} edit(s) to verdicts.json; validate before exit")
+}
+
 fn edit_verdicts(work: &Path, arguments: &Value) -> T<String> {
     let edits = verdict_edits(arguments).map_err(Refusal::Denied)?;
     let path = work.join("verdicts.json");
@@ -1115,10 +1121,7 @@ fn edit_verdicts(work: &Path, arguments: &Value) -> T<String> {
         );
     }
     save_verdicts(work, &text)?;
-    Ok(format!(
-        "applied {} edit(s) to verdicts.json; validate before exit",
-        edits.len()
-    ))
+    Ok(edits_applied(edits.len()))
 }
 
 impl Tools<'_> {
@@ -1202,9 +1205,7 @@ impl Tools<'_> {
                     return Err(Refusal::Failed);
                 }
                 save_verdicts(work, text)?;
-                Ok(Value::Str(
-                    "saved verdicts.json; validate before exit".into(),
-                ))
+                Ok(Value::Str(VERDICTS_SAVED.into()))
             }
             "edit_verdicts" => edit_verdicts(work, arguments).map(Value::Str),
             "validate" => {
